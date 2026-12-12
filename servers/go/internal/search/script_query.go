@@ -18,7 +18,7 @@ func (c *QueryCtx) evalScriptQuery(body any) (bool, float64, *apierr.Error) {
 	if b, ok := jsonv.ToFloat(bm["boost"]); ok {
 		boost = b
 	}
-	cs, se, ae := PrepareScript(bm["script"], "filter")
+	cs, se, ae := c.prepareQueryScript(bm, "filter")
 	if se != nil || ae != nil {
 		return false, 0, ScriptFailure(c.Idx, se, ae, true)
 	}
@@ -66,7 +66,7 @@ func (c *QueryCtx) evalScriptScore(body any) (bool, float64, *apierr.Error) {
 		}
 		return knnScriptScoreFinish(bm, score)
 	}
-	cs, se, ae := PrepareScript(bm["script"], "score")
+	cs, se, ae := c.prepareQueryScript(bm, "score")
 	if se != nil || ae != nil {
 		return false, 0, ScriptFailure(c.Idx, se, ae, true)
 	}

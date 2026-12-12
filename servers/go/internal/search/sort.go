@@ -59,6 +59,9 @@ func searchSortSpecValueRaw(h MultiHit, sp SortSpec) (any, bool, bool) {
 		shard := int64(h.Idx.DocShard(h.Id))
 		return shard*1000000000 + int64(pos), true, false
 	case "_doc":
+		if h.DocOrdinal > 0 {
+			return int64(h.DocOrdinal - 1), true, false
+		}
 		pos := 0
 		for i, id := range h.Idx.Order {
 			if id == h.Id {
@@ -109,12 +112,25 @@ func searchSortSpecValueRaw(h MultiHit, sp SortSpec) (any, bool, bool) {
 	return nil, false, true
 }
 
+type sortKey struct {
+	value   any
+	valid   bool
+	missing bool
+}
+
+func keyForHit(h MultiHit, sp SortSpec) sortKey {
+	value, valid, missing := searchSortSpecValue(h, sp)
+	return sortKey{value, valid, missing}
+}
+
 // compareSortSpec compares two hits by one sort spec.
 func compareSortSpec(a, b MultiHit, sp SortSpec) int {
-	av, aok, amissing := searchSortSpecValue(a, sp)
-	bv, bok, bmissing := searchSortSpecValue(b, sp)
-	if amissing || bmissing {
-		if amissing && bmissing {
+	return compareSortKeys(keyForHit(a, sp), keyForHit(b, sp), sp)
+}
+
+func compareSortKeys(a, b sortKey, sp SortSpec) int {
+	if a.missing || b.missing {
+		if a.missing && b.missing {
 			return 0
 		}
 		first := false
@@ -123,7 +139,7 @@ func compareSortSpec(a, b MultiHit, sp SortSpec) int {
 				first = true
 			}
 		}
-		if amissing {
+		if a.missing {
 			if first {
 				if sp.Desc {
 					return 1
@@ -146,16 +162,16 @@ func compareSortSpec(a, b MultiHit, sp SortSpec) int {
 		}
 		return -1
 	}
-	if !aok && !bok {
+	if !a.valid && !b.valid {
 		return 0
 	}
-	if !aok {
+	if !a.valid {
 		return 1
 	}
-	if !bok {
+	if !b.valid {
 		return -1
 	}
-	return compareSortValues(av, bv)
+	return compareSortValues(a.value, b.value)
 }
 
 // SortOutputValue is the value a hit reports in "sort" for one sort spec.

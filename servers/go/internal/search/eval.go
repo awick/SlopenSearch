@@ -34,6 +34,7 @@ type QueryCtx struct {
 	ID           string
 	Doc          map[string]any
 	vals         map[string][]any
+	plan         *QueryPlan
 	NestedPath   string
 	NestedRoot   map[string]any
 	nestedOffset int
@@ -1101,7 +1102,8 @@ func (c *QueryCtx) evalTerms(field string, raw map[string]any, boost float64) (b
 		boost *= b
 	}
 	var list []any
-	if lookup, isLookup := listRaw.(map[string]any); isLookup {
+	lookup, isLookup := listRaw.(map[string]any)
+	if isLookup {
 		resolved, err := resolveTermsLookup(lookup)
 		if err != nil {
 			return false, 0, err
@@ -1130,6 +1132,20 @@ func (c *QueryCtx) evalTerms(field string, raw map[string]any, boost float64) (b
 	vals, present := c.Values(field)
 	if !present {
 		return false, 0, nil
+	}
+	if c.plan != nil && !isLookup && len(list) >= 64 {
+		switch ftype {
+		case "keyword", "constant_keyword", "wildcard", "flat_object", "binary", "":
+			if terms := c.plan.keywordTermSet(c.Idx, field, list); terms != nil {
+				for _, v := range vals {
+					s, _ := jsonv.ScalarString(v)
+					if _, match := terms[s]; match {
+						return true, boost, nil
+					}
+				}
+				return false, 0, nil
+			}
+		}
 	}
 	for _, item := range list {
 		var ok2 bool
@@ -2813,15 +2829,16 @@ func (c *QueryCtx) evalMatchPhrase(field string, raw any, boost, slop float64) (
 		}
 		return false, 0, nil
 	}
-	if alts, matched := analysis.SynonymAlternatives(mapping.AnalysisIndex(c.Idx), c.quoteAnalyzerName(field, opts), text); matched {
-		for _, alt := range alts {
+	phrase := c.preparePhrase(c.quoteAnalyzerName(field, opts), text)
+	if phrase.hasSynonyms {
+		for _, alt := range phrase.synonyms {
 			if c.phraseMatchesTerms(field, alt) {
 				return true, boost, nil
 			}
 		}
 		return false, 0, nil
 	}
-	qtokens := analysis.Tokens(mapping.AnalysisIndex(c.Idx), c.quoteAnalyzerName(field, opts), text)
+	qtokens := phrase.tokens
 	if len(qtokens) == 0 {
 		if m, ok := opts.(map[string]any); ok {
 			if z, ok := m["zero_terms_query"].(string); ok && strings.EqualFold(z, "all") {
@@ -2830,25 +2847,18 @@ func (c *QueryCtx) evalMatchPhrase(field string, raw any, boost, slop float64) (
 		}
 		return false, 0, nil
 	}
-	totalTokens := 0
 	vals := c.mustValues(field)
-	for _, v := range vals {
-		s, _ := jsonv.ScalarString(v)
-		totalTokens += len(c.AnalyzeDocField(field, s))
-	}
-	norm := 1.0
-	if totalTokens > 0 {
-		norm = 1 / (1 + math.Log1p(float64(totalTokens)))
-	}
 	gap := 100
 	if g, ok := jsonv.ToFloat(def["position_increment_gap"]); ok {
 		gap = int(g)
 	}
 	doc := []analysis.Token{}
+	idx := mapping.AnalysisIndex(c.Idx)
+	analyzer := c.indexAnalyzerName(field)
 	lastPos := -1
 	for _, v := range vals {
 		s, _ := jsonv.ScalarString(v)
-		toks := analysis.Tokens(mapping.AnalysisIndex(c.Idx), c.indexAnalyzerName(field), s)
+		toks := analysis.Tokens(idx, analyzer, s)
 		base := 0
 		if lastPos >= 0 {
 			base = lastPos + gap + 1
@@ -2861,6 +2871,7 @@ func (c *QueryCtx) evalMatchPhrase(field string, raw any, boost, slop float64) (
 		}
 	}
 	if phraseCost(doc, qtokens, int(slop)) {
+		norm := 1 / (1 + math.Log1p(float64(len(doc))))
 		return true, boost * float64(len(qtokens)) * norm, nil
 	}
 	return false, 0, nil

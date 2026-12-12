@@ -106,17 +106,61 @@ func SortHits(hits []MultiHit, specs []SortSpec, indices []*model.Index) *apierr
 			sp.ScriptVals[h.Idx.Name+"\x00"+h.Id] = v
 		}
 	}
-	sort.SliceStable(hits, func(i, j int) bool {
-		for _, sp := range specs {
-			c := compareSortSpec(hits[i], hits[j], sp)
-			if c != 0 {
-				if sp.Desc {
-					return c > 0
+	if len(hits) > 1 && len(specs) > 0 {
+		// Bound the extra memory for requests that sort on many fields.
+		const maxSortKeys = 1 << 20
+		if len(specs) > 1 && len(specs) > maxSortKeys/len(hits) {
+			sort.SliceStable(hits, func(i, j int) bool {
+				for _, spec := range specs {
+					if cmp := compareSortSpec(hits[i], hits[j], spec); cmp != 0 {
+						return sortBefore(cmp, spec.Desc)
+					}
 				}
-				return c < 0
+				return false
+			})
+			return nil
+		}
+		keys := make([]sortKey, 0, len(hits)*len(specs))
+		for _, hit := range hits {
+			for _, spec := range specs {
+				keys = append(keys, keyForHit(hit, spec))
 			}
 		}
-		return false
-	})
+		sort.Stable(hitsWithSortKeys{hits, specs, keys})
+	}
 	return nil
+}
+
+type hitsWithSortKeys struct {
+	hits  []MultiHit
+	specs []SortSpec
+	keys  []sortKey
+}
+
+func (h hitsWithSortKeys) Len() int { return len(h.hits) }
+
+func (h hitsWithSortKeys) Less(i, j int) bool {
+	a, b := i*len(h.specs), j*len(h.specs)
+	for k, spec := range h.specs {
+		cmp := compareSortKeys(h.keys[a+k], h.keys[b+k], spec)
+		if cmp != 0 {
+			return sortBefore(cmp, spec.Desc)
+		}
+	}
+	return false
+}
+
+func sortBefore(cmp int, desc bool) bool {
+	if desc {
+		return cmp > 0
+	}
+	return cmp < 0
+}
+
+func (h hitsWithSortKeys) Swap(i, j int) {
+	h.hits[i], h.hits[j] = h.hits[j], h.hits[i]
+	a, b := i*len(h.specs), j*len(h.specs)
+	for k := range h.specs {
+		h.keys[a+k], h.keys[b+k] = h.keys[b+k], h.keys[a+k]
+	}
 }

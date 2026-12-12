@@ -556,13 +556,14 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		}
 	}
 	var matched []search.MultiHit
+	var plan search.QueryPlan
 	shards := 0
 	sf := newShardFilter(r, indices)
 	dfsSearch := r.URL.Query().Get("search_type") == "dfs_query_then_fetch"
 	if pitCtx != nil {
 		shards = pitCtx.shards
 		for _, h := range pitCtx.hits {
-			qc := search.NewQueryCtxForDoc(h.Idx, h.Id, h.Doc)
+			qc := plan.ForDoc(h.Idx, h.Id, h.Doc)
 			ok, score, err := qc.Eval(query)
 			if err != nil {
 				if isQueryShardCause(err) {
@@ -594,7 +595,8 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 			} else {
 				shards += idx.NumShards()
 			}
-			for _, id := range idx.Order {
+			shardScore := prepareShardScore(idx, q, dfsSearch)
+			for pos, id := range idx.Order {
 				if !sf.allows(idx, id) {
 					continue
 				}
@@ -605,7 +607,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 				if _, pending := idx.Pending[id]; pending {
 					continue
 				}
-				qc := search.NewQueryCtxForDoc(idx, id, doc)
+				qc := plan.ForDoc(idx, id, doc)
 				ok, score, err := qc.Eval(q)
 				if err != nil {
 					if isQueryShardCause(err) {
@@ -619,8 +621,10 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 					if f, has := boostMap[idx]; has {
 						score *= f
 					}
-					score *= searchShardMultiplier(idx, id, q, dfsSearch)
-					matched = append(matched, search.MultiHit{Idx: idx, Id: id, Doc: doc, Score: score})
+					if shardScore != nil {
+						score *= shardScore(id)
+					}
+					matched = append(matched, search.MultiHit{Idx: idx, Id: id, Doc: doc, Score: score, DocOrdinal: pos + 1})
 				}
 			}
 		}
@@ -636,11 +640,22 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 			matched = kept
 		}
 	}
-	aggMatched := append([]search.MultiHit{}, matched...)
+	aggSpec, hasAggs := body["aggregations"].(map[string]any)
+	if !hasAggs {
+		aggSpec, hasAggs = body["aggs"].(map[string]any)
+	}
+	var aggHits []aggs.Hit
+	if hasAggs && len(indices) > 0 {
+		terms := queryHighlightTerms(body["query"])
+		aggHits = make([]aggs.Hit, 0, len(matched))
+		for _, h := range matched {
+			aggHits = append(aggHits, aggs.Hit{Idx: h.Idx, ID: h.Id, Doc: h.Doc, Score: h.Score, Terms: terms})
+		}
+	}
 	if pf, ok := body["post_filter"].(map[string]any); ok && len(pf) > 0 {
 		kept := matched[:0]
 		for _, h := range matched {
-			qc := search.NewQueryCtxForDoc(h.Idx, h.Id, h.Doc)
+			qc := plan.ForDoc(h.Idx, h.Id, h.Doc)
 			ok, _, err := qc.Eval(pf)
 			if err != nil {
 				writeError(w, err)
@@ -1295,7 +1310,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 			}
 		}
 		named := map[string]float64{}
-		qcNamed := search.NewQueryCtxForDoc(h.Idx, h.Id, h.Doc)
+		qcNamed := plan.ForDoc(h.Idx, h.Id, h.Doc)
 		search.CollectNamedQueries(query, qcNamed, named)
 		if pf, ok := body["post_filter"].(map[string]any); ok {
 			search.CollectNamedQueries(pf, qcNamed, named)
@@ -1337,23 +1352,15 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		aggIdx = indices[0]
 	}
 	if aggIdx != nil {
-		for _, key := range []string{"aggregations", "aggs"} {
-			if aggSpec, ok := body[key].(map[string]any); ok {
-				terms := queryHighlightTerms(body["query"])
-				aggHits := make([]aggs.Hit, 0, len(aggMatched))
-				for _, h := range aggMatched {
-					aggHits = append(aggHits, aggs.Hit{Idx: h.Idx, ID: h.Id, Doc: h.Doc, Score: h.Score, Terms: terms})
-				}
-				typed := r.URL.Query().Get("typed_keys") != "" && r.URL.Query().Get("typed_keys") != "false"
-				out, err := aggs.Evaluate(aggSpec, aggHits, aggIdx, "", typed)
-				if err != nil {
-					positionAggParseError(err, bodyRaw)
-					writeError(w, err)
-					return
-				}
-				resp["aggregations"] = out
-				break
+		if hasAggs {
+			typed := r.URL.Query().Get("typed_keys") != "" && r.URL.Query().Get("typed_keys") != "false"
+			out, err := aggs.Evaluate(aggSpec, aggHits, aggIdx, "", typed)
+			if err != nil {
+				positionAggParseError(err, bodyRaw)
+				writeError(w, err)
+				return
 			}
+			resp["aggregations"] = out
 		}
 		if suggestSpec, ok := body["suggest"].(map[string]any); ok {
 			typed := r.URL.Query().Get("typed_keys") != "" && r.URL.Query().Get("typed_keys") != "false"

@@ -1,6 +1,8 @@
 package search
 
 import (
+	"strings"
+
 	"slopensearch/internal/apierr"
 	"slopensearch/internal/expressions"
 	"slopensearch/internal/jsonv"
@@ -217,11 +219,12 @@ func ScriptFailure(idx *model.Index, se *ScriptError, ae *apierr.Error, query bo
 
 // CompiledScript is a script prepared for one context, in either language.
 type CompiledScript struct {
-	spec   *ScriptSpec
-	ctx    string
-	pl     *Script
-	Ex     *expressions.Script
-	linked map[*model.Index]*expressions.Linked
+	spec            *ScriptSpec
+	ctx             string
+	pl              *Script
+	Ex              *expressions.Script
+	linked          map[*model.Index]*expressions.Linked
+	usesRandomScore bool
 }
 
 // PrepareScript parses, resolves and compiles a script for a context.
@@ -256,6 +259,7 @@ func prepareSpec(spec *ScriptSpec, ctxName string) (*CompiledScript, *ScriptErro
 		return nil, se, nil
 	}
 	cs.pl = pl
+	cs.usesRandomScore = strings.Contains(spec.Src, "randomScore")
 	return cs, nil, nil
 }
 
@@ -335,7 +339,10 @@ func (cs *CompiledScript) Run(qc *QueryCtx, o RunOpts) (any, *ScriptError) {
 	if qc != nil {
 		b.Vars["doc"] = DocLookup(qc)
 		if cs.ctx == "score" {
-			b.Funcs = ScoreBindings(qc)
+			b.Funcs = scoreBuiltins
+			if cs.usesRandomScore {
+				b.Funcs = ScoreBindings(qc)
+			}
 		}
 	}
 	return cs.pl.Exec(b, cs.spec.ErrName())

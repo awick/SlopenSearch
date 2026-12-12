@@ -17,10 +17,11 @@ import (
 )
 
 type MultiHit struct {
-	Idx   *model.Index
-	Id    string
-	Doc   map[string]any
-	Score float64
+	Idx        *model.Index
+	Id         string
+	Doc        map[string]any
+	Score      float64
+	DocOrdinal int // One-based position in Idx.Order, or zero if unavailable.
 }
 
 func CheckDocValuesLoadable(idx *model.Index, field string) *apierr.Error {

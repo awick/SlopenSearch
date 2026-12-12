@@ -72,9 +72,10 @@ func (f *shardFilter) allows(idx *model.Index, id string) bool {
 	return f.allowsShard(idx, idx.DocShard(id))
 }
 
-func searchShardMultiplier(idx *model.Index, id string, query map[string]any, dfs bool) float64 {
-	if idx.NumShards() <= 1 {
-		return 1
+func prepareShardScore(idx *model.Index, query map[string]any, dfs bool) func(string) float64 {
+	shards := idx.NumShards()
+	if shards <= 1 {
+		return nil
 	}
 	field, text := "", ""
 	if m, ok := query["match"].(map[string]any); ok {
@@ -89,25 +90,40 @@ func searchShardMultiplier(idx *model.Index, id string, query map[string]any, df
 		}
 	}
 	if field == "" {
-		return 1
+		return nil
 	}
 	tokens := mapping.Analyze(text)
 	if len(tokens) == 0 {
-		return 1
+		return nil
 	}
-	docShard := idx.DocShard(id)
+	var multipliers []float64
+	return func(id string) float64 {
+		if multipliers == nil {
+			multipliers = shardScoreMultipliers(idx, field, tokens, shards, dfs)
+		}
+		if dfs {
+			return multipliers[0]
+		}
+		return multipliers[idx.DocShard(id)]
+	}
+}
 
-	n, df := 0, 0
+func shardScoreMultipliers(idx *model.Index, field string, tokens []string, shards int, dfs bool) []float64 {
+	type counts struct{ docs, matches int }
+	groups := make([]counts, shards)
 	for _, did := range idx.Order {
 		doc, live := idx.Docs[did]
 		if !live {
 			continue
 		}
-		ds := idx.DocShard(did)
-		if !dfs && ds != docShard {
-			continue
+		group := 0
+		if !dfs {
+			group = idx.DocShard(did)
+			if group >= len(groups) {
+				groups = append(groups, make([]counts, group+1-len(groups))...)
+			}
 		}
-		n++
+		groups[group].docs++
 		qc := search.NewQueryCtxForDoc(idx, did, doc)
 		vals, present := qc.Values(field)
 		if !present {
@@ -125,11 +141,15 @@ func searchShardMultiplier(idx *model.Index, id string, query map[string]any, df
 			}
 		}
 		if found {
-			df++
+			groups[group].matches++
 		}
 	}
-	if n == 0 || df == 0 {
-		return 1
+	multipliers := make([]float64, len(groups))
+	for i, count := range groups {
+		multipliers[i] = 1
+		if count.matches != 0 {
+			multipliers[i] = float64(count.docs) / float64(count.matches)
+		}
 	}
-	return float64(n) / float64(df)
+	return multipliers
 }

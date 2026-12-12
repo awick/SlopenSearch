@@ -2,6 +2,7 @@ package search
 
 import (
 	"hash/fnv"
+	"maps"
 	"math"
 	"sort"
 	"strings"
@@ -258,7 +259,9 @@ func plDocValuesFor(qc *QueryCtx, field string, off int) (*painless.DocValues, *
 				dv.Values = append(dv.Values, b)
 			}
 		}
-		sort.SliceStable(dv.Values, func(i, j int) bool { return !dv.Values[i].(bool) && dv.Values[j].(bool) })
+		if len(dv.Values) > 1 {
+			sort.SliceStable(dv.Values, func(i, j int) bool { return !dv.Values[i].(bool) && dv.Values[j].(bool) })
+		}
 		return dv, nil
 	case "date", "date_nanos":
 		dv.Kind = "Dates"
@@ -292,14 +295,22 @@ func plDocValuesFor(qc *QueryCtx, field string, off int) (*painless.DocValues, *
 			}
 			dv.Values = append(dv.Values, s)
 		}
-		sort.SliceStable(dv.Values, func(i, j int) bool { return dv.Values[i].(string) < dv.Values[j].(string) })
+		if len(dv.Values) > 1 {
+			sort.SliceStable(dv.Values, func(i, j int) bool { return dv.Values[i].(string) < dv.Values[j].(string) })
+		}
 		return dv, nil
 	}
-	sort.SliceStable(dv.Values, func(i, j int) bool { c, _ := painless.Compare(dv.Values[i], dv.Values[j]); return c < 0 })
+	if len(dv.Values) > 1 {
+		sort.SliceStable(dv.Values, func(i, j int) bool { c, _ := painless.Compare(dv.Values[i], dv.Values[j]); return c < 0 })
+	}
 	return dv, nil
 }
 
-func ScoreBindings(qc *QueryCtx) map[string]func(args []any, off int) (any, *painless.RuntimeError) {
+// scoreBuiltins can be shared because randomScore is the only binding that
+// needs the current document.
+var scoreBuiltins = makeScoreBuiltins()
+
+func makeScoreBuiltins() map[string]func(args []any, off int) (any, *painless.RuntimeError) {
 	f := func(a []any, i int) float64 { return painless.F64(a[i]) }
 	dist := func(a []any) float64 {
 		d := math.Abs(f(a, 4)-f(a, 0)) - f(a, 2)
@@ -328,19 +339,24 @@ func ScoreBindings(qc *QueryCtx) map[string]func(args []any, off int) (any, *pai
 			scaling := 0.5 * math.Pow(f(a, 1), 2.0) / math.Log(f(a, 3))
 			return math.Exp(0.5 * math.Pow(dist(a), 2.0) / scaling), nil
 		},
-		"randomScore": func(a []any, off int) (any, *painless.RuntimeError) {
-			h := fnv.New32a()
-			key := qc.ID
-			if len(a) == 2 {
-				if vals, ok := qc.Values(painless.ToString(a[1])); ok && len(vals) > 0 {
-					key = painless.ToString(painless.FromJSON(vals[0], painless.Hash))
-				}
-			}
-			h.Write([]byte(itoa(int(painless.I64(a[0]))) + "\x00" + key))
-			return float64(h.Sum32()&0x00FFFFFF) / float64(1<<24), nil
-		},
 	} {
 		m[k] = v
+	}
+	return m
+}
+
+func ScoreBindings(qc *QueryCtx) map[string]func(args []any, off int) (any, *painless.RuntimeError) {
+	m := maps.Clone(scoreBuiltins)
+	m["randomScore"] = func(a []any, off int) (any, *painless.RuntimeError) {
+		h := fnv.New32a()
+		key := qc.ID
+		if len(a) == 2 {
+			if vals, ok := qc.Values(painless.ToString(a[1])); ok && len(vals) > 0 {
+				key = painless.ToString(painless.FromJSON(vals[0], painless.Hash))
+			}
+		}
+		h.Write([]byte(itoa(int(painless.I64(a[0]))) + "\x00" + key))
+		return float64(h.Sum32()&0x00FFFFFF) / float64(1<<24), nil
 	}
 	return m
 }

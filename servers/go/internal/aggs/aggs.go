@@ -13,7 +13,6 @@ import (
 	"time"
 	_ "time/tzdata"
 
-	"slopensearch/internal/analysis"
 	"slopensearch/internal/apierr"
 	"slopensearch/internal/dates"
 	"slopensearch/internal/jsonv"
@@ -78,32 +77,41 @@ type Hit struct {
 	Terms []string
 }
 
+type aggField struct {
+	mapped, text, fielddata bool
+	analyzer                string
+}
+
 // injectAggDocValues replaces source values with indexed doc values so that
 // aggregations see the same normalized values as OpenSearch. Text fields are
 // only usable when fielddata is enabled, in which case analyzed terms are used.
-func injectAggDocValues(h Hit, doc map[string]any) {
+func injectAggDocValues(h Hit, doc map[string]any, fields map[string]aggField) {
 	dv := h.Idx.DocValues[h.ID]
 	if dv == nil {
 		return
 	}
 	for field, vals := range dv {
-		def, ok := mapping.FieldDef(h.Idx, field)
-		if !ok {
+		info, known := fields[field]
+		if !known {
+			def, mapped := mapping.FieldDef(h.Idx, field)
+			ft, _ := def["type"].(string)
+			fd, _ := def["fielddata"].(bool)
+			analyzer, _ := def["analyzer"].(string)
+			info = aggField{mapped: mapped, text: search.TextLikeTypes[ft], fielddata: fd, analyzer: analyzer}
+			fields[field] = info
+		}
+		if !info.mapped {
 			continue
 		}
-		ft, _ := def["type"].(string)
-		if search.TextLikeTypes[ft] {
-			fd, _ := def["fielddata"].(bool)
-			if !fd {
+		if info.text {
+			if !info.fielddata {
 				continue
 			}
-			analyzer, _ := def["analyzer"].(string)
 			toks := []any{}
+			index := mapping.AnalysisIndex(h.Idx)
 			for _, v := range vals {
 				s, _ := jsonv.ScalarString(v)
-				for _, t := range analysis.Tokens(mapping.AnalysisIndex(h.Idx), analyzer, s) {
-					toks = append(toks, t.Term)
-				}
+				toks = appendFielddataTerms(toks, index, info.analyzer, s)
 			}
 			if len(toks) > 0 {
 				doc[field] = toks
@@ -126,16 +134,53 @@ func injectAggDocValues(h Hit, doc map[string]any) {
 	}
 }
 
-func aggDocs(hits []Hit) []map[string]any {
+// A field-only terms aggregation only reads values of that field. Keep the full
+// aggregation document path for scripts, sub-aggregations and other field types.
+func projectedTermsField(aggs map[string]any, idx *model.Index, pathPrefix string) string {
+	if len(aggs) != 1 || pathPrefix != "" {
+		return ""
+	}
+	for _, raw := range aggs {
+		def, _ := raw.(map[string]any)
+		if subAggsOf(def) != nil {
+			return ""
+		}
+		terms, _ := def["terms"].(map[string]any)
+		field, _ := terms["field"].(string)
+		if _, scripted := terms["script"]; scripted || field == "" || strings.HasPrefix(field, "_") || strings.Contains(field, ".") {
+			return ""
+		}
+		fieldDef, _ := mapping.FieldDef(idx, field)
+		ft, _ := fieldDef["type"].(string)
+		if ft == "keyword" || mapping.IsIntegerKind(ft) {
+			return field
+		}
+	}
+	return ""
+}
+
+func aggDocs(hits []Hit, idx *model.Index, field string) []map[string]any {
 	out := make([]map[string]any, 0, len(hits))
+	fieldsByIndex := map[*model.Index]map[string]aggField{}
 	for _, h := range hits {
+		if field != "" && h.Idx == idx {
+			if d, ok := projectTermDoc(h, field); ok {
+				out = append(out, d)
+				continue
+			}
+		}
 		d := jsonv.DeepCopy(h.Doc).(map[string]any)
 		// only root documents read their indexed values; nested elements
 		// (and documents already prepared by an outer aggregation) keep theirs
 		if _, nested := h.Doc["__slop_nested_ctx"]; !nested {
 			if _, prepared := h.Doc["__slop_id"]; !prepared {
+				fields := fieldsByIndex[h.Idx]
+				if fields == nil {
+					fields = map[string]aggField{}
+					fieldsByIndex[h.Idx] = fields
+				}
 				injectAliasValues(h.Idx.Mappings, "", d)
-				injectAggDocValues(h, d)
+				injectAggDocValues(h, d, fields)
 			}
 		}
 		if h.ID != "" {
@@ -170,6 +215,30 @@ func aggDocs(hits []Hit) []map[string]any {
 	return out
 }
 
+func projectTermDoc(h Hit, field string) (map[string]any, bool) {
+	if _, nested := h.Doc["__slop_nested_ctx"]; nested {
+		return nil, false
+	}
+	if _, prepared := h.Doc["__slop_id"]; prepared {
+		return nil, false
+	}
+	if vals, indexed := h.Idx.DocValues[h.ID][field]; indexed {
+		switch len(vals) {
+		case 0:
+			// Keep the usual source fallback after removing an empty indexed field.
+			return nil, false
+		case 1:
+			return map[string]any{field: vals[0]}, true
+		default:
+			return map[string]any{field: vals}, true
+		}
+	}
+	if v, ok := mapping.FieldValue(h.Doc, field); ok {
+		return map[string]any{field: v}, true
+	}
+	return nil, true
+}
+
 // Evaluate computes the aggregations of a request (spec is the
 // "aggregations" object) over hits; typed renders typed_keys names.
 func Evaluate(aggs map[string]any, hits []Hit, idx *model.Index, pathPrefix string, typed bool) (map[string]any, *apierr.Error) {
@@ -177,7 +246,11 @@ func Evaluate(aggs map[string]any, hits []Hit, idx *model.Index, pathPrefix stri
 }
 
 func evalAggsMode(aggs map[string]any, hits []Hit, idx *model.Index, pathPrefix string, typed bool, allowParent bool) (map[string]any, *apierr.Error) {
-	docs := aggDocs(hits)
+	sum := prepareTermsSum(aggs, hits, idx, pathPrefix, typed)
+	var docs []map[string]any
+	if sum == nil {
+		docs = aggDocs(hits, idx, projectedTermsField(aggs, idx, pathPrefix))
+	}
 	out := map[string]any{}
 	for name, raw := range aggs {
 		def, ok := raw.(map[string]any)
@@ -200,7 +273,13 @@ func evalAggsMode(aggs map[string]any, hits []Hit, idx *model.Index, pathPrefix 
 		if isPipelineType(t) {
 			continue
 		}
-		res, err := evalOneAgg(name, def, docs, idx, pathPrefix, typed)
+		var res any
+		var err *apierr.Error
+		if sum != nil {
+			res, err = termsAgg(name, def["terms"].(map[string]any), nil, idx, pathPrefix, subAggsOf(def), typed, sum)
+		} else {
+			res, err = evalOneAgg(name, def, docs, idx, pathPrefix, typed)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -331,7 +410,7 @@ func subAggsOf(def map[string]any) map[string]any {
 
 func evalOneAgg(name string, def map[string]any, docs []map[string]any, idx *model.Index, pathPrefix string, typed bool) (any, *apierr.Error) {
 	if t, ok := def["terms"].(map[string]any); ok {
-		return termsAgg(name, t, docs, idx, pathPrefix, subAggsOf(def), typed)
+		return termsAgg(name, t, docs, idx, pathPrefix, subAggsOf(def), typed, nil)
 	}
 	if t, ok := def["significant_terms"].(map[string]any); ok {
 		return significantAgg(name, t, docs, idx, pathPrefix, subAggsOf(def), typed, false)
@@ -585,6 +664,7 @@ type termBucket struct {
 	count  int
 	docs   []map[string]any
 	canon  string
+	sum    compensatedSum
 }
 
 func flattenTermValues(v any) []any {
@@ -691,7 +771,7 @@ func termKeyFor(v any, ft, valueType, format string, idx *model.Index, field str
 	return nil, "", false, "", false
 }
 
-func termsAgg(name string, spec map[string]any, docs []map[string]any, idx *model.Index, pathPrefix string, sub map[string]any, typed bool) (any, *apierr.Error) {
+func termsAgg(name string, spec map[string]any, docs []map[string]any, idx *model.Index, pathPrefix string, sub map[string]any, typed bool, sum *termsSumPlan) (any, *apierr.Error) {
 	allowed := map[string]bool{"field": true, "size": true, "order": true, "min_doc_count": true,
 		"shard_size": true, "shard_min_doc_count": true, "include": true, "exclude": true,
 		"missing": true, "value_type": true, "format": true, "script": true, "execution_hint": true,
@@ -774,32 +854,34 @@ func termsAgg(name string, spec map[string]any, docs []map[string]any, idx *mode
 	if err := globalSubError(name, sub); err != nil {
 		return nil, err
 	}
+	fieldDef, _ := mapping.FieldDef(idx, resolved)
+	ignoreAbove, hasIgnoreAbove := mapping.IgnoreAboveOf(fieldDef)
 	groups := map[string]*termBucket{}
 	orderKeys := []string{}
-	addVal := func(v any, doc map[string]any, missingUsed bool) {
+	addVal := func(v any, doc map[string]any, missingUsed bool) *termBucket {
 		if v == nil {
-			return
+			return nil
 		}
 		key, kas, hasKas, canon, ok := termKeyFor(v, ft, valueType, format, idx, resolved)
 		if !ok {
-			return
+			return nil
 		}
 		if !missingUsed {
 			if incRegex != nil && !incRegex.MatchString(fmt.Sprint(key)) {
-				return
+				return nil
 			}
 			if excRegex != nil && excRegex.MatchString(fmt.Sprint(key)) {
-				return
+				return nil
 			}
 			if incSet != nil && !incSet[canon] {
-				return
+				return nil
 			}
 			if excSet != nil && excSet[canon] {
-				return
+				return nil
 			}
 		}
 		if partFilter != nil && !partFilter(key) {
-			return
+			return nil
 		}
 		tb := groups[canon]
 		if tb == nil {
@@ -808,7 +890,13 @@ func termsAgg(name string, spec map[string]any, docs []map[string]any, idx *mode
 			orderKeys = append(orderKeys, canon)
 		}
 		tb.count++
-		tb.docs = append(tb.docs, doc)
+		if sub != nil && sum == nil {
+			tb.docs = append(tb.docs, doc)
+		}
+		return tb
+	}
+	if sum != nil {
+		sum.collect(idx, ignoreAbove, hasIgnoreAbove, missingRaw, hasMissing, addVal)
 	}
 	scriptSpec, hasScript := spec["script"]
 	var termsScript *search.CompiledScript
@@ -852,19 +940,15 @@ func termsAgg(name string, spec map[string]any, docs []map[string]any, idx *mode
 			// not searchable, so aggregations must not see them.
 			vals = nil
 		}
-		if mapped && len(vals) > 0 {
-			if def, ok := mapping.FieldDef(idx, resolved); ok {
-				if limit, ok := mapping.IgnoreAboveOf(def); ok {
-					filtered := vals[:0]
-					for _, v := range vals {
-						if s, ok := jsonv.ScalarString(v); ok && len([]rune(s)) > limit {
-							continue
-						}
-						filtered = append(filtered, v)
-					}
-					vals = filtered
+		if mapped && hasIgnoreAbove && len(vals) > 0 {
+			filtered := vals[:0]
+			for _, v := range vals {
+				if s, ok := jsonv.ScalarString(v); ok && len([]rune(s)) > ignoreAbove {
+					continue
 				}
+				filtered = append(filtered, v)
 			}
+			vals = filtered
 		}
 		if hasScript {
 			if termsScript == nil {
@@ -945,7 +1029,9 @@ func termsAgg(name string, spec map[string]any, docs []map[string]any, idx *mode
 		if tb.hasKas {
 			b["key_as_string"] = tb.kas
 		}
-		if sub != nil {
+		if sum != nil {
+			b[sum.sumName] = metricValueObject(tb.sum.value, true, sum.sumSpec, idx, sum.sumField)
+		} else if sub != nil {
 			subRes, e := evalAggsMode(sub, docsToHits(tb.docs, idx), idx, pathPrefix, typed, false)
 			if e != nil {
 				return nil, e

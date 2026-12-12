@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"slopensearch/internal/jsonv"
+	"slopensearch/internal/model"
 )
 
 func decode(t *testing.T, s string) any {
@@ -14,6 +15,37 @@ func decode(t *testing.T, s string) any {
 		t.Fatalf("bad JSON %s: %v", s, err)
 	}
 	return v
+}
+
+func TestProjectedTermsMatchesFullAggregationDocs(t *testing.T) {
+	idx := &model.Index{
+		Mappings:   map[string]any{"properties": map[string]any{"tag": map[string]any{"type": "keyword"}}},
+		FieldTypes: map[string]string{"tag": "keyword"},
+		DocValues: map[string]map[string][]any{
+			"indexed": {"tag": {"a", "b"}},
+			"empty":   {"tag": {}},
+		},
+	}
+	hits := []Hit{
+		{Idx: idx, ID: "indexed", Doc: map[string]any{"tag": "unindexed"}},
+		{Idx: idx, ID: "empty", Doc: map[string]any{"tag": "ignored"}},
+		{Idx: idx, ID: "source", Doc: map[string]any{"tag": "a"}},
+		{Idx: idx, ID: "missing", Doc: map[string]any{}},
+	}
+	terms := map[string]any{"field": "tag", "size": 2, "missing": "c"}
+	projected := map[string]any{"by_tag": map[string]any{"terms": terms}}
+	full := map[string]any{"by_tag": map[string]any{"terms": terms, "aggs": map[string]any{}}}
+	if got := projectedTermsField(projected, idx, ""); got != "tag" {
+		t.Fatalf("projected field = %q, want tag", got)
+	}
+	want, err := Evaluate(full, hits, idx, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Evaluate(projected, hits, idx, "", false)
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v, %v, want %v", got, err, want)
+	}
 }
 
 func TestFmtMetricNumber(t *testing.T) {

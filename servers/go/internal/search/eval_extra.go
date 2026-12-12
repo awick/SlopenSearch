@@ -3940,7 +3940,8 @@ func (c *QueryCtx) evalFunctionScore(body any) (bool, float64, *apierr.Error) {
 		value  float64
 		weight float64
 	}
-	var applied []appliedFunction
+	var inline [1]appliedFunction
+	applied := inline[:0]
 	for _, fnRaw := range functions {
 		fn, ok := fnRaw.(map[string]any)
 		if !ok {
@@ -4104,7 +4105,7 @@ func (c *QueryCtx) applyScoreFunction(fn map[string]any, baseScore float64) (flo
 		return pseudoRandom(c.ID, seed), nil
 	}
 	if ss, ok := fn["script_score"].(map[string]any); ok {
-		cs, se, ae := PrepareScript(ss["script"], "score")
+		cs, se, ae := c.prepareQueryScript(ss, "score")
 		if se != nil || ae != nil {
 			return 0, ScriptFailure(c.Idx, se, ae, true)
 		}
