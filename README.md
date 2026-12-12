@@ -205,10 +205,12 @@ measured 520 and 516 ms in that run. Both variants returned matching responses.
 
 ### Go terms with a numeric sum, 2026-12-12
 
-For a keyword `terms` aggregation with a single numeric `sum`, Go reads the
-requested fields from the matched hits and accumulates each bucket's compensated
-sum during collection. Repeated fielddata values share their analyzer results
-within the request.
+For a keyword `terms` aggregation with numeric `sum`, `min`, `max` or `avg`
+sub-aggregations, Go reads the requested fields from the matched hits and
+updates each bucket during collection. Repeated fielddata values share their
+analyzer results within the request. In a paired warm run on 120,000 documents,
+one `terms` aggregation with all four metrics and buckets ordered by `max`
+went from 1,172.41 to 178.03 ms with identical results after removing `took`.
 
 The `country_agg_uncached` reruns used four pinned CPUs and 24 GiB per
 container at both sizes. Each run used two warmups and either ten measured

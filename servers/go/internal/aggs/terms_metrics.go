@@ -7,23 +7,29 @@ import (
 	"slopensearch/internal/jsonv"
 	"slopensearch/internal/mapping"
 	"slopensearch/internal/model"
+	"slopensearch/internal/ojson"
 )
 
-// termsSumPlan lets a keyword terms aggregation with a single numeric sum
-// consume just the two fields it needs, directly from the matched hits.
-type termsSumPlan struct {
+// termsMetricsPlan reads just the bucket field and the numeric metric fields
+// directly from matched hits.
+type termsMetricsPlan struct {
 	hits          []Hit
 	termRoot      string
 	termChild     string
 	termRootText  bool
 	termFielddata bool
 	termAnalyzer  string
-	sumField      string
-	sumName       string
-	sumSpec       map[string]any
+	metrics       []projectedMetric
 }
 
-func prepareTermsSum(aggs map[string]any, hits []Hit, idx *model.Index, pathPrefix string, typed bool) *termsSumPlan {
+type projectedMetric struct {
+	kind, name, field string
+	spec              map[string]any
+	missing           float64
+	hasMissing        bool
+}
+
+func prepareTermsMetrics(aggs map[string]any, hits []Hit, idx *model.Index, pathPrefix string, typed bool) *termsMetricsPlan {
 	if len(aggs) != 1 || pathPrefix != "" || idx == nil {
 		return nil
 	}
@@ -52,28 +58,37 @@ func prepareTermsSum(aggs map[string]any, hits []Hit, idx *model.Index, pathPref
 		return nil
 	}
 	sub := subAggsOf(def)
-	if len(sub) != 1 {
+	if len(sub) == 0 {
 		return nil
 	}
-	var sumName string
-	var spec map[string]any
-	for name, raw := range sub {
-		metric, _ := raw.(map[string]any)
-		spec, _ = metric["sum"].(map[string]any)
+	metrics := make([]projectedMetric, 0, len(sub))
+	for _, name := range jsonv.SortedKeys(sub) {
+		metric, _ := sub[name].(map[string]any)
 		if len(metric) != 1 || strings.ContainsAny(name, "[]>") {
 			return nil
 		}
-		sumName = name
-	}
-	sumField, _ := spec["field"].(string)
-	if _, scripted := spec["script"]; scripted || sumField == "" || strings.Contains(sumField, ".") || strings.HasPrefix(sumField, "_") {
-		return nil
-	}
-	sumDef, _ := mapping.FieldDef(idx, sumField)
-	sumType, _ := sumDef["type"].(string)
-	if sumType == "date" || (!mapping.IsNumericType(sumType) && !mapping.IsIntegerKind(sumType)) ||
-		validateMetricParams("sum", spec, commonMetricParams) != nil || metricUnsupported(idx, sumField, "sum", "") != nil {
-		return nil
+		kind := aggTypeOf(metric)
+		switch kind {
+		case "sum", "min", "max", "avg":
+		default:
+			return nil
+		}
+		spec, _ := metric[kind].(map[string]any)
+		field, _ := spec["field"].(string)
+		if _, scripted := spec["script"]; scripted || field == "" || strings.Contains(field, ".") || strings.HasPrefix(field, "_") {
+			return nil
+		}
+		fieldDef, _ := mapping.FieldDef(idx, field)
+		fieldType, _ := fieldDef["type"].(string)
+		if fieldType == "date" || fieldType == "date_nanos" || (!mapping.IsNumericType(fieldType) && !mapping.IsIntegerKind(fieldType)) ||
+			validateMetricParams(kind, spec, commonMetricParams) != nil || metricUnsupported(idx, field, kind, "") != nil {
+			return nil
+		}
+		if typed {
+			name = kind + "#" + name
+		}
+		missing, hasMissing := jsonv.ToFloat(spec["missing"])
+		metrics = append(metrics, projectedMetric{kind, name, field, spec, missing, hasMissing})
 	}
 	for _, hit := range hits {
 		if _, nested := hit.Doc["__slop_nested_ctx"]; nested {
@@ -83,14 +98,11 @@ func prepareTermsSum(aggs map[string]any, hits []Hit, idx *model.Index, pathPref
 			return nil
 		}
 	}
-	if typed {
-		sumName = "sum#" + sumName
-	}
 	fielddata, _ := rootDef["fielddata"].(bool)
 	analyzer, _ := rootDef["analyzer"].(string)
-	return &termsSumPlan{
+	return &termsMetricsPlan{
 		hits: hits, termRoot: root, termChild: child, termRootText: rootType == "text",
-		termFielddata: fielddata, termAnalyzer: analyzer, sumField: sumField, sumName: sumName, sumSpec: spec,
+		termFielddata: fielddata, termAnalyzer: analyzer, metrics: metrics,
 	}
 }
 
@@ -116,7 +128,7 @@ func appendFielddataTerms(out []any, idx *analysis.Index, analyzer, value string
 	return out
 }
 
-func (p *termsSumPlan) termValue(doc map[string]any, dv map[string][]any, idx *analysis.Index, cache map[string][]any) (any, bool) {
+func (p *termsMetricsPlan) termValue(doc map[string]any, dv map[string][]any, idx *analysis.Index, cache map[string][]any) (any, bool) {
 	var raw any
 	var present bool
 	if !p.termRootText {
@@ -174,42 +186,83 @@ func visitProjectedTerms(raw any, ignoreAbove int, limited bool, visit func(any)
 	return true
 }
 
-func addProjectedSum(sum *compensatedSum, raw any) bool {
+type projectedMetricValue struct {
+	sum     compensatedSum
+	extreme float64
+	count   int
+}
+
+func (v *projectedMetricValue) add(kind string, n float64) {
+	switch kind {
+	case "min":
+		if v.count == 0 || n < v.extreme {
+			v.extreme = n
+		}
+	case "max":
+		if v.count == 0 || n > v.extreme {
+			v.extreme = n
+		}
+	default:
+		v.sum.add(n)
+	}
+	v.count++
+}
+
+func (v projectedMetricValue) result(metric projectedMetric, idx *model.Index) ojson.Object {
+	n := v.sum.value
+	switch metric.kind {
+	case "min", "max":
+		n = v.extreme
+	case "avg":
+		if v.count > 0 {
+			n /= float64(v.count)
+		}
+	}
+	return metricValueObject(n, v.count > 0 || metric.kind == "sum", metric.spec, idx, metric.field)
+}
+
+func addProjectedValues(result *projectedMetricValue, kind string, raw any) bool {
 	switch v := raw.(type) {
 	case nil:
 		return false
 	case []any:
 		seen := false
 		for _, item := range v {
-			if addProjectedSum(sum, item) {
+			if addProjectedValues(result, kind, item) {
 				seen = true
 			}
 		}
 		return seen
 	default:
 		if n, ok := jsonv.ToFloat(v); ok {
-			sum.add(n)
+			result.add(kind, n)
 		}
 		return true
 	}
 }
 
-func (p *termsSumPlan) collect(idx *model.Index, ignoreAbove int, limited bool, missingTerm any, hasMissingTerm bool,
+func (p *termsMetricsPlan) collect(idx *model.Index, ignoreAbove int, limited bool, missingTerm any, hasMissingTerm bool,
 	add func(any, map[string]any, bool) *termBucket) {
 	analysisIndex := mapping.AnalysisIndex(idx)
 	cache := make(map[string][]any)
-	missingSum, hasMissingSum := metricMissingValue(p.sumSpec)
+	rawMetrics := make([]any, len(p.metrics))
 	for _, hit := range p.hits {
 		dv := idx.DocValues[hit.ID]
 		rawTerm, present := p.termValue(hit.Doc, dv, analysisIndex, cache)
-		rawSum, _ := rootAggValue(hit.Doc, dv, p.sumField)
+		for i, metric := range p.metrics {
+			rawMetrics[i], _ = rootAggValue(hit.Doc, dv, metric.field)
+		}
 		accumulate := func(bucket *termBucket) {
 			if bucket == nil {
 				return
 			}
-			if !addProjectedSum(&bucket.sum, rawSum) && hasMissingSum {
-				if n, ok := jsonv.ToFloat(missingSum); ok {
-					bucket.sum.add(n)
+			if bucket.metrics == nil {
+				bucket.metrics = make([]projectedMetricValue, len(p.metrics))
+			}
+			for i, metric := range p.metrics {
+				value := &bucket.metrics[i]
+				if !addProjectedValues(value, metric.kind, rawMetrics[i]) && metric.hasMissing {
+					value.add(metric.kind, metric.missing)
 				}
 			}
 		}

@@ -246,9 +246,9 @@ func Evaluate(aggs map[string]any, hits []Hit, idx *model.Index, pathPrefix stri
 }
 
 func evalAggsMode(aggs map[string]any, hits []Hit, idx *model.Index, pathPrefix string, typed bool, allowParent bool) (map[string]any, *apierr.Error) {
-	sum := prepareTermsSum(aggs, hits, idx, pathPrefix, typed)
+	metrics := prepareTermsMetrics(aggs, hits, idx, pathPrefix, typed)
 	var docs []map[string]any
-	if sum == nil {
+	if metrics == nil {
 		docs = aggDocs(hits, idx, projectedTermsField(aggs, idx, pathPrefix))
 	}
 	out := map[string]any{}
@@ -275,8 +275,8 @@ func evalAggsMode(aggs map[string]any, hits []Hit, idx *model.Index, pathPrefix 
 		}
 		var res any
 		var err *apierr.Error
-		if sum != nil {
-			res, err = termsAgg(name, def["terms"].(map[string]any), nil, idx, pathPrefix, subAggsOf(def), typed, sum)
+		if metrics != nil {
+			res, err = termsAgg(name, def["terms"].(map[string]any), nil, idx, pathPrefix, subAggsOf(def), typed, metrics)
 		} else {
 			res, err = evalOneAgg(name, def, docs, idx, pathPrefix, typed)
 		}
@@ -658,13 +658,13 @@ func evalOneAgg(name string, def map[string]any, docs []map[string]any, idx *mod
 }
 
 type termBucket struct {
-	key    any
-	kas    string
-	hasKas bool
-	count  int
-	docs   []map[string]any
-	canon  string
-	sum    compensatedSum
+	key     any
+	kas     string
+	hasKas  bool
+	count   int
+	docs    []map[string]any
+	canon   string
+	metrics []projectedMetricValue
 }
 
 func flattenTermValues(v any) []any {
@@ -771,7 +771,7 @@ func termKeyFor(v any, ft, valueType, format string, idx *model.Index, field str
 	return nil, "", false, "", false
 }
 
-func termsAgg(name string, spec map[string]any, docs []map[string]any, idx *model.Index, pathPrefix string, sub map[string]any, typed bool, sum *termsSumPlan) (any, *apierr.Error) {
+func termsAgg(name string, spec map[string]any, docs []map[string]any, idx *model.Index, pathPrefix string, sub map[string]any, typed bool, metrics *termsMetricsPlan) (any, *apierr.Error) {
 	allowed := map[string]bool{"field": true, "size": true, "order": true, "min_doc_count": true,
 		"shard_size": true, "shard_min_doc_count": true, "include": true, "exclude": true,
 		"missing": true, "value_type": true, "format": true, "script": true, "execution_hint": true,
@@ -890,13 +890,13 @@ func termsAgg(name string, spec map[string]any, docs []map[string]any, idx *mode
 			orderKeys = append(orderKeys, canon)
 		}
 		tb.count++
-		if sub != nil && sum == nil {
+		if sub != nil && metrics == nil {
 			tb.docs = append(tb.docs, doc)
 		}
 		return tb
 	}
-	if sum != nil {
-		sum.collect(idx, ignoreAbove, hasIgnoreAbove, missingRaw, hasMissing, addVal)
+	if metrics != nil {
+		metrics.collect(idx, ignoreAbove, hasIgnoreAbove, missingRaw, hasMissing, addVal)
 	}
 	scriptSpec, hasScript := spec["script"]
 	var termsScript *search.CompiledScript
@@ -1029,8 +1029,14 @@ func termsAgg(name string, spec map[string]any, docs []map[string]any, idx *mode
 		if tb.hasKas {
 			b["key_as_string"] = tb.kas
 		}
-		if sum != nil {
-			b[sum.sumName] = metricValueObject(tb.sum.value, true, sum.sumSpec, idx, sum.sumField)
+		if metrics != nil {
+			for i, metric := range metrics.metrics {
+				var value projectedMetricValue
+				if tb.metrics != nil {
+					value = tb.metrics[i]
+				}
+				b[metric.name] = value.result(metric, idx)
+			}
 		} else if sub != nil {
 			subRes, e := evalAggsMode(sub, docsToHits(tb.docs, idx), idx, pathPrefix, typed, false)
 			if e != nil {

@@ -7,7 +7,7 @@ import (
 	"slopensearch/internal/model"
 )
 
-func TestTermsSumMatchesGeneralAggregation(t *testing.T) {
+func TestTermsMetricsMatchGeneralAggregation(t *testing.T) {
 	idx := &model.Index{
 		Mappings: map[string]any{"properties": map[string]any{
 			"region": map[string]any{"type": "text", "fielddata": true, "fields": map[string]any{
@@ -32,13 +32,17 @@ func TestTermsSumMatchesGeneralAggregation(t *testing.T) {
 		{Idx: idx, ID: "5", Doc: map[string]any{"region": "ignored"}},
 		{Idx: idx, ID: "6", Doc: map[string]any{"region": map[string]any{"raw": "at"}, "total": []any{nil, 3.0}}},
 	}
-	terms := map[string]any{"field": "region.raw", "missing": "other"}
+	terms := map[string]any{"field": "region.raw", "missing": "other", "order": map[string]any{"mean": "desc"}}
 	sum := map[string]any{"field": "total", "missing": 7, "format": "0.00"}
-	def := map[string]any{"terms": terms, "aggs": map[string]any{"population": map[string]any{"sum": sum}}}
+	numeric := map[string]any{"field": "total"}
+	def := map[string]any{"terms": terms, "aggs": map[string]any{
+		"population": map[string]any{"sum": sum}, "sum_present": map[string]any{"sum": numeric},
+		"mean": map[string]any{"avg": numeric}, "low": map[string]any{"min": sum}, "high": map[string]any{"max": numeric},
+	}}
 	agg := map[string]any{"by_region": def}
 	for _, typed := range []bool{false, true} {
-		if prepareTermsSum(agg, hits, idx, "", typed) == nil {
-			t.Fatal("expected terms with numeric sum to use direct collection")
+		if prepareTermsMetrics(agg, hits, idx, "", typed) == nil {
+			t.Fatal("expected terms with numeric metrics to use direct collection")
 		}
 		got, err := Evaluate(agg, hits, idx, "", typed)
 		if err != nil {
