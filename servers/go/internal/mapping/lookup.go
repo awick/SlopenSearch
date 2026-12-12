@@ -39,6 +39,10 @@ func FieldDef(idx *model.Index, field string) (map[string]any, bool) {
 	if props == nil {
 		return nil, false
 	}
+	if !strings.Contains(field, ".") {
+		def, ok := props[field].(map[string]any)
+		return def, ok
+	}
 	parts := strings.Split(field, ".")
 	cur := props
 	for i := 0; i < len(parts); i++ {

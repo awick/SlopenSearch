@@ -158,7 +158,12 @@ var plTextFielddataReason = "Text fields are not optimised for operations that r
 
 // DocLookup builds the doc variable for one document.
 func DocLookup(qc *QueryCtx) *painless.DocMap {
-	cache := map[string]*painless.DocValues{}
+	type entry struct {
+		field string
+		value *painless.DocValues
+	}
+	var first, second entry
+	var extra map[string]*painless.DocValues
 	has := func(field string) bool {
 		if field == "_id" || field == "_index" || field == "_seq_no" || field == "_version" {
 			return true
@@ -167,14 +172,30 @@ func DocLookup(qc *QueryCtx) *painless.DocMap {
 		return ok
 	}
 	get := func(field string, off int) (any, *painless.RuntimeError) {
-		if dv, ok := cache[field]; ok {
+		if first.value != nil && first.field == field {
+			return first.value, nil
+		}
+		if second.value != nil && second.field == field {
+			return second.value, nil
+		}
+		if dv, ok := extra[field]; ok {
 			return dv, nil
 		}
 		dv, err := plDocValuesFor(qc, field, off)
 		if err != nil {
 			return nil, err
 		}
-		cache[field] = dv
+		switch {
+		case first.value == nil:
+			first = entry{field, dv}
+		case second.value == nil:
+			second = entry{field, dv}
+		default:
+			if extra == nil {
+				extra = make(map[string]*painless.DocValues)
+			}
+			extra[field] = dv
+		}
 		return dv, nil
 	}
 	return &painless.DocMap{Get: get, Has: has}
@@ -200,11 +221,18 @@ func plDocValuesFor(qc *QueryCtx, field string, off int) (*painless.DocValues, *
 	if ft == "alias" {
 		return plDocValuesFor(qc, mapping.ResolveAliasField(qc.Idx, field), off)
 	}
-	vals, _ := qc.Values(field)
+	vals, _ := qc.valuesResolved(field, field)
 	if ft == "knn_vector" {
 		return plKnnDocValues(field, vals), nil
 	}
-	dv := &painless.DocValues{Field: field}
+	storage := struct {
+		painless.DocValues
+		inline [1]any
+	}{DocValues: painless.DocValues{Field: field}}
+	dv := &storage.DocValues
+	if len(vals) == 1 {
+		dv.Values = storage.inline[:0]
+	}
 	switch ft {
 	case "text", "match_only_text", "search_as_you_type":
 		if fd, _ := def["fielddata"].(bool); !fd {

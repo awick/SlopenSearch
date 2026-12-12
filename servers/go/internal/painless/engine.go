@@ -48,11 +48,15 @@ var plContexts = map[string]*plCheckCtx{
 }
 
 type Script struct {
-	src  string
-	prog *plProgram
-	info *plInfo
-	ctx  *plCheckCtx
+	src       string
+	prog      *plProgram
+	info      *plInfo
+	ctx       *plCheckCtx
+	bindings  []plBinding
+	returnPos int
 }
+
+type plBinding struct{ name, typ string }
 
 var plCache sync.Map // context + "\x00" + source -> *plEngineScript
 
@@ -74,6 +78,12 @@ func Compile(src, ctxName string) (*Script, *CompileError) {
 		return nil, err
 	}
 	s := &Script{src: src, prog: prog, info: info, ctx: ctx}
+	for name, typ := range ctx.vars {
+		s.bindings = append(s.bindings, plBinding{name, typ})
+	}
+	if n := s.retNode(); n != nil {
+		s.returnPos = n.nodePos()
+	}
 	plCache.Store(key, s)
 	return s, nil
 }
@@ -86,9 +96,9 @@ type Bindings struct {
 // Run executes a compiled script and applies the context's return conversion.
 func (s *Script) Run(b Bindings) (any, *RuntimeError) {
 	in := &plInterp{prog: s.prog, info: s.info, funcs: b.Funcs}
-	env := &plEnv{vars: map[string]*plVar{}}
-	for k, t := range s.ctx.vars {
-		env.vars[k] = &plVar{v: b.Vars[k], typ: t}
+	env := &plEnv{bindings: s.bindings, bound: make([]plVar, len(s.bindings))}
+	for i, binding := range s.bindings {
+		env.bound[i] = plVar{v: b.Vars[binding.name], typ: binding.typ}
 	}
 	v, rerr := in.run(env)
 	if rerr == nil {
@@ -150,10 +160,7 @@ func (s *Script) retNode() plNode {
 }
 
 func (s *Script) convertReturn(v any) (any, *RuntimeError) {
-	off := 0
-	if n := s.retNode(); n != nil {
-		off = n.nodePos()
-	}
+	off := s.returnPos
 	switch s.ctx.ret {
 	case "boolean":
 		if b, ok := v.(bool); ok {

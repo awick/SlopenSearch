@@ -93,7 +93,10 @@ func (c *QueryCtx) rawValues() (map[string][]any, bool) {
 }
 
 func (c *QueryCtx) Values(field string) ([]any, bool) {
-	resolved := mapping.ResolveAliasField(c.Idx, field)
+	return c.valuesResolved(field, mapping.ResolveAliasField(c.Idx, field))
+}
+
+func (c *QueryCtx) valuesResolved(field, resolved string) ([]any, bool) {
 	if resolved == "_id" {
 		return []any{c.ID}, true
 	}
@@ -199,6 +202,9 @@ func nestedObjectsAt(root map[string]any, path string) []map[string]any {
 }
 
 func nestedAncestorPath(idx *model.Index, field string) (string, bool) {
+	if !strings.Contains(field, ".") {
+		return "", false
+	}
 	props, _ := idx.Mappings["properties"].(map[string]any)
 	cur := props
 	prefix := ""

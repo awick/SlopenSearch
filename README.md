@@ -183,6 +183,22 @@ In a native control, both builds returned identical aggregation results on
 median fell from 1,142 to 261 ms for the high-cardinality aggregation and from
 1,412 to 1,161 ms for the uncached country aggregation.
 
+### Go Painless execution, 2026-12-12
+
+Painless prepares its context variable layout and return position at compile
+time. The interpreter allocates local variable maps on demand, and the document
+lookup holds the first two fields without a per-document hash table.
+
+Native runs alternated six requests per build on the same four pinned CPUs
+with 120,000 `geonames` documents. Responses matched after removing `took`.
+
+| Operation | p50 before → after |
+|---|---:|
+| `painless_dynamic` | 777 → 555 ms |
+| `painless_static` | 653 → 620 ms |
+| `field_value_script_score` | 458 → 341 ms |
+| `decay_geo_gauss_script_score` | 590 → 710 ms |
+
 ### Go terms with a numeric sum, 2026-12-12
 
 For a keyword `terms` aggregation with a single numeric `sum`, Go reads the

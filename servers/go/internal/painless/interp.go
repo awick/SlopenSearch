@@ -36,8 +36,10 @@ func plIAE(off int, reason string) *RuntimeError {
 }
 
 type plEnv struct {
-	vars   map[string]*plVar
-	parent *plEnv
+	vars     map[string]*plVar
+	parent   *plEnv
+	bindings []plBinding
+	bound    []plVar
 }
 
 type plVar struct {
@@ -50,11 +52,23 @@ func (e *plEnv) lookup(name string) *plVar {
 		if v, ok := s.vars[name]; ok {
 			return v
 		}
+		for i, binding := range s.bindings {
+			if binding.name == name {
+				return &s.bound[i]
+			}
+		}
 	}
 	return nil
 }
 
-func (e *plEnv) child() *plEnv { return &plEnv{vars: map[string]*plVar{}, parent: e} }
+func (e *plEnv) child() *plEnv { return &plEnv{parent: e} }
+
+func (e *plEnv) define(name string, value any, typ string) {
+	if e.vars == nil {
+		e.vars = make(map[string]*plVar)
+	}
+	e.vars[name] = &plVar{v: value, typ: typ}
+}
 
 // plFn is a callable: a lambda, a function reference or a native function.
 type plFn struct {
@@ -157,7 +171,7 @@ func (in *plInterp) stmt(s plNode, env *plEnv, last bool) (plCtl, any, *RuntimeE
 			} else {
 				v = plZero(n.typ)
 			}
-			env.vars[name] = &plVar{v: v, typ: n.typ}
+			env.define(name, v, n.typ)
 		}
 		return plNormal, nil, nil
 	case *plSExpr:
@@ -284,7 +298,7 @@ func (in *plInterp) stmt(s plNode, env *plEnv, last bool) (plCtl, any, *RuntimeE
 			if err != nil {
 				return plNormal, nil, err
 			}
-			benv.vars[n.name] = &plVar{v: v, typ: n.typ}
+			benv.define(n.name, v, n.typ)
 			ctl, rv, err := in.stmt(n.body, benv, false)
 			if err != nil {
 				return plNormal, nil, err
@@ -339,7 +353,7 @@ func (in *plInterp) stmt(s plNode, env *plEnv, last bool) (plCtl, any, *RuntimeE
 				if ex == nil {
 					ex = &plException{typ: err.Type, msg: err.Reason, nilMsg: err.NilReason}
 				}
-				cenv.vars[ct.name] = &plVar{v: ex, typ: ct.typ}
+				cenv.define(ct.name, ex, ct.typ)
 				return in.stmt(ct.body, cenv, last)
 			}
 		}
@@ -678,13 +692,13 @@ func (in *plInterp) callUserFunc(f *plFunc, args []any, off int) (any, *RuntimeE
 		return nil, err
 	}
 	defer func() { in.depth-- }()
-	env := &plEnv{vars: map[string]*plVar{}}
+	env := &plEnv{}
 	for i, name := range f.pnames {
 		v, err := in.store(args[i], f.ptypes[i], off)
 		if err != nil {
 			return nil, err
 		}
-		env.vars[name] = &plVar{v: v, typ: f.ptypes[i]}
+		env.define(name, v, f.ptypes[i])
 	}
 	_, v, err := in.block(f.body.stmts, env, false)
 	if err != nil {
@@ -719,7 +733,7 @@ func (in *plInterp) callFn(fnv any, args []any, off int) (any, *RuntimeError) {
 		if err != nil {
 			return nil, err
 		}
-		env.vars[name] = &plVar{v: v, typ: fn.ptypes[i]}
+		env.define(name, v, fn.ptypes[i])
 	}
 	if b, ok := fn.body.(*plSBlock); ok {
 		_, v, err := fn.in.block(b.stmts, env, true)
