@@ -55,7 +55,10 @@ def _hash(obj) -> str:
 
 
 def _limits(meta) -> dict:
-    return {"cpus": str(meta.get("cpus")), "memory": str(meta.get("memory")), "heap": str(meta.get("heap"))}
+    limits = {"cpus": str(meta.get("cpus")), "memory": str(meta.get("memory")), "heap": str(meta.get("heap"))}
+    if meta.get("cpuset_cpus"):
+        limits["cpuset_cpus"] = meta["cpuset_cpus"]
+    return limits
 
 
 def _common(meta: dict, run: str) -> dict:
@@ -147,6 +150,11 @@ def osb_records(d: Path, meta: dict) -> list[dict]:
     out = []
     wl = meta["workload"]
     cfg_obj = {"preset": meta.get("preset"), "params": meta.get("params"), "procedure": meta.get("procedure")}
+    if meta.get("heap") not in (None, "4g"):
+        cfg_obj["heap"] = meta["heap"]
+    for key in ("cpuset_cpus", "memory_check"):
+        if meta.get(key):
+            cfg_obj[key] = meta[key]
     cfg = f"osb:{wl}:{meta.get('preset')}:{_hash(cfg_obj)}:{meta.get('cpus')}cpu-{meta.get('memory')}"
     for name in meta.get("targets", []):
         f = d / f"osb-{wl}-{name}.json"
@@ -179,6 +187,8 @@ def osb_records(d: Path, meta: dict) -> list[dict]:
                "scalars": _clean({"startup_s": r.get("startup_empty_s"), "disk_bytes": r.get("disk_after_index"),
                                   "mem_peak": _max(r.get("memory_peak_total"), tot.get("mem_peak"))}),
                "oom": bool(r.get("oom_kills")) or bool((r.get("died") or {}).get("oom_killed"))}
+        if r.get("index_memory"):
+            rec["index_memory"] = r["index_memory"]
         rejected = [f"{c['endpoint']} {e}" for c in r.get("calls", []) for e in c.get("errors", {})]
         if rejected:
             rec["rejected_calls"] = rejected[:40]
@@ -283,7 +293,8 @@ def fr(x, nd=2):
 def report(recs: list[dict], hist: list[dict]) -> str:
     out = ["Ratios vs the reference OpenSearch: **> 1.0 = SlopenSearch better**. thr = throughput "
            "ours/ref; p50/p90/p99 = latency ref/ours (OSB: service time); cpu/op = CPU seconds per operation ref/ours; "
-           "mem = peak memory ref/ours. `geomean` over the tasks both completed.", ""]
+           "mem = peak memory ref/ours. `geomean` over the tasks both completed. "
+           "Rust vs Go p50 is Go p50 divided by Rust p50.", ""]
     configs = []
     for r in recs:
         if r["config"] not in configs:
@@ -293,10 +304,24 @@ def report(recs: list[dict], hist: list[dict]) -> str:
         g0 = group[0]
         out.append(f"### {g0['kind']} {g0['workload']} ({g0['preset']}) — `{cfg}`")
         out.append("")
-        out.append(f"commit `{g0.get('commit')}` (servers `{g0.get('servers_commit')}`), {g0.get('date')}, limits {g0['limits']['cpus']} CPUs / "
-                   f"{g0['limits']['memory']}, load average {g0['loadavg'][0]} → {g0['loadavg'][1]}"
+        limits = g0["limits"]
+        cpu_set = f" (pinned to {limits['cpuset_cpus']})" if limits.get("cpuset_cpus") else ""
+        heap = f", OpenSearch heap {limits['heap']}" if g0["kind"] == "osb" and limits.get("heap") not in (None, "None") else ""
+        out.append(f"commit `{g0.get('commit')}` (servers `{g0.get('servers_commit')}`), {g0.get('date')}, "
+                   f"limits {limits['cpus']} CPUs{cpu_set} / {limits['memory']}{heap}, "
+                   f"load average {g0['loadavg'][0]} → {g0['loadavg'][1]}"
                    + (", through the recording proxy" if g0.get("proxy") else ""))
         out.append("")
+        memory_checks = [r for r in group if r.get("index_memory")]
+        if memory_checks:
+            out.extend(("| target | documents | bulk peak GiB | idle median GiB | idle peak GiB |",
+                        "|---|---:|---:|---:|---:|"))
+            for r in memory_checks:
+                idle = r["index_memory"]
+                bulk_peak = r["tasks"].get("index-append", {}).get("mem")
+                out.append(f"| {r['target']} | {idle['documents']:,} | {fr(_div(bulk_peak, 2**30))} | "
+                           f"{idle['idle_median_bytes'] / 2**30:.2f} | {idle['idle_peak_bytes'] / 2**30:.2f} |")
+            out.append("")
         others = [r for r in group if r["target"] != "ref"]
         refs = {r["target"]: baseline_for(r, group, hist) for r in others}
         for r in others:
@@ -324,8 +349,11 @@ def report(recs: list[dict], hist: list[dict]) -> str:
             for n in names) + " |")
         out.append("")
         ref0 = refs[names[0]]
-        out.append("| task | ref thr | ref p50 ms | " + " | ".join(f"{n} thr× | {n} p50× | {n} p99×" for n in names) + " |")
-        out.append("|---|---:|---:|" + "---:|---:|---:|" * len(names))
+        same_run_tasks = {r["target"]: r.get("tasks", {}) for r in group}
+        rust_vs_go = {"rust", "go"} <= same_run_tasks.keys()
+        out.append("| task | ref thr | ref p50 ms | " + " | ".join(f"{n} thr× | {n} p50× | {n} p99×" for n in names)
+                   + (" | Rust vs Go p50× |" if rust_vs_go else " |"))
+        out.append("|---|---:|---:|" + "---:|---:|---:|" * len(names) + ("---:|" if rust_vs_go else ""))
         for tn, t in ref0["tasks"].items():
             cells = []
             for n in names:
@@ -337,6 +365,11 @@ def report(recs: list[dict], hist: list[dict]) -> str:
                     cells += [st, "", ""]
                 else:
                     cells += [fr(row.get("thr")), fr(row.get("p50")), fr(row.get("p99"))]
+            if rust_vs_go:
+                rust = same_run_tasks["rust"].get(tn, {})
+                go = same_run_tasks["go"].get(tn, {})
+                both_ok = all(task.get("status") == "ok" and not task.get("err") for task in (rust, go))
+                cells.append(fr(_div(go.get("p50"), rust.get("p50"))) if both_ok else "-")
             u = (t.get("unit") or "").replace("/s", "")
             out.append(f"| {tn} | {fr(t.get('thr'))} {u if t.get('thr') else ''} | {fr(t.get('p50'))} | "
                        + " | ".join(cells) + " |")

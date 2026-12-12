@@ -271,9 +271,28 @@ class OsbRun:
             self.res.setdefault("restarts", []).append(round(time.time(), 1))
 
     # ------------------------------------------------------------------ per target
+    def measure_index_memory(self) -> None:
+        bulk = self.tasks.get("index-append", {})
+        if bulk.get("status") != "ok" or bulk["osb"].get("error_rate"):
+            raise RuntimeError(f"{self.t.name}: bulk indexing did not complete without errors")
+        status, raw = loadgen.Conn(self.t.port, timeout=30).req("GET", "/geonames/_stats/docs")
+        if status != 200:
+            raise RuntimeError(f"{self.t.name}: unable to verify indexed documents (HTTP {status})")
+        documents = json.loads(raw)["_all"]["primaries"]["docs"]["count"]
+        if documents != self.a.memory_check:
+            raise RuntimeError(f"{self.t.name}: expected {self.a.memory_check:,} documents, got {documents:,}")
+        print(f"  [{self.t.name}] verified {documents:,} documents; sampling idle memory", flush=True)
+        stable_start = time.time() + 15
+        time.sleep(30)
+        idle = self.sampler.window(stable_start, time.time())
+        if not idle:
+            raise RuntimeError(f"{self.t.name}: no idle memory measurements")
+        self.res["index_memory"] = {"documents": documents, "idle_median_bytes": idle["mem_median"],
+                                    "idle_peak_bytes": idle["mem_peak"]}
+
     def target(self, t, setup: list[str], queries: list[str]):
         self.t = t
-        self.box = make_box(t, self.a.cpus, self.a.memory, self.a.profile)
+        self.box = make_box(t, self.a.cpus, self.a.memory, self.a.profile, cpuset_cpus=self.a.cpuset_cpus)
         self.tasks: dict[str, dict] = {}
         self.windows: dict[str, tuple[float, float]] = {}
         self.res = {"kind": "osb", "target": t.name, "image": t.image, "workload": self.a.workload,
@@ -295,7 +314,7 @@ class OsbRun:
             if self.a.proxy:
                 self.proxy = Proxy(t.port, timeout=self.a.request_timeout + 30).start()
             t_setup = time.time()
-            if self.preset["test_mode"] and not self.a.split:
+            if self.preset["test_mode"] and not self.a.split and not self.a.memory_check:
                 self.run_tasks(setup + queries, "all", self.a.task_timeout)
             else:
                 self.run_tasks(setup, "setup", self.a.index_timeout)
@@ -303,6 +322,8 @@ class OsbRun:
                 if t.kind == "ref":
                     loadgen.Conn(t.port, timeout=600).req("POST", "/_flush")
                 self.res["disk_after_index"] = self.box.disk_bytes()
+                if self.a.memory_check:
+                    self.measure_index_memory()
                 chunk = self.a.chunk or len(queries) or 1
                 for i in range(0, len(queries), chunk):
                     self.run_tasks(queries[i:i + chunk], f"q{i // chunk}", self.a.task_timeout)
@@ -327,6 +348,11 @@ class OsbRun:
             # keep the schedule order
             order = setup + queries
             self.res["tasks"] = {n: self.tasks.get(n, {"status": "not_run"}) for n in order}
+            if t.kind == "ref" and self.box.running():
+                status, raw = loadgen.Conn(t.port, timeout=5).req("GET", "/_nodes/stats/jvm")
+                if status == 200:
+                    nodes = json.loads(raw).get("nodes", {})
+                    self.res["jvm"] = next(iter(nodes.values()), {}).get("jvm")
         finally:
             if self.proxy:
                 self.res["calls"] = self.proxy.stop()["calls"]
@@ -394,8 +420,11 @@ def main():
                     help="query tasks per OSB invocation (a watchdog kill loses the chunk's finished tasks, "
                          "which are re-run; 0 = all in one)")
     ap.add_argument("--cpus", default=os.environ.get("BENCH_CPUS", "4"))
+    ap.add_argument("--cpuset-cpus", help="pin Docker targets to these host CPUs, e.g. 4-7")
     ap.add_argument("--memory", default=os.environ.get("BENCH_MEMORY", "8g"))
     ap.add_argument("--heap", default=os.environ.get("BENCH_HEAP", "4g"))
+    ap.add_argument("--memory-check", type=int, metavar="DOCUMENTS",
+                    help="run geonames index setup, verify the document count and measure idle memory")
     ap.add_argument("--out", type=Path, help="results directory (default bench/results/<timestamp>)")
     ap.add_argument("--level", default="adhoc", help="label stored in the scorecard (quick/full/adhoc)")
     ap.add_argument("--profile", action="store_true",
@@ -412,12 +441,20 @@ def main():
     for n in names:
         if n not in targets:
             ap.error(f"unknown target {n}")
+    if a.cpuset_cpus and any(targets[n].native for n in names):
+        ap.error("--cpuset-cpus requires Docker targets")
+    if a.memory_check is not None and (
+        a.memory_check <= 0 or a.workload != "geonames" or a.include_tasks or a.exclude_tasks
+    ):
+        ap.error("--memory-check requires geonames, a positive document count and the complete setup")
     if not a.no_build:
         build_images({targets[n].image for n in names if targets[n].kind == "slop"})
     out = a.out or BENCH / "results" / dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     out.mkdir(parents=True, exist_ok=True)
     sched = schedule(a.workload, a.procedure)
     setup, queries = split_setup(sched)
+    if a.memory_check:
+        queries = []
     if a.include_tasks:
         keep = a.include_tasks.split(",")
         queries = [q for q in queries if q in keep]
@@ -431,6 +468,10 @@ def main():
                                          "task_timeout_s": a.task_timeout, "request_timeout_s": a.request_timeout,
                                          "osb_version": subprocess.run([str(OSB_BIN), "--version"], capture_output=True,
                                                                        text=True).stdout.strip()})
+    if a.cpuset_cpus:
+        meta["cpuset_cpus"] = a.cpuset_cpus
+    if a.memory_check:
+        meta["memory_check"] = a.memory_check
     mf = out / f"osb-run-{a.workload}.json"
     if mf.exists():
         # another osb.py call with the same workload into this directory (e.g. one target

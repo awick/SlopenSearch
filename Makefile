@@ -21,7 +21,7 @@ PYTEST := pytest -n $(JOBS) --dist loadfile --tb=$(TB)
 .PHONY: help go-up rust-up ref-up go-test rust-test ref-test go-score rust-score ref-score \
         ref-show ref-record \
         go-dev rust-dev go-unit test go-logs rust-logs down bench bench-report \
-        bench-osb-setup bench-quick bench-full bench-osb bench-history bench-scorecard \
+        bench-osb-setup bench-quick bench-full bench-osb bench-geonames bench-geonames-memory bench-history bench-scorecard \
         profile profiling-tools profiling-setup
 
 help: ## list targets
@@ -87,6 +87,10 @@ bench-report: ## Markdown report of a benchmark run: make bench-report DIR=bench
 OSB := bench/.venv-osb/bin/opensearch-benchmark
 WORKLOAD ?= geonames
 PRESET ?= test
+GEONAMES_DOCS ?= 1000000
+GEONAMES_SHARE_120000 := 1
+GEONAMES_SHARE_1000000 := 8.7
+GEONAMES_LIMITS := --cpus 4 --memory 24g --heap 12g
 
 $(OSB):
 	sh bench/osb_setup.sh
@@ -103,7 +107,20 @@ bench-full: $(OSB) ## hours: large harness + full OSB geonames and http_logs (re
 bench-osb: $(OSB) ## one OSB workload: make bench-osb WORKLOAD=geonames PRESET=test|sample|full TARGETS=ref,go,rust
 	$(BENCH_PY) bench/osb.py --workload $(WORKLOAD) --preset $(PRESET) --targets $(TARGETS) $(ARGS)
 
-bench-scorecard: ## ratios vs ref for one run: make bench-scorecard DIR=bench/results/<timestamp>
+bench-geonames: $(OSB) ## 120k geonames latency comparison with 24 GiB per container
+	$(BENCH_PY) bench/osb.py --workload geonames --preset sample --targets $(TARGETS) $(GEONAMES_LIMITS) \
+		--task-timeout 220 --drain-timeout 30 \
+		--params scroll_warmup_iterations=1 --params scroll_iterations=3 \
+		--params large_terms_warmup_iterations=1 --params large_terms_iterations=2 \
+		--params large_filtered_terms_warmup_iterations=1 --params large_filtered_terms_iterations=2 \
+		--params large_prohibited_terms_warmup_iterations=1 --params large_prohibited_terms_iterations=2 $(ARGS)
+
+bench-geonames-memory: $(OSB) ## geonames bulk peak and idle RAM with GEONAMES_DOCS=120000 or 1000000
+	@test -n '$(GEONAMES_SHARE_$(GEONAMES_DOCS))' || { echo 'GEONAMES_DOCS must be 120000 or 1000000' >&2; exit 1; }
+	$(BENCH_PY) bench/osb.py --workload geonames --preset sample --targets $(TARGETS) $(GEONAMES_LIMITS) \
+		--params ingest_percentage=$(GEONAMES_SHARE_$(GEONAMES_DOCS)) --memory-check $(GEONAMES_DOCS) $(ARGS)
+
+bench-scorecard: ## latency ratios and memory for a run at DIR=bench/results/<timestamp>
 	$(BENCH_PY) bench/scorecard.py report $(DIR)
 
 bench-history: ## scorecard ratios commit by commit (bench/history.jsonl): ARGS="--target go"

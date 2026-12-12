@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import statistics
 import subprocess
 import threading
 import time
@@ -57,12 +58,12 @@ def all_targets(heap: str) -> dict[str, Target]:
     }
 
 
-def make_box(t: Target, cpus: str, memory: str, profile: bool = False):
+def make_box(t: Target, cpus: str, memory: str, profile: bool = False, *, cpuset_cpus: str | None = None):
     """A Container, or a NativeProcess (host binary in a systemd scope) for *-native targets."""
     if t.native:
         from native import NativeProcess
         return NativeProcess(t, cpus, memory, profile)
-    return Container(t, cpus, memory)
+    return Container(t, cpus, memory, cpuset_cpus=cpuset_cpus)
 
 
 def sh(*args, check=True, capture=True, timeout=None) -> str:
@@ -100,8 +101,9 @@ def servers_rev() -> str:
 
 
 class Container:
-    def __init__(self, t: Target, cpus: str, memory: str):
+    def __init__(self, t: Target, cpus: str, memory: str, *, cpuset_cpus: str | None = None):
         self.t, self.cpus, self.memory = t, cpus, memory
+        self.cpuset_cpus = cpuset_cpus
         self.cid: str | None = None
 
     # --- lifecycle -------------------------------------------------------------------
@@ -116,6 +118,8 @@ class Container:
                 "--cpus", self.cpus, "--memory", self.memory, "--memory-swap", self.memory,
                 "--ulimit", "nofile=65536:65536", "--ulimit", "memlock=-1:-1",
                 "-p", f"127.0.0.1:{self.t.port}:9200"]
+        if self.cpuset_cpus:
+            args += ["--cpuset-cpus", self.cpuset_cpus]
         if self.t.data_path:
             args += ["-v", f"{self.t.volume}:{self.t.data_path}"]
         for k, v in self.t.env.items():
@@ -257,6 +261,7 @@ class Sampler(threading.Thread):
             "cpu_peak": round(max(cpu), 3) if cpu else None,
             "cpu_seconds": round(total_cpu_s, 2),
             "mem_avg": int(sum(mem) / len(mem)),
+            "mem_median": int(statistics.median(mem)),
             "mem_peak": max(mem),
             "anon_peak": max(anon),
             "mem_end": mem[-1],

@@ -174,55 +174,134 @@ took 16.2 seconds before and 9.8 seconds after.
 
 OpenSearch 3.9.0, Rust, and Go ran the same OpenSearch Benchmark `geonames`
 `sample` workload with 120,000 indexed documents. Each container used the same
-four pinned CPUs and an 8 GiB memory limit. Indexing used eight clients. Search
-tasks used one client with two warmup and ten measured iterations. Scroll used
-one warmup and three measured iterations. The three large-terms tasks used one
-warmup and two measured iterations. The per-task time limit was 220 seconds.
+four pinned CPUs and a 24 GiB memory limit. OpenSearch used a 12 GiB JVM heap.
+Indexing used eight clients. Search tasks used one client with two warmup and
+ten measured iterations. Scroll used one warmup and three measured iterations.
+The three large-terms tasks used one warmup and two measured iterations. The
+per-task time limit was 220 seconds.
 
-The table shows median service time in milliseconds. Ratios above 1× favor
-SlopenSearch. Ratios are shown for operations that completed without errors.
+The table shows median service time in milliseconds. `Rust vs Go` divides Go's
+median by Rust's, so values above 1× favor Rust. The OpenSearch ratios use the
+same convention. Ratios are shown for operations that completed without errors.
 Earlier runs are in the [benchmark history](bench/history.jsonl).
 
-| Operation | OpenSearch 3.9.0 | Rust | Go | Rust vs OpenSearch | Go vs OpenSearch |
-|---|---:|---:|---:|---:|---:|
-| `index-append` | 1,002 | 2,817 | 1,757 | 0.36× | 0.57× |
-| `index-stats` | 2.73 | 3.07 | 0.73 | 0.89× | **3.75×** |
-| `node-stats` | 4.20 | 8.60 | 2.21 | 0.49× | **1.90×** |
-| `match-all` | 4.57 | 0.78 | 51.73 | **5.85×** | 0.09× |
-| `term` | 4.66 | 0.72 | 200 | **6.44×** | 0.02× |
-| `phrase` | 4.67 | 0.64 | 986 | **7.27×** | <0.01× |
-| `country_agg_uncached` | 8.85 | 13.62 | 1,444 | 0.65× | 0.01× |
-| `country_agg_cached` | 3.79 | 0.75 | 0.68 | **5.08×** | **5.56×** |
-| `scroll` | 277 | 835 | 44,355 | 0.33× | 0.01× |
-| `expression` | 9.32 | 7.34 | 768 | **1.27×** | 0.01× |
-| `painless_static` | 12.88 | 16.36 | 1,142 | 0.79× | 0.01× |
-| `painless_dynamic` | 8.93 | 12.78 | 1,780 | 0.70× | 0.01× |
-| `decay_geo_gauss_function_score` | 9.31 | 5.77 | 424 | **1.61×** | 0.02× |
-| `decay_geo_gauss_script_score` | 12.68 | 12.96 | 814 | 0.98× | 0.02× |
-| `field_value_function_score` | 6.21 | 3.76 | 181 | **1.65×** | 0.03× |
-| `field_value_script_score` | 11.11 | 7.88 | 688 | **1.41×** | 0.02× |
-| `large_terms` | 437 | 31.49 | timeout | **13.87×** | — |
-| `large_filtered_terms` | 64.73 | 34.97 | timeout | **1.85×** | — |
-| `large_prohibited_terms` | 70.21 | 33.71 | 12,704 | **2.08×** | 0.01× |
-| `desc_sort_population` | 8.88 | 6.18 | 337 | **1.44×** | 0.03× |
-| `asc_sort_population` | 3.92 | 6.03 | 361 | 0.65× | 0.01× |
-| `asc_sort_with_after_population` | 5.55 | 5.61 | 163 | 0.99× | 0.03× |
-| `desc_sort_geonameid` | 7.34 | 6.42 | 649 | **1.14×** | 0.01× |
-| `desc_sort_with_after_geonameid` | 4.63 | 6.42 | 539 | 0.72× | 0.01× |
-| `asc_sort_geonameid` | 4.77 | 5.93 | 281 | 0.80× | 0.02× |
-| `asc_sort_with_after_geonameid` | 5.55 | 5.95 | 312 | 0.93× | 0.02× |
-| `numeric-term-cardinality-agg-high` | 225 | 166 | 1,470 | **1.35×** | 0.15× |
+| Operation | OpenSearch 3.9.0 | Rust | Go | Rust vs OpenSearch | Go vs OpenSearch | Rust vs Go |
+|---|---:|---:|---:|---:|---:|---:|
+| `index-append` | 2,825 | 2,044 | 2,123 | **1.38×** | **1.33×** | **1.04×** |
+| `index-stats` | 10.73 | 2.08 | 0.80 | **5.16×** | **13.48×** | 0.38× |
+| `node-stats` | 13.06 | 3.33 | 1.73 | **3.92×** | **7.54×** | 0.52× |
+| `match-all` | 21.56 | 0.82 | 56.56 | **26.22×** | 0.38× | **68.80×** |
+| `term` | 13.42 | 0.67 | 206 | **20.01×** | 0.07× | **307.40×** |
+| `phrase` | 28.29 | 1.08 | 1,033 | **26.21×** | 0.03× | **956.35×** |
+| `country_agg_uncached` | 11.82 | 34.01 | 1,489 | 0.35× | <0.01× | **43.77×** |
+| `country_agg_cached` | 5.64 | 2.35 | 0.74 | **2.41×** | **7.61×** | 0.32× |
+| `scroll` | 281 | 2,015 | 46,287 | 0.14× | <0.01× | **22.97×** |
+| `expression` | 10.48 | 22.79 | 793 | 0.46× | 0.01× | **34.78×** |
+| `painless_static` | 12.19 | 32.89 | 1,047 | 0.37× | 0.01× | **31.84×** |
+| `painless_dynamic` | 9.28 | 35.53 | 1,040 | 0.26× | <0.01× | **29.27×** |
+| `decay_geo_gauss_function_score` | 11.95 | 15.90 | 355 | 0.75× | 0.03× | **22.34×** |
+| `decay_geo_gauss_script_score` | 10.81 | 37.06 | 929 | 0.29× | 0.01× | **25.07×** |
+| `field_value_function_score` | 6.61 | 3.27 | 231 | **2.02×** | 0.03× | **70.71×** |
+| `field_value_script_score` | 9.30 | 8.31 | 869 | **1.12×** | 0.01× | **104.57×** |
+| `large_terms` | 95.36 | 39.61 | timeout | **2.41×** | — | — |
+| `large_filtered_terms` | 69.01 | 41.26 | timeout | **1.67×** | — | — |
+| `large_prohibited_terms` | 57.92 | 38.80 | 20,413 | **1.49×** | <0.01× | **526.05×** |
+| `desc_sort_population` | 7.92 | 7.03 | 358 | **1.13×** | 0.02× | **50.93×** |
+| `asc_sort_population` | 4.37 | 6.20 | 386 | 0.71× | 0.01× | **62.31×** |
+| `asc_sort_with_after_population` | 4.88 | 5.75 | 202 | 0.85× | 0.02× | **35.12×** |
+| `desc_sort_geonameid` | 8.18 | 7.37 | 788 | **1.11×** | 0.01× | **106.87×** |
+| `desc_sort_with_after_geonameid` | 8.44 | 8.33 | 544 | **1.01×** | 0.02× | **65.31×** |
+| `asc_sort_geonameid` | 7.21 | 6.77 | 254 | **1.06×** | 0.03× | **37.50×** |
+| `asc_sort_with_after_geonameid` | 6.09 | 6.68 | 286 | 0.91× | 0.02× | **42.80×** |
+| `numeric-term-cardinality-agg-high` | 112 | 190 | 1,355 | 0.59× | 0.08× | **7.15×** |
 
-Measured indexing throughput was 29,144 docs/s for OpenSearch, 26,717 for Rust,
-and 14,160 for Go.
+Measured indexing throughput was 8,274 docs/s for OpenSearch, 32,998 for Rust,
+and 12,592 for Go.
+
+**Container memory**
+
+Memory is in GiB. The sampler reads cgroup v2 usage minus inactive file cache
+at 250 ms intervals, using the same metric as `docker stats`. Peaks are the
+highest samples in each phase. The memory ratio divides Go usage by Rust usage,
+so values below 1× favor Go.
+
+| Phase | OpenSearch (GiB) | Rust (GiB) | Go (GiB) | Rust vs Go |
+|---|---:|---:|---:|---:|
+| Bulk indexing peak | 12.71 | 1.65 | 0.99 | 0.60× |
+| At the end of index setup | 12.71 | 1.62 | 0.99 | 0.61× |
+| Scroll peak | 12.75 | 1.63 | 1.57 | 0.96× |
+| High-cardinality `terms` peak | 12.78 | 1.81 | 1.51 | 0.83× |
+| Peak across the benchmark | 12.78 | 1.81 | 1.60 | 0.88× |
+
+The Go container restarted twice after task timeouts. Its benchmark peak
+includes samples from before and after the restarts.
+
+**OpenSearch JVM heap**
+
+OpenSearch also ran with a 4 GiB heap under the same 24 GiB container limit.
+These are single runs per heap size.
+
+| Measurement | 4 GiB heap | 12 GiB heap |
+|---|---:|---:|
+| Indexing throughput (docs/s) | 36,135 | 8,274 |
+| Bulk indexing p50 (ms) | 1,029 | 2,825 |
+| `term` p50 (ms) | 4.57 | 13.42 |
+| `scroll` p50 (ms) | 276 | 281 |
+| `field_value_script_score` p50 (ms) | 5.89 | 9.30 |
+| High-cardinality `terms` p50 (ms) | 113 | 112 |
+| Peak container memory (GiB) | 4.61 | 12.78 |
+
+Both runs recorded zero old-generation collections in the JVM samples. The
+sampled heap use reached 49% at 4 GiB and 18% at 12 GiB, leaving headroom at
+both sizes for this workload. Two memory-only repeats at 120,000 documents
+with a 12 GiB heap measured 20,651 and 29,633 docs/s during bulk indexing,
+showing substantial run-to-run throughput variation.
+
+**Memory at one million documents**
+
+The memory-only runs used fresh indexes at each size and verified document
+counts through the stats API. They used eight bulk clients, four pinned CPUs,
+and a 24 GiB limit per container. OpenSearch used a 12 GiB JVM heap in both runs.
+Idle memory is the median over the final 15 seconds of a 30-second idle period
+following index setup.
+
+| Engine | Bulk peak at 120k (GiB) | Idle at 120k (GiB) | Bulk peak at 1M (GiB) | Idle at 1M (GiB) |
+|---|---:|---:|---:|---:|
+| OpenSearch | 12.70 | 12.71 | 12.74 | 12.75 |
+| Rust | 1.65 | 1.64 | 13.03 | 13.03 |
+| Go | 1.03 | 1.03 | 7.48 | 7.48 |
+
+All three reported zero container out-of-memory kills. The highest raw cgroup
+peak was 13.77 GiB in Rust. At the end of the million-document run, OpenSearch
+reported 18% JVM heap usage and zero old-generation collections.
+
+**Run these benchmarks**
+
+Use four available host CPUs for `--cpuset-cpus`, or omit the flag to let Docker
+schedule them. Keep the CPU set and container memory limit the same for each
+run you compare.
 
 ```bash
-make bench-osb-setup                                   # once: opensearch-benchmark venv
-make bench-quick                                       # minutes: Go + Rust vs the cached reference
-make bench-osb WORKLOAD=geonames PRESET=sample TARGETS=ref,go,rust
-make bench-history                                     # ratios commit by commit
-make profile PORT=9292 SECS=20                         # CPU profile of a running Rust server
+make bench-osb-setup
+make bench-geonames TARGETS=ref,rust,go ARGS='--cpuset-cpus 4-7 --out bench/results/geonames-12g'
+make bench-geonames TARGETS=ref ARGS='--cpuset-cpus 4-7 --heap 4g --out bench/results/geonames-4g'
+
+make bench-geonames-memory TARGETS=ref,rust,go GEONAMES_DOCS=120000 \
+  ARGS='--cpuset-cpus 4-7 --out bench/results/geonames-memory-120k'
+make bench-geonames-memory TARGETS=ref,rust,go GEONAMES_DOCS=1000000 \
+  ARGS='--cpuset-cpus 4-7 --out bench/results/geonames-memory-1m'
+
+make bench-scorecard DIR=bench/results/geonames-12g
+make bench-scorecard DIR=bench/results/geonames-memory-120k
+make bench-scorecard DIR=bench/results/geonames-memory-1m
 ```
+
+`bench-geonames-memory` verifies the indexed document count through the stats API,
+then samples idle memory for 30 seconds. The scorecard shows the bulk peak and
+the median and peak over the last 15 seconds at idle. Each output directory keeps
+the raw per-engine JSON. To compare JVM heaps, use `tasks.*.osb.service_time`,
+`resources_total.mem_peak`, and `jvm.gc.collectors` in `osb-geonames-ref.json`
+from the two runs.
 
 How the benchmarks work, the scorecard format and profiling: [bench/README.md](bench/README.md).
 How the engine executes queries from the index: [docs/engine-design.md](docs/engine-design.md).

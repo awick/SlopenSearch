@@ -35,6 +35,22 @@ make bench-scorecard DIR=bench/results/<timestamp>   # ratio report of one run
 make bench-osb WORKLOAD=geonames PRESET=sample TARGETS=ref,go,rust ARGS="--params ingest_percentage=2"
 ```
 
+`make bench-geonames` runs the 120,000-document three-engine comparison with four
+CPUs, 24 GiB per container, and a 12 GiB OpenSearch heap. Use `TARGETS=ref` and
+`ARGS='--heap 4g --out bench/results/geonames-4g'` for the 4 GiB heap comparison.
+Use distinct `--out` paths for different configurations.
+
+`make bench-geonames-memory GEONAMES_DOCS=120000` and
+`make bench-geonames-memory GEONAMES_DOCS=1000000` run index setup and verify the
+primary document count before measuring idle memory. The bulk peak comes from
+the `index-append` task window. `index_memory` in the per-engine JSON holds the
+verified document count and the median and maximum sampled memory from the last
+15 seconds of a 30-second idle period. The reference JSON also records JVM heap
+and garbage collection counters under `jvm`. Run `make bench-scorecard DIR=...`
+to render these memory metrics in GiB, or get the direct Rust vs Go p50 ratio when
+all three targets ran together. `--cpuset-cpus 4-7` in `ARGS` pins containers to
+the named host CPUs for repeated runs.
+
 | level | harness (`bench/run.py`) | OSB (`bench/osb.py`) | targets |
 |---|---|---|---|
 | `quick` | `tiny` (10 k docs): index, 5 search types × 3 s, updates | geonames `--test-mode` (1 k docs, 1 iteration per task) through the recording proxy | go, rust (+ ref only when no baseline) |
