@@ -249,6 +249,15 @@ container working set during query tasks went from 8.58 to 7.05 GiB. Median
 bulk throughput was 14,651 and 13,619 documents/s, respectively. Each build was
 run once, and the first eligible search builds the postings after indexing.
 
+### Go field sorting and aggregation-only searches, 2026-12-12
+
+In paired warm runs on 120,000 documents, bounded stable sorting reduced
+`desc_sort_geonameid` from 228.74 to 159.56 ms. The same run measured
+`asc_sort_with_after_population` at 161.00 and 169.36 ms. With direct
+collection for `size: 0`, `country_agg_uncached` went from 216.33 to 193.89 ms
+and `numeric-term-cardinality-agg-high` from 320.66 to 296.68 ms. The compared
+responses matched after removing `took`.
+
 ### Native Rust comparison, 2026-12-11
 
 Local release builds were compared against `f2b11e8` on 460,000 documents from

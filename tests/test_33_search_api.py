@@ -1529,6 +1529,15 @@ def test_post_filter_does_not_affect_aggs(client, corpus):
     ]
 
 
+@pytest.mark.parametrize("min_score,total,buckets", [(1.0, 2, 4), (1.01, 0, 0)])
+def test_size_zero_preserves_filtered_total_and_aggregations(client, corpus, min_score, total, buckets):
+    res = _s(client, corpus, {"size": 0, "min_score": min_score, "post_filter": {"term": {"tag": "a"}},
+                              "aggs": {"t": {"terms": {"field": "tag"}}}})
+    assert res["hits"]["hits"] == []
+    assert res["hits"]["total"] == {"value": total, "relation": "eq"}
+    assert len(res["aggregations"]["t"]["buckets"]) == buckets
+
+
 def test_query_does_affect_aggs(client, corpus):
     res = _s(client, corpus, {"query": {"term": {"tag": "a"}}, "aggs": {"t": {"terms": {"field": "tag"}}}})
     assert res["aggregations"]["t"]["buckets"] == [{"key": "a", "doc_count": 2}]
