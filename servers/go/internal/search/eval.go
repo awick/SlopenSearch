@@ -1099,6 +1099,15 @@ func fuzzinessValue(v any, term string) (int, bool) {
 	return 0, false
 }
 
+func maxTermsCount(idx *model.Index) int {
+	if v, ok := settings.Find(idx.Settings, "max_terms_count"); ok {
+		if n, err := strconv.Atoi(settings.ValueString(v)); err == nil {
+			return n
+		}
+	}
+	return 65536
+}
+
 func (c *QueryCtx) evalTerms(field string, raw map[string]any, boost float64) (bool, float64, *apierr.Error) {
 	listRaw, hasList := raw[field]
 	if !hasList {
@@ -1122,12 +1131,7 @@ func (c *QueryCtx) evalTerms(field string, raw map[string]any, boost float64) (b
 			return false, 0, apierr.Parsing("[terms] query does not support [" + mapping.PreviewValue(listRaw) + "] as field value, must be an array")
 		}
 	}
-	maxTerms := 65536
-	if v, ok := settings.Find(c.Idx.Settings, "max_terms_count"); ok {
-		if n, err := strconv.Atoi(settings.ValueString(v)); err == nil {
-			maxTerms = n
-		}
-	}
+	maxTerms := maxTermsCount(c.Idx)
 	if len(list) > maxTerms {
 		reason := fmt.Sprintf("The number of terms [%d] used in the Terms Query request has exceeded the allowed maximum of [%d]. This maximum can be set by changing the [index.max_terms_count] index level setting.", len(list), maxTerms)
 		return false, 0, &apierr.Error{Type: "query_shard_exception", Status: 400, Reason: reason,

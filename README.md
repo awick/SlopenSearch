@@ -227,6 +227,17 @@ make bench-geonames TARGETS=go \
   ARGS='--include-tasks country_agg_uncached --cpuset-cpus 4-7 --params ingest_percentage=8.7 --params iterations=5'
 ```
 
+### Go keyword postings, 2026-12-12
+
+Exact keyword `term` and inline `terms` queries can use per-field postings to
+find candidates in document order. The first eligible request builds the
+postings for its search view.
+
+In six alternating warm requests per build on 120,000 `geonames` documents,
+`term` fell from 207.33 to 0.61 ms and `large_terms` fell from 307.80 to
+100.84 ms. Both builds used the same four pinned CPUs, and their responses
+matched after removing `took`.
+
 ### Native Rust comparison, 2026-12-11
 
 Local release builds were compared against `f2b11e8` on 460,000 documents from

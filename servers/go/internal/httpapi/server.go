@@ -1114,7 +1114,7 @@ func (s *Server) handleCount(w http.ResponseWriter, r *http.Request, name string
 		} else {
 			shards += idx.NumShards()
 		}
-		for _, id := range idx.Order {
+		for _, id := range search.CandidateDocs(idx, q) {
 			doc, live := idx.Docs[id]
 			if !live {
 				continue

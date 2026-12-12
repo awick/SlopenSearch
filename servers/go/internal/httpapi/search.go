@@ -596,7 +596,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 				shards += idx.NumShards()
 			}
 			shardScore := prepareShardScore(idx, q, dfsSearch)
-			for pos, id := range idx.Order {
+			for pos, id := range search.CandidateDocs(idx, q) {
 				if !sf.allows(idx, id) {
 					continue
 				}
