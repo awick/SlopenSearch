@@ -4141,37 +4141,17 @@ func (c *QueryCtx) applyScoreFunction(fn map[string]any, baseScore float64) (flo
 		if !present || len(vals) == 0 {
 			return 1, nil
 		}
+		if geo := c.prepareGeoDecay(field, spec); geo != nil {
+			return geo.score(fnName, vals[0]), nil
+		}
 		def, _ := mapping.FieldDef(c.Idx, field)
 		ftype, _ := def["type"].(string)
 		decayV := 0.5
 		if d, ok := jsonv.ToFloat(spec["decay"]); ok {
 			decayV = d
 		}
-		geo := ftype == "geo_point" || ftype == "geo_shape"
-		if !geo {
-			switch spec["origin"].(type) {
-			case map[string]any, []any:
-				geo = true
-			}
-		}
 		var dist, scale, offset float64
-		if geo {
-			olat, olon, ok := GeoPointOf(spec["origin"])
-			if !ok {
-				return 1, nil
-			}
-			lat, lon, ok := GeoPointOf(vals[0])
-			if !ok {
-				return 1, nil
-			}
-			dist = HaversineMeters(olat, olon, lat, lon)
-			if s, ok := parseDistanceMeters(spec["scale"]); ok {
-				scale = s
-			}
-			if o, ok := parseDistanceMeters(spec["offset"]); ok {
-				offset = o
-			}
-		} else if ftype == "date" || ftype == "date_nanos" {
+		if ftype == "date" || ftype == "date_nanos" {
 			origin, ok := decayDateMillis(def, spec["origin"])
 			if !ok {
 				origin = 0
@@ -4201,25 +4181,7 @@ func (c *QueryCtx) applyScoreFunction(fn map[string]any, baseScore float64) (flo
 			}
 			dist = math.Abs(val - origin)
 		}
-		if dist <= offset {
-			return 1, nil
-		}
-		if scale <= 0 {
-			return 1, nil
-		}
-		x := (dist - offset) / scale
-		switch fnName {
-		case "gauss":
-			return math.Pow(decayV, x*x), nil
-		case "exp":
-			return math.Pow(decayV, x), nil
-		case "linear":
-			v := 1 - (1-decayV)*x
-			if v < 0 {
-				return 0, nil
-			}
-			return v, nil
-		}
+		return functionDecayScore(fnName, dist, scale, offset, decayV), nil
 	}
 	return 1, nil
 }

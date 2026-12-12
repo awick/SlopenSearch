@@ -17,6 +17,7 @@ type QueryPlan struct {
 	keywordTerms map[termsListKey]map[string]struct{}
 	phrases      map[phraseKey]phraseQuery
 	scripts      map[queryScriptKey]*CompiledScript
+	geoDecay     map[geoDecayKey]*geoFunctionDecay
 }
 
 type phraseKey struct {

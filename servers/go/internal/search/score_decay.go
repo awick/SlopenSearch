@@ -7,13 +7,18 @@ package search
 
 import (
 	"math"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"slopensearch/internal/dates"
 	"slopensearch/internal/geohash"
+	"slopensearch/internal/jsonv"
+	"slopensearch/internal/mapping"
+	"slopensearch/internal/model"
 	"slopensearch/internal/painless"
 )
 
@@ -21,14 +26,21 @@ import (
 // once (the Java classes cache it per script): the origin, the offset and the
 // scaling factor of the curve.
 type decayParams struct {
-	lat, lon float64 // geo origin
-	origin   int64   // date origin (epoch millis)
-	offset   float64
-	scaling  float64
-	err      *painless.RuntimeError
+	lon     float64 // geo origin longitude
+	latRad  float64
+	latCos  float64
+	origin  int64 // date origin (epoch millis)
+	offset  float64
+	scaling float64
+	err     *painless.RuntimeError
 }
 
-var decayCache sync.Map // "kind\x00origin\x00scale\x00offset\x00decay" -> *decayParams
+type decayCacheKey struct {
+	kind, curve, origin, scale, offset string
+	decay                              uint64
+}
+
+var decayCache sync.Map // decayCacheKey -> *decayParams
 
 // decayScaling is the scaling factor of the curve: the distance (scale) at
 // which the score is decay.
@@ -63,7 +75,7 @@ func decayRtErr(off int, typ, reason string) *painless.RuntimeError {
 func decayParamsFor(kind, curve string, a []any, off int) *decayParams {
 	originS, scaleS, offsetS := painless.ToString(a[0]), painless.ToString(a[1]), painless.ToString(a[2])
 	decay := painless.F64(a[3])
-	key := kind + curve + "\x00" + originS + "\x00" + scaleS + "\x00" + offsetS + "\x00" + strconv.FormatFloat(decay, 'g', -1, 64)
+	key := decayCacheKey{kind, curve, originS, scaleS, offsetS, math.Float64bits(decay)}
 	if v, ok := decayCache.Load(key); ok {
 		return v.(*decayParams)
 	}
@@ -82,7 +94,9 @@ func decayParamsFor(kind, curve string, a []any, off int) *decayParams {
 			}
 			p.err = decayRtErr(off, "number_format_exception", "For input string: \""+bad+"\"")
 		}
-		p.lat, p.lon, p.offset, p.scaling = lat, lon, offset, decayScaling(curve, scale, decay)
+		p.lon, p.offset, p.scaling = lon, offset, decayScaling(curve, scale, decay)
+		p.latRad = lat * (math.Pi / 180)
+		p.latCos = math.Cos(p.latRad)
 	} else {
 		origin, ok := parseDecayDate(originS)
 		if !ok {
@@ -99,7 +113,9 @@ func decayParamsFor(kind, curve string, a []any, off int) *decayParams {
 		}
 		p.origin, p.offset, p.scaling = origin, float64(offset), decayScaling(curve, float64(scale), decay)
 	}
-	if len(key) < 512 {
+	var buf [32]byte
+	decayLen := len(strconv.AppendFloat(buf[:0], decay, 'g', -1, 64))
+	if len(kind)+len(curve)+len(originS)+len(scaleS)+len(offsetS)+decayLen+4 < 512 {
 		decayCache.Store(key, p)
 	}
 	return p
@@ -121,7 +137,7 @@ func decayBindings(m map[string]func(args []any, off int) (any, *painless.Runtim
 			}
 			// doc values hold the point quantized to Lucene's 32-bit encoding
 			lat, lon := quantizeLat(gp.Lat), quantizeLon(gp.Lon)
-			distance := arcDistanceMeters(p.lat, p.lon, lat, lon)
+			distance := arcDistanceFrom(p.latRad, p.latCos, p.lon, lat, lon)
 			distance = math.Max(0.0, distance-p.offset)
 			return decayScore(curve, p.scaling, distance), nil
 		}
@@ -148,14 +164,98 @@ func decayBindings(m map[string]func(args []any, off int) (any, *painless.Runtim
 
 // arcDistanceMeters is GeoDistance.ARC: Lucene's SloppyMath.haversinMeters.
 func arcDistanceMeters(lat1, lon1, lat2, lon2 float64) float64 {
+	x1 := lat1 * (math.Pi / 180)
+	return arcDistanceFrom(x1, math.Cos(x1), lon1, lat2, lon2)
+}
+
+func arcDistanceFrom(originRad, originCos, lon1, lat2, lon2 float64) float64 {
 	const toMeters = 6_371_008.7714
 	rad := math.Pi / 180
-	x1, x2 := lat1*rad, lat2*rad
-	h1 := 1 - math.Cos(x1-x2)
+	x2 := lat2 * rad
+	h1 := 1 - math.Cos(originRad-x2)
 	h2 := 1 - math.Cos((lon1-lon2)*rad)
-	h := h1 + math.Cos(x1)*math.Cos(x2)*h2
+	h := h1 + originCos*math.Cos(x2)*h2
 	h = math.Float64frombits(math.Float64bits(h) & 0xFFFFFFFFFFFFFFF8)
 	return toMeters * 2 * math.Asin(math.Min(1, math.Sqrt(h*0.5)))
+}
+
+type geoDecayKey struct {
+	index *model.Index
+	spec  unsafe.Pointer
+	field string
+}
+
+type geoFunctionDecay struct {
+	lat, lon, cosLat  float64
+	scale, offset, by float64
+	valid             bool
+}
+
+func (c *QueryCtx) prepareGeoDecay(field string, spec map[string]any) *geoFunctionDecay {
+	key := geoDecayKey{c.Idx, reflect.ValueOf(spec).UnsafePointer(), field}
+	if c.plan != nil {
+		if decay, ok := c.plan.geoDecay[key]; ok {
+			return decay
+		}
+	}
+	def, _ := mapping.FieldDef(c.Idx, field)
+	ftype, _ := def["type"].(string)
+	geo := ftype == "geo_point" || ftype == "geo_shape"
+	switch spec["origin"].(type) {
+	case map[string]any, []any:
+		geo = true
+	}
+	var p *geoFunctionDecay
+	if geo {
+		lat, lon, valid := GeoPointOf(spec["origin"])
+		scale, _ := parseDistanceMeters(spec["scale"])
+		offset, _ := parseDistanceMeters(spec["offset"])
+		by, ok := jsonv.ToFloat(spec["decay"])
+		if !ok {
+			by = 0.5
+		}
+		p = &geoFunctionDecay{lat, lon, math.Cos(lat * (math.Pi / 180)), scale, offset, by, valid}
+	}
+	if c.plan != nil {
+		if c.plan.geoDecay == nil {
+			c.plan.geoDecay = make(map[geoDecayKey]*geoFunctionDecay)
+		}
+		c.plan.geoDecay[key] = p
+	}
+	return p
+}
+
+func (p *geoFunctionDecay) score(curve string, value any) float64 {
+	lat, lon, ok := GeoPointOf(value)
+	if !ok || !p.valid || p.scale <= 0 {
+		return 1
+	}
+	rad := math.Pi / 180
+	sinLat := math.Sin((lat - p.lat) * rad / 2)
+	sinLon := math.Sin((lon - p.lon) * rad / 2)
+	a := sinLat*sinLat + p.cosLat*math.Cos(lat*rad)*sinLon*sinLon
+	distance := 2 * 6371008.8 * math.Asin(math.Sqrt(a))
+	return functionDecayScore(curve, distance, p.scale, p.offset, p.by)
+}
+
+func functionDecayScore(curve string, dist, scale, offset, by float64) float64 {
+	if dist <= offset || scale <= 0 {
+		return 1
+	}
+	x := (dist - offset) / scale
+	switch curve {
+	case "gauss":
+		return math.Pow(by, x*x)
+	case "exp":
+		return math.Pow(by, x)
+	case "linear":
+		v := 1 - (1-by)*x
+		if v < 0 {
+			return 0
+		}
+		return v
+	}
+	return 1
 }
 
 const (

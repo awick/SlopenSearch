@@ -199,6 +199,10 @@ with 120,000 `geonames` documents. Responses matched after removing `took`.
 | `field_value_script_score` | 458 → 341 ms |
 | `decay_geo_gauss_script_score` | 590 → 710 ms |
 
+In a separate paired run, preparing geographic decay parameters reduced
+`decay_geo_gauss_function_score` from 317 to 271 ms. The script variant
+measured 520 and 516 ms in that run. Both variants returned matching responses.
+
 ### Go terms with a numeric sum, 2026-12-12
 
 For a keyword `terms` aggregation with a single numeric `sum`, Go reads the
