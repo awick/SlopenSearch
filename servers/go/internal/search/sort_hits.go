@@ -1,6 +1,7 @@
 package search
 
 import (
+	"container/heap"
 	"sort"
 
 	"slopensearch/internal/apierr"
@@ -9,11 +10,7 @@ import (
 	"slopensearch/internal/painless"
 )
 
-// SortHits sorts hits by field sort specs (stable). It first checks that each
-// sorted field can be sorted on in every index (geo_distance, nested path, sort
-// mode, text and other non-sortable types, doc values) and computes _script sort
-// values, which it stores in the specs.
-func SortHits(hits []MultiHit, specs []SortSpec, indices []*model.Index) *apierr.Error {
+func prepareSort(hits []MultiHit, specs []SortSpec, indices []*model.Index) *apierr.Error {
 	for _, sp := range specs {
 		if sp.Field == "_score" || sp.Field == "_doc" || sp.Field == "_id" || sp.Field == "_index" || sp.Field == "_script" || sp.Field == "_shard_doc" {
 			continue
@@ -106,9 +103,23 @@ func SortHits(hits []MultiHit, specs []SortSpec, indices []*model.Index) *apierr
 			sp.ScriptVals[h.Idx.Name+"\x00"+h.Id] = v
 		}
 	}
+	return nil
+}
+
+// SortHits validates the sort and returns up to limit hits in stable order.
+// A negative limit retains all hits.
+func SortHits(hits []MultiHit, specs []SortSpec, indices []*model.Index, limit int) ([]MultiHit, *apierr.Error) {
+	if err := prepareSort(hits, specs, indices); err != nil {
+		return nil, err
+	}
+	if limit == 0 {
+		return hits[:0], nil
+	}
 	if len(hits) > 1 && len(specs) > 0 {
-		// Bound the extra memory for requests that sort on many fields.
 		const maxSortKeys = 1 << 20
+		if limit > 0 && limit <= len(hits)/4 && len(specs) <= maxSortKeys/(limit+1) {
+			return topSortHits(hits, specs, limit), nil
+		}
 		if len(specs) > 1 && len(specs) > maxSortKeys/len(hits) {
 			sort.SliceStable(hits, func(i, j int) bool {
 				for _, spec := range specs {
@@ -118,17 +129,80 @@ func SortHits(hits []MultiHit, specs []SortSpec, indices []*model.Index) *apierr
 				}
 				return false
 			})
-			return nil
-		}
-		keys := make([]sortKey, 0, len(hits)*len(specs))
-		for _, hit := range hits {
-			for _, spec := range specs {
-				keys = append(keys, keyForHit(hit, spec))
+		} else {
+			keys := make([]sortKey, 0, len(hits)*len(specs))
+			for _, hit := range hits {
+				for _, spec := range specs {
+					keys = append(keys, keyForHit(hit, spec))
+				}
 			}
+			sort.Stable(hitsWithSortKeys{hits, specs, keys})
 		}
-		sort.Stable(hitsWithSortKeys{hits, specs, keys})
 	}
-	return nil
+	if limit > 0 && limit < len(hits) {
+		hits = hits[:limit]
+	}
+	return hits, nil
+}
+
+func topSortHits(hits []MultiHit, specs []SortSpec, limit int) []MultiHit {
+	top := topSortHeap{
+		specs: specs,
+		keys:  make([]sortKey, (limit+1)*len(specs)),
+		pos:   make([]int, limit+1),
+		slots: make([]int, limit),
+	}
+	fill := func(slot, pos int) {
+		top.pos[slot] = pos
+		for i, spec := range specs {
+			top.keys[slot*len(specs)+i] = keyForHit(hits[pos], spec)
+		}
+	}
+	for i := range limit {
+		top.slots[i] = i
+		fill(i, i)
+	}
+	heap.Init(&top)
+	for i := limit; i < len(hits); i++ {
+		fill(limit, i)
+		last := top.slots[0]
+		if !top.before(limit, last) {
+			continue
+		}
+		n := len(specs)
+		copy(top.keys[last*n:(last+1)*n], top.keys[limit*n:])
+		top.pos[last] = i
+		heap.Fix(&top, 0)
+	}
+	sort.Sort(sort.Reverse(&top))
+	selected := make([]MultiHit, limit)
+	for i, slot := range top.slots {
+		selected[i] = hits[top.pos[slot]]
+	}
+	return selected
+}
+
+type topSortHeap struct {
+	specs []SortSpec
+	keys  []sortKey
+	pos   []int
+	slots []int
+}
+
+func (h *topSortHeap) Len() int           { return len(h.slots) }
+func (h *topSortHeap) Less(i, j int) bool { return h.before(h.slots[j], h.slots[i]) }
+func (h *topSortHeap) Swap(i, j int)      { h.slots[i], h.slots[j] = h.slots[j], h.slots[i] }
+func (*topSortHeap) Push(any)             { panic("top sort heap has fixed size") }
+func (*topSortHeap) Pop() any             { panic("top sort heap has fixed size") }
+
+func (h *topSortHeap) before(i, j int) bool {
+	a, b := i*len(h.specs), j*len(h.specs)
+	for k, spec := range h.specs {
+		if cmp := compareSortKeys(h.keys[a+k], h.keys[b+k], spec); cmp != 0 {
+			return sortBefore(cmp, spec.Desc)
+		}
+	}
+	return h.pos[i] < h.pos[j]
 }
 
 type hitsWithSortKeys struct {

@@ -853,13 +853,19 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 			return matched[i].Score > matched[j].Score
 		})
 	}
+	trackScores, _ := body["track_scores"].(bool)
 	if sortedByField {
-		if err := search.SortHits(matched, searchSortSpecs, indices); err != nil {
+		limit := -1
+		if scrollParam == "" && body["collapse"] == nil && !trackScores && !hasScoreSort {
+			limit = from + size
+		}
+		var err *apierr.Error
+		matched, err = search.SortHits(matched, searchSortSpecs, indices, limit)
+		if err != nil {
 			writeError(w, err)
 			return
 		}
 	}
-	trackScores, _ := body["track_scores"].(bool)
 	collapseFields := map[string]map[string]any{}
 	collapseInner := map[string]map[string]any{}
 	if body["collapse"] != nil {

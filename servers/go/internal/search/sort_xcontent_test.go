@@ -1,6 +1,27 @@
 package search
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
+
+func TestBoundedSortMatchesStablePrefix(t *testing.T) {
+	hits := make([]MultiHit, 96)
+	for i := range hits {
+		hits[i] = MultiHit{Id: string(rune('a' + i)), Score: float64(i % 3), DocOrdinal: i%4 + 1}
+	}
+	specs := []SortSpec{{Field: "_score", Desc: true}, {Field: "_doc"}}
+	full, err := SortHits(slices.Clone(hits), specs, nil, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, limit := range []int{0, 1, 7, 17, 24, 25, 95} {
+		got, err := SortHits(slices.Clone(hits), specs, nil, limit)
+		if err != nil || !slices.EqualFunc(got, full[:limit], func(a, b MultiHit) bool { return a.Id == b.Id }) {
+			t.Fatalf("limit %d: sort returned a different prefix or error %v", limit, err)
+		}
+	}
+}
 
 // Expected reasons from OpenSearch 3.9 (test_field_sort_parse_error and probes).
 func TestCheckSortClauses(t *testing.T) {
