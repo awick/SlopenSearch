@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -478,7 +479,6 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		return
 	}
 	scrollParam := r.URL.Query().Get("scroll")
-	scrollID := ""
 	restInt := r.URL.Query().Get("rest_total_hits_as_int") == "true"
 	if scrollParam != "" {
 		if verr := validateScrollParams(r, body, from, size); verr != nil {
@@ -712,7 +712,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 			allScoreSort = false
 		}
 	}
-	sortedByField := len(searchSortSpecs) > 0 && !allScoreSort
+	sortedByField := len(searchSortSpecs) > 0 && (!allScoreSort || !searchSortSpecs[0].Desc)
 	for _, sp := range searchSortSpecs {
 		if sp.Field == "_shard_doc" && pitCtx == nil {
 			writeError(w, &apierr.Error{Type: "action_request_validation_exception", Status: 400,
@@ -863,7 +863,22 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 	if !collectTotal {
 		total = len(matched)
 	}
+	trackScores, _ := body["track_scores"].(bool)
+	omitScores := sortedByField && !hasScoreSort && !trackScores
+	maxScoreAllowed := len(searchSortSpecs) == 0 || trackScores ||
+		(searchSortSpecs[0].Field == "_score" && searchSortSpecs[0].Desc)
+	bestScore := math.Inf(-1)
+	updateBestScore := func(hits []search.MultiHit) {
+		if maxScoreAllowed && size > 0 {
+			for _, h := range hits {
+				if h.Score > bestScore {
+					bestScore = h.Score
+				}
+			}
+		}
+	}
 	if after, ok := body["search_after"].([]any); ok && len(after) > 0 && len(searchSortSpecs) > 0 {
+		updateBestScore(matched)
 		kept := matched[:0]
 		for _, h := range matched {
 			if search.IsAfter(h, searchSortSpecs, after) {
@@ -876,12 +891,12 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		writeError(w, rerr)
 		return
 	}
-	if len(searchSortSpecs) == 0 {
+	updateBestScore(matched)
+	if !sortedByField {
 		sort.SliceStable(matched, func(i, j int) bool {
 			return matched[i].Score > matched[j].Score
 		})
 	}
-	trackScores, _ := body["track_scores"].(bool)
 	if sortedByField {
 		limit := -1
 		if scrollParam == "" && body["collapse"] == nil && !trackScores && !hasScoreSort {
@@ -913,11 +928,6 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		end = len(matched)
 	}
 	page := matched[from:end]
-	if scrollParam != "" {
-		sid := s.storeScroll(matched, end, size, total, restInt)
-		defer func() { _ = sid }()
-		scrollID = sid
-	}
 
 	srcIncludes, srcExcludes, omitSource, bodyHasSource := search.ParseSourceFilter(body)
 	qIncludes, qExcludes, qOmit, qHas := sourceFilterFromQuery(r.URL.Query())
@@ -1028,26 +1038,18 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 	if vals, has := r.URL.Query()["seq_no_primary_term"]; has {
 		seqNoTermFlag = vals[0] == "true"
 	}
-	omitScores := sortedByField && !hasScoreSort && !trackScores
-	maxScoreAllowed := !sortedByField || trackScores || (len(searchSortSpecs) > 0 && searchSortSpecs[0].Field == "_score" && searchSortSpecs[0].Desc)
 	var maxScore any
 	if maxScoreAllowed && len(indices) == 0 {
 		maxScore = 0.0
-	} else if maxScoreAllowed && len(page) > 0 {
-		m := page[0].Score
-		for _, h := range page[1:] {
-			if h.Score > m {
-				m = h.Score
-			}
-		}
-		maxScore = search.ScoreJSON(m)
-		if math.IsInf(m, 0) || math.IsNaN(m) {
-			maxScore = nil
-		}
+	} else if !math.IsInf(bestScore, 0) && !math.IsNaN(bestScore) {
+		maxScore = search.ScoreJSON(bestScore)
 	}
 	trackTotal := true
 	trackTotalVal := 10000
 	trackExplicit := false
+	if scrollParam != "" {
+		trackTotalVal = -1
+	}
 	if tv, has := body["track_total_hits"]; has {
 		switch t := tv.(type) {
 		case bool:
@@ -1187,7 +1189,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 				entry["_explanation"] = exp
 			}
 		}
-		if sortedByField && len(searchSortSpecs) > 0 && !allScoreSort {
+		if sortedByField {
 			sortVals := make([]any, 0, len(searchSortSpecs))
 			for _, sp := range searchSortSpecs {
 				sortVals = append(sortVals, search.SortOutputValue(h, sp))
@@ -1437,8 +1439,34 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 			resp["processor_results"] = verboseResults
 		}
 	}
-	if scrollID != "" {
-		resp["_scroll_id"] = scrollID
+	orderSearchHits(resp)
+	if scrollParam != "" {
+		ctx := &scrollContext{
+			hits: matched, pos: end, size: size, total: total, restInt: restInt,
+			omitScores: omitScores, maxScore: maxScore, shards: shardStatusObject(shards, failedShards, shardFailures),
+			source: make(map[*model.Index]scrollSource, len(indices)),
+		}
+		for _, idx := range indices {
+			src := scrollSource{includes: srcIncludes, excludes: srcExcludes, omit: omitSource}
+			if !requestSourceExplicit {
+				inc, exc, enabled := mappingSourceSpec(idx)
+				src = scrollSource{includes: inc, excludes: exc, omit: !enabled || omitSource}
+			}
+			ctx.source[idx] = src
+		}
+		if sortedByField {
+			ctx.sortWidth = len(searchSortSpecs)
+			ctx.sortValues = make([]any, 0, (len(matched)-end)*ctx.sortWidth)
+			for _, h := range matched[end:] {
+				for _, spec := range searchSortSpecs {
+					ctx.sortValues = append(ctx.sortValues, search.SortOutputValue(h, spec))
+				}
+			}
+			ctx.sortStart = end
+		}
+		resp["_scroll_id"] = s.storeScroll(ctx)
+		writeJSON(w, 200, orderSearchResponse(resp))
+		return
 	}
 	if pitID != "" {
 		ordered := ojson.Object{{K: "pit_id", V: pitID}}
@@ -1766,6 +1794,35 @@ func shardStatusObject(total, failed int, failures []any) map[string]any {
 		out["failures"] = failures
 	}
 	return out
+}
+
+func orderSearchHit(hit map[string]any) ojson.Object {
+	keys := [...]string{"_shard", "_node", "_index", "_id", "_version", "_seq_no", "_primary_term", "_score",
+		"_routing", "_source", "fields", "highlight", "sort", "matched_queries", "_explanation", "inner_hits"}
+	ordered := make(ojson.Object, 0, len(hit))
+	for _, key := range keys {
+		if value, ok := hit[key]; ok {
+			ordered = append(ordered, ojson.KV{K: key, V: value})
+		}
+	}
+	if len(ordered) < len(hit) {
+		for _, key := range jsonv.SortedKeys(hit) {
+			if !slices.Contains(keys[:], key) {
+				ordered = append(ordered, ojson.KV{K: key, V: hit[key]})
+			}
+		}
+	}
+	return ordered
+}
+
+func orderSearchHits(resp map[string]any) {
+	hits, _ := resp["hits"].(map[string]any)
+	list, _ := hits["hits"].([]any)
+	for i, item := range list {
+		if hit, ok := item.(map[string]any); ok {
+			list[i] = orderSearchHit(hit)
+		}
+	}
 }
 
 // orderSearchResponse renders the top-level search response keys in the

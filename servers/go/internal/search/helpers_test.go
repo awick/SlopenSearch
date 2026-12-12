@@ -152,7 +152,7 @@ func TestParseSortSpecs(t *testing.T) {
 		desc  []bool
 	}{
 		{`"n"`, "", []string{"n"}, []bool{false}},
-		{`[{"n":"desc"},"_score",{"tag":{"order":"ASC"}}]`, "", []string{"n", "_score", "tag"}, []bool{true, false, false}},
+		{`[{"n":"desc"},"_score",{"tag":{"order":"ASC"}}]`, "", []string{"n", "_score", "tag"}, []bool{true, true, false}},
 		{`null`, "n:desc,tag", []string{"n", "tag"}, []bool{true, false}},
 		{`[""]`, "", nil, nil},
 	}

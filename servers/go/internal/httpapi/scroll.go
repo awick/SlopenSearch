@@ -8,15 +8,28 @@ import (
 	"time"
 
 	"slopensearch/internal/apierr"
+	"slopensearch/internal/model"
 	"slopensearch/internal/search"
 )
 
 type scrollContext struct {
-	hits    []search.MultiHit
-	pos     int
-	size    int
-	total   int
-	restInt bool
+	hits       []search.MultiHit
+	pos        int
+	size       int
+	total      int
+	restInt    bool
+	omitScores bool
+	maxScore   any
+	shards     map[string]any
+	source     map[*model.Index]scrollSource
+	sortWidth  int
+	sortStart  int
+	sortValues []any
+}
+
+type scrollSource struct {
+	includes, excludes []string
+	omit               bool
 }
 
 func (s *Server) newScrollID() string {
@@ -26,10 +39,10 @@ func (s *Server) newScrollID() string {
 	return fmt.Sprintf("slopensearch-scroll-%d", s.scrollCounter)
 }
 
-func (s *Server) storeScroll(hits []search.MultiHit, pos, size, total int, restInt bool) string {
+func (s *Server) storeScroll(ctx *scrollContext) string {
 	sid := s.newScrollID()
 	s.scrollMu.Lock()
-	s.scrolls[sid] = &scrollContext{hits: hits, pos: pos, size: size, total: total, restInt: restInt}
+	s.scrolls[sid] = ctx
 	s.scrollMu.Unlock()
 	return sid
 }
@@ -186,10 +199,20 @@ func (s *Server) handleScroll(w http.ResponseWriter, r *http.Request, rest []str
 	s.scrollMu.Unlock()
 
 	hits := make([]any, 0, len(page))
-	for _, h := range page {
-		hits = append(hits, map[string]any{
-			"_index": h.Idx.Name, "_id": h.Id, "_score": search.ScoreJSON(h.Score), "_source": h.Doc,
-		})
+	for i, h := range page {
+		var score any
+		if !ctx.omitScores {
+			score = search.ScoreJSON(h.Score)
+		}
+		hit := map[string]any{"_index": h.Idx.Name, "_id": h.Id, "_score": score}
+		if src := ctx.source[h.Idx]; !src.omit {
+			hit["_source"] = search.FilterSource(h.Doc, src.includes, src.excludes)
+		}
+		if ctx.sortWidth > 0 {
+			pos := (start + i - ctx.sortStart) * ctx.sortWidth
+			hit["sort"] = ctx.sortValues[pos : pos+ctx.sortWidth]
+		}
+		hits = append(hits, orderSearchHit(hit))
 	}
 	var totalOut any = map[string]any{"value": total, "relation": "eq"}
 	if restInt {
@@ -199,14 +222,14 @@ func (s *Server) handleScroll(w http.ResponseWriter, r *http.Request, rest []str
 		"_scroll_id": sid,
 		"took":       1,
 		"timed_out":  false,
-		"_shards":    map[string]any{"total": 1, "successful": 1, "skipped": 0, "failed": 0},
+		"_shards":    ctx.shards,
 		"hits": map[string]any{
 			"total":     totalOut,
-			"max_score": nil,
+			"max_score": ctx.maxScore,
 			"hits":      hits,
 		},
 	}
-	writeJSON(w, 200, resp)
+	writeJSON(w, 200, orderSearchResponse(resp))
 }
 
 func (s *Server) clearScroll(w http.ResponseWriter, r *http.Request, rest []string) {

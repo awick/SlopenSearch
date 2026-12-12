@@ -42,10 +42,10 @@ func ParseSortSpecs(bodySort any, uriSort string) ([]SortSpec, *apierr.Error) {
 			if t == "" {
 				return nil
 			}
-			out = append(out, SortSpec{Field: t})
+			out = append(out, SortSpec{Field: t, Desc: t == "_score"})
 		case map[string]any:
 			for field, v := range t {
-				sp := SortSpec{Field: field}
+				sp := SortSpec{Field: field, Desc: field == "_score"}
 				switch ov := v.(type) {
 				case string:
 					if !validSortOrder(ov) {

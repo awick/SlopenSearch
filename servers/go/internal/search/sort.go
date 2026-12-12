@@ -187,32 +187,27 @@ func SortOutputValue(h MultiHit, sp SortSpec) any {
 		return "-Infinity"
 	}
 	if missing {
-		numeric := false
-		if def, ok := mapping.FieldDef(h.Idx, sp.Field); ok {
-			t, _ := def["type"].(string)
-			numeric = mapping.IsNumericType(t)
+		def, _ := mapping.FieldDef(h.Idx, sp.Field)
+		fieldType, _ := def["type"].(string)
+		numeric := mapping.IsNumericType(fieldType)
+		effectiveType := fieldType
+		if sp.NumericType != "" {
+			effectiveType = sp.NumericType
 		}
-		if numeric && !sp.HasMissing {
-			switch sp.NumericType {
+		if numeric {
+			first, _ := sp.Missing.(string)
+			useMin := sp.Desc != (first == "_first")
+			switch effectiveType {
 			case "long", "date_nanos":
-				if sp.Desc {
-					return int64(-9223372036854775808)
+				if useMin {
+					return int64(math.MinInt64)
 				}
-				return int64(9223372036854775807)
+				return int64(math.MaxInt64)
 			case "integer", "short", "byte":
-				if sp.Desc {
-					return int64(-2147483648)
+				if useMin {
+					return int64(math.MinInt32)
 				}
-				return int64(2147483647)
-			}
-			if def, ok := mapping.FieldDef(h.Idx, sp.Field); ok {
-				t, _ := def["type"].(string)
-				if t == "integer" || t == "long" || t == "short" || t == "byte" {
-					if sp.Desc {
-						return int64(-2147483648)
-					}
-					return int64(2147483647)
-				}
+				return int64(math.MaxInt32)
 			}
 		}
 		if !numeric {
