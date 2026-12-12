@@ -111,6 +111,7 @@ func prepareShardScore(idx *model.Index, query map[string]any, dfs bool) func(st
 func shardScoreMultipliers(idx *model.Index, field string, tokens []string, shards int, dfs bool) []float64 {
 	type counts struct{ docs, matches int }
 	groups := make([]counts, shards)
+	postings, indexed := search.TextTermCandidates(idx, field, tokens)
 	for _, did := range idx.Order {
 		doc, live := idx.Docs[did]
 		if !live {
@@ -124,6 +125,9 @@ func shardScoreMultipliers(idx *model.Index, field string, tokens []string, shar
 			}
 		}
 		groups[group].docs++
+		if indexed {
+			continue
+		}
 		qc := search.NewQueryCtxForDoc(idx, did, doc)
 		vals, present := qc.Values(field)
 		if !present {
@@ -143,6 +147,13 @@ func shardScoreMultipliers(idx *model.Index, field string, tokens []string, shar
 		if found {
 			groups[group].matches++
 		}
+	}
+	for _, posting := range postings {
+		group := 0
+		if !dfs {
+			group = idx.DocShard(posting.ID)
+		}
+		groups[group].matches++
 	}
 	multipliers := make([]float64, len(groups))
 	for i, count := range groups {

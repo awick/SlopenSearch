@@ -238,6 +238,17 @@ In six alternating warm requests per build on 120,000 `geonames` documents,
 100.84 ms. Both builds used the same four pinned CPUs, and their responses
 matched after removing `took`.
 
+The same paired setup measured `phrase` at 538.95 ms before text postings and
+0.40 ms with postings. Candidate selection uses a required token, then checks
+phrase positions and computes the score for each candidate. Shard scoring
+also reuses token postings for document frequencies.
+
+In separate persistent Docker runs on 1,000,000 documents with four CPUs and
+a 24 GiB limit, warm `term` went from 2,176.23 to 0.79 ms. Peak sampled
+container working set during query tasks went from 8.58 to 7.05 GiB. Median
+bulk throughput was 14,651 and 13,619 documents/s, respectively. Each build was
+run once, and the first eligible search builds the postings after indexing.
+
 ### Native Rust comparison, 2026-12-11
 
 Local release builds were compared against `f2b11e8` on 460,000 documents from

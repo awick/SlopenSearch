@@ -30,3 +30,32 @@ func TestKeywordCandidatesKeepOrderAndNormalize(t *testing.T) {
 		t.Fatal("a query over the term limit must use the evaluator")
 	}
 }
+
+func TestPhraseCandidatesLeavePositionChecksToEvaluator(t *testing.T) {
+	idx := model.NewIndex("items")
+	idx.Mappings["properties"] = map[string]any{"title": map[string]any{"type": "text"}}
+	idx.Order = []string{"ordered", "reversed", "other"}
+	idx.DocValues = map[string]map[string][]any{
+		"ordered":  {"title": {"Red blue"}},
+		"reversed": {"title": {"blue red"}},
+		"other":    {"title": {"red green"}},
+	}
+	for _, id := range idx.Order {
+		idx.Docs[id] = map[string]any{}
+	}
+	query := map[string]any{"match_phrase": map[string]any{"title": "red blue"}}
+	var visited, matched []string
+	for _, id := range CandidateDocs(idx, query) {
+		visited = append(visited, id)
+		ok, _, err := NewQueryCtxForDoc(idx, id, idx.Docs[id]).Eval(query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok {
+			matched = append(matched, id)
+		}
+	}
+	if !reflect.DeepEqual(visited, []string{"ordered", "reversed"}) || !reflect.DeepEqual(matched, []string{"ordered"}) {
+		t.Fatalf("visited %v, matched %v", visited, matched)
+	}
+}
