@@ -10,6 +10,7 @@ type Posting struct {
 
 type postingsGeneration struct {
 	values  uint64
+	refresh uint64
 	mapping int64
 	seq     int64
 }
@@ -21,16 +22,17 @@ type fieldPostingsCache struct {
 }
 
 // FieldPostings returns immutable postings for one field of the current view.
-// The caller holds the index state lock. A nil map asks the caller to scan the
-// view, which also handles documents whose indexed values need rebuilding.
+// The caller holds the index state lock and has entered the search view.
+// A nil map asks the caller to scan, including for point-in-time snapshots and
+// documents whose indexed values need rebuilding.
 func (idx *Index) FieldPostings(field string, visit func([]any, func(string)) bool) map[string][]Posting {
-	if idx.HasStale() {
+	if idx.DVGen&snapshotGenerationMask != 0 || (idx.HasStale() && idx.DVGen&searchViewGenerationMask == 0) {
 		return nil
 	}
 	cache := &idx.postings
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
-	gen := postingsGeneration{idx.DVGen, idx.MappingVersion, idx.NextSeq}
+	gen := postingsGeneration{idx.DVGen, idx.refreshGen, idx.MappingVersion, idx.NextSeq}
 	if cache.generation != gen || cache.fields == nil {
 		cache.generation = gen
 		cache.fields = make(map[string]map[string][]Posting)

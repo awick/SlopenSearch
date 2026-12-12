@@ -34,6 +34,11 @@ const (
 	hasRouting
 )
 
+const (
+	snapshotGenerationMask   = 1 << 62
+	searchViewGenerationMask = 1 << 63
+)
+
 // swapEntry exchanges (*v, bit of *has) with the entry id of *m.
 func swapEntry[V any](m *map[string]V, id string, v *V, has *uint8, bit uint8) {
 	cur, ok := (*m)[id]
@@ -139,12 +144,12 @@ func (sn *Snapshot) Enter() func() {
 	if len(swapped) == 0 {
 		return func() {}
 	}
-	sn.idx.DVGen ^= 1 << 62
+	sn.idx.DVGen ^= snapshotGenerationMask
 	return func() {
 		for _, sw := range swapped {
 			sn.idx.swapDoc(sw.id, sw.cur)
 		}
-		sn.idx.DVGen ^= 1 << 62
+		sn.idx.DVGen ^= snapshotGenerationMask
 	}
 }
 
@@ -238,7 +243,7 @@ func (idx *Index) EnterSearchView() *SearchView {
 	}
 	// derived caches of the doc values must not mix the two views; the
 	// flipped bit never collides with a generation of the current view
-	idx.DVGen ^= 1 << 63
+	idx.DVGen ^= searchViewGenerationMask
 	return v
 }
 
@@ -257,7 +262,7 @@ func (v *SearchView) Leave() {
 			idx.Pending[id] = v.pending[i]
 		}
 	}
-	idx.DVGen ^= 1 << 63
+	idx.DVGen ^= searchViewGenerationMask
 }
 
 // AppendOrder adds a new document to the end of the index order. A document

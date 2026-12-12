@@ -320,6 +320,12 @@ def test_folded_match_finds_expected_docs(client, restarted):
     assert [h["_id"] for h in r.json()["hits"]["hits"]] == ["3", "6", "9", "12", "15", "18"]
 
 
+def test_exact_keyword_search_after_restart(client, restarted):
+    resp = client.post(f"/{MAIN}/_search", json=QUERIES["term_tag"], params={"request_cache": "false"})
+    assert resp.status_code == 200, resp.text
+    assert _hits(resp) == restarted["queries"]["term_tag"]
+
+
 def test_updated_doc_keeps_new_value_and_version(client, restarted):
     doc = client.get(f"/{MAIN}/_doc/3").json()
     assert doc["found"] is True

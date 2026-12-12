@@ -27,7 +27,7 @@ func CandidateDocs(idx *model.Index, query map[string]any) iter.Seq2[int, string
 }
 
 func keywordCandidates(idx *model.Index, query map[string]any) ([]model.Posting, bool) {
-	if len(query) != 1 || idx.HasStale() {
+	if len(query) != 1 {
 		return nil, false
 	}
 	field, terms, ok := inlineKeywordTerms(idx, query)
