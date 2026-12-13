@@ -518,8 +518,7 @@ func (s *Server) handleClusterStats(w http.ResponseWriter, r *http.Request, node
 		methodNotAllowed(w, r, "GET")
 		return
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	defer s.lockAllIndicesRead()()
 	indices, _ := s.resolveIndices("*", resolveOpts{wildcardClosed: true})
 	open := 0
 	fieldTypes := map[string][2]int{}
@@ -847,8 +846,7 @@ func (s *Server) handleAllocationExplain(w http.ResponseWriter, r *http.Request)
 			return
 		}
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	defer s.lockAllIndicesRead()()
 
 	indexName, _ := body["index"].(string)
 	var shardNum int = -1

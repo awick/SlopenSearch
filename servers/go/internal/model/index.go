@@ -4,6 +4,7 @@
 package model
 
 import (
+	"sync"
 	"time"
 
 	"slopensearch/internal/settings"
@@ -12,6 +13,11 @@ import (
 // Index is one index: metadata, mappings, settings and the documents with
 // their versions, sequence numbers and indexed values.
 type Index struct {
+	// Mu guards this index's mutable state when callers hold Server.mu.RLock().
+	// Lock order: always acquire Server.mu before Index.Mu, and multiple
+	// Index.Mu locks in ascending Name order.
+	Mu sync.RWMutex
+
 	Name           string
 	UUID           string
 	CreationDate   int64

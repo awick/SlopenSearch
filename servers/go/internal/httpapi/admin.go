@@ -1043,8 +1043,7 @@ func validateMappingFull(mappings map[string]any) *apierr.Error {
 // -------------------------------------------------------------- get / delete
 
 func (s *Server) getIndexMeta(w http.ResponseWriter, r *http.Request, spec string) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	defer s.lockAllIndicesRead()()
 	o := s.parseResolveParams(r, specOpts{})
 	indices, apiErr2 := s.resolveSpec(spec, o)
 	if apiErr2 != nil {
@@ -1139,8 +1138,7 @@ func indexBlockError(idx *model.Index, block string, code int, status int) *apie
 // ---------------------------------------------------------------- settings
 
 func (s *Server) getSettingsAPI(w http.ResponseWriter, r *http.Request, spec, filter string) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	defer s.lockAllIndicesRead()()
 	o := s.parseResolveParams(r, specOpts{})
 	indices, apiErr2 := s.resolveSpec(spec, o)
 	if apiErr2 != nil {

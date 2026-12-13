@@ -101,8 +101,7 @@ func (s *Server) handleFieldCaps(w http.ResponseWriter, r *http.Request, indexSp
 		return
 	}
 	includeUnmapped := r.URL.Query().Get("include_unmapped") == "true"
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	defer s.lockAllIndicesRead()()
 	indices, apiErr := s.resolveIndices(indexSpec, resolveOpts{missing404: true, wildcardClosed: true})
 	if apiErr != nil {
 		writeError(w, apiErr)

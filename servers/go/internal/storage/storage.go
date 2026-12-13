@@ -456,7 +456,7 @@ func encodeDocPut(buf *pbuf, idx *model.Index, name, id string) {
 
 func encodeGlobal(s *model.State) []byte {
 	var b pbuf
-	b.varint(s.Counter)
+	b.varint(atomic.LoadInt64(&s.Counter))
 	b.varint(s.StateVersion)
 	b.val(s.ClusterPersistent)
 	b.bytes(encodeNamedMaps(s.LegacyTemplates))
@@ -479,7 +479,7 @@ func encodeGlobal(s *model.State) []byte {
 
 func decodeGlobal(s *model.State, data []byte) error {
 	r := &preader{b: data}
-	s.Counter = r.varint()
+	atomic.StoreInt64(&s.Counter, r.varint())
 	s.StateVersion = r.varint()
 	s.ClusterPersistent = persistMap(r.val())
 	s.LegacyTemplates = decodeNamedMaps(r.bytes())

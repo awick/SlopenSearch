@@ -33,8 +33,7 @@ func indexAliasesView(indices []*model.Index, nameSpec string, includeAll bool) 
 }
 
 func (s *Server) getAliasesIndexed(w http.ResponseWriter, r *http.Request, indexSpec, aliasSpec string) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	defer s.lockAllIndicesRead()()
 	o := s.parseResolveParams(r, specOpts{})
 	indices, apiErr2 := s.resolveSpec(indexSpec, o)
 	if apiErr2 != nil {
@@ -83,8 +82,7 @@ func (s *Server) getAliasesIndexed(w http.ResponseWriter, r *http.Request, index
 
 // global alias view: GET /_alias, /_alias/{names}, /_aliases
 func (s *Server) getAliasesGlobal(w http.ResponseWriter, r *http.Request, aliasSpec string, includeNoAlias bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	defer s.lockAllIndicesRead()()
 	out := map[string]any{}
 	missing := ""
 	if aliasSpec == "" {
@@ -150,8 +148,7 @@ func (s *Server) getAliasesGlobal(w http.ResponseWriter, r *http.Request, aliasS
 }
 
 func (s *Server) headAliasesGlobal(w http.ResponseWriter, r *http.Request, aliasSpec string) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	defer s.lockAllIndicesRead()()
 	for _, idx := range s.Indices {
 		for an := range idx.Aliases {
 			if an == aliasSpec || wildcard.Match(aliasSpec, an) {

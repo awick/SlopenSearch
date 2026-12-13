@@ -160,8 +160,7 @@ func (s *Server) indexMetrics(idx *model.Index, requested map[string]bool) map[s
 }
 
 func (s *Server) handleStatsAPI(w http.ResponseWriter, r *http.Request, spec, metrics string) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	defer s.lockAllIndicesRead()()
 	var requested map[string]bool
 	if metrics != "" && strings.TrimSpace(metrics) != "_all" {
 		requested = map[string]bool{}
@@ -287,8 +286,7 @@ func mergeMetrics(dst, src map[string]any) {
 // --------------------------------------------------------------- segments
 
 func (s *Server) handleSegmentsAPI(w http.ResponseWriter, r *http.Request, spec string) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	defer s.lockAllIndicesRead()()
 	o := s.parseResolveParams(r, specOpts{})
 	indices, apiErr2 := s.resolveSpec(spec, o)
 	if apiErr2 != nil {
@@ -341,8 +339,7 @@ func (s *Server) handleSegmentsAPI(w http.ResponseWriter, r *http.Request, spec 
 // --------------------------------------------------------------- recovery
 
 func (s *Server) handleRecoveryAPI(w http.ResponseWriter, r *http.Request, spec string) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	defer s.lockAllIndicesRead()()
 	if paramBool(r, "active_only") {
 		writeJSON(w, 200, map[string]any{})
 		return

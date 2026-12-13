@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"slopensearch/internal/apierr"
 	"slopensearch/internal/jsonv"
@@ -1189,8 +1190,8 @@ func checkDynamicStrict(idx *model.Index, props map[string]any, source map[strin
 }
 
 func (s *Server) nextID() string {
-	s.Counter++
-	return fmt.Sprintf("doc-%d", s.Counter)
+	n := atomic.AddInt64(&s.Counter, 1)
+	return fmt.Sprintf("doc-%d", n)
 }
 
 // maxContentLength mirrors OpenSearch's default http.max_content_length (100mb).

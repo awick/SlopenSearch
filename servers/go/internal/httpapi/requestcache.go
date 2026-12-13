@@ -115,22 +115,25 @@ func (s *Server) requestCacheKey(r *http.Request, raw []byte) string {
 			size = 0
 		}
 	}
-	s.mu.RLock()
+	unlock := s.lockAllIndicesRead()
 	indices, e := s.resolveSpec(target, specOpts{})
-	s.mu.RUnlock()
 	if e != nil || len(indices) == 0 {
+		unlock()
 		return ""
 	}
 	for _, idx := range indices {
 		if v, ok := settings.Find(idx.Settings, "search.default_pipeline"); ok && settings.ValueString(v) != "_none" {
+			unlock()
 			return ""
 		}
 		if explicit == "" {
 			if v, ok := settings.Find(idx.Settings, "requests.cache.enable"); ok && settings.ValueString(v) == "false" {
+				unlock()
 				return ""
 			}
 		}
 	}
+	unlock()
 	if explicit == "" && size != 0 {
 		return ""
 	}
@@ -168,9 +171,9 @@ func (s *Server) serveRequestCache(cw *captureWriter, r *http.Request) bool {
 		return false
 	}
 	for attempt := 0; attempt < 3; attempt++ {
-		s.mu.RLock()
+		unlockFP := s.lockAllIndicesRead()
 		fp := s.dataFingerprint()
-		s.mu.RUnlock()
+		unlockFP()
 		reqCache.Lock()
 		if reqCache.fp != fp {
 			reqCache.fp = fp
@@ -205,9 +208,9 @@ func (s *Server) serveRequestCache(cw *captureWriter, r *http.Request) bool {
 		if status == 0 {
 			status = 200
 		}
-		s.mu.RLock()
+		unlockFP2 := s.lockAllIndicesRead()
 		same := s.dataFingerprint() == fp
-		s.mu.RUnlock()
+		unlockFP2()
 		reqCache.Lock()
 		if status == 200 && same {
 			e.ok, e.status, e.header, e.body, e.ordered = true, status, rec.h.Clone(), rec.buf.Bytes(), rec.ordered

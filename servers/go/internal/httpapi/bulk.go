@@ -204,8 +204,7 @@ func (s *Server) handleBulk(w http.ResponseWriter, r *http.Request, pathIndex st
 		}
 	}
 	items := make([]any, 0, len(actions))
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.lockBulkWrite(actions)()
 	for _, a := range actions {
 		item, isErr := s.runBulkAction(a, rv, requireAliasURL, urlRouting, urlPipeline, urlSource)
 		if isErr {

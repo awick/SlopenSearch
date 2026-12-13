@@ -269,8 +269,7 @@ func tvFields(r *http.Request, body map[string]any, idx *model.Index, doc map[st
 }
 
 func (s *Server) handleTermVectors(w http.ResponseWriter, r *http.Request, name, id string) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	defer s.lockAllIndicesRead()()
 	idx, apiErr := s.resolveReadTarget(name)
 	if apiErr != nil {
 		writeError(w, apiErr)
@@ -333,8 +332,7 @@ func (s *Server) termVectorResponseWithBody(r *http.Request, idx *model.Index, i
 }
 
 func (s *Server) handleMTermVectors(w http.ResponseWriter, r *http.Request, name string) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	defer s.lockAllIndicesRead()()
 	idx, apiErr := s.resolveReadTarget(name)
 	if apiErr != nil {
 		writeError(w, apiErr)

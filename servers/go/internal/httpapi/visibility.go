@@ -13,7 +13,7 @@ import (
 
 // lockSearchView locks the server for a search and returns the unlock.
 func (s *Server) lockSearchView() func() {
-	s.mu.RLock()
+	unlock := s.lockAllIndicesRead()
 	stale := false
 	for _, idx := range s.Indices {
 		if idx.HasStale() {
@@ -22,9 +22,9 @@ func (s *Server) lockSearchView() func() {
 		}
 	}
 	if !stale {
-		return s.mu.RUnlock
+		return unlock
 	}
-	s.mu.RUnlock()
+	unlock()
 	s.mu.Lock()
 	views := enterSearchViews(s.Indices)
 	return func() {
@@ -57,8 +57,7 @@ func (s *Server) lockGetView(r *http.Request) func() {
 	if r.URL.Query().Get("realtime") == "false" {
 		return s.lockSearchView()
 	}
-	s.mu.RLock()
-	return s.mu.RUnlock
+	return s.lockAllIndicesRead()
 }
 
 // lockSearchFor locks the server for a search; a search of a point in time
@@ -67,11 +66,11 @@ func (s *Server) lockSearchFor(pit *pitContext) func() {
 	if pit == nil || pit.snap == nil {
 		return s.lockSearchView()
 	}
-	s.mu.RLock()
+	unlock := s.lockAllIndicesRead()
 	if !pit.snap.Changed() {
-		return s.mu.RUnlock
+		return unlock
 	}
-	s.mu.RUnlock()
+	unlock()
 	s.mu.Lock()
 	leave := pit.snap.Enter()
 	return func() {

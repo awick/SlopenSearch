@@ -496,7 +496,7 @@ func (s *Server) nodeIndicesStats(indexMetric, level string) ojson.Object {
 			requested[m] = true
 		}
 	}
-	s.mu.RLock()
+	unlock := s.lockAllIndicesRead()
 	indices, _ := s.resolveIndices("*", resolveOpts{wildcardClosed: true})
 	total := map[string]any{}
 	perIndex := map[string]any{}
@@ -508,7 +508,7 @@ func (s *Server) nodeIndicesStats(indexMetric, level string) ojson.Object {
 		mergeMetrics(total, m)
 		perIndex[idx.Name] = m
 	}
-	s.mu.RUnlock()
+	unlock()
 	for _, name := range statsMetricNames {
 		if _, ok := total[name]; !ok && (requested == nil || requested[name]) {
 			total[name] = emptyMetric(name)

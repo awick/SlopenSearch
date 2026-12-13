@@ -9,7 +9,12 @@ func (s *Server) scheduledRefresh() {
 	s.mu.RLock()
 	due := false
 	for _, idx := range s.Indices {
-		if idx.RefreshTickDue(now) {
+		if !idx.Mu.TryRLock() {
+			continue
+		}
+		d := idx.RefreshTickDue(now)
+		idx.Mu.RUnlock()
+		if d {
 			due = true
 			break
 		}

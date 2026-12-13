@@ -44,8 +44,7 @@ func (s *Server) handleValidateQuery(w http.ResponseWriter, r *http.Request, nam
 			return
 		}
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	defer s.lockAllIndicesRead()()
 	o := s.parseResolveParams(r, specOpts{closedError: true})
 	indices, apiErr := s.resolveSpec(name, o)
 	if apiErr != nil {

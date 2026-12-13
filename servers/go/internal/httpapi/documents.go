@@ -519,8 +519,7 @@ func filterRawSource(raw []byte, includes, excludes []string) ([]byte, bool) {
 }
 
 func (s *Server) handleIndexDoc(w http.ResponseWriter, r *http.Request, name, id, opType string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.lockSingleIndexWrite(name)()
 	if err := unknownParams(r, indexDocParams); err != nil {
 		writeError(w, err)
 		return
@@ -766,7 +765,7 @@ func randomID20(s *Server) string {
 }
 
 func (s *Server) handleGetDoc(w http.ResponseWriter, r *http.Request, name, id string) {
-	defer s.lockGetView(r)()
+	defer s.lockGetViewForTarget(name, r)()
 	if err := unknownParams(r, getDocParams); err != nil {
 		writeError(w, err)
 		return
@@ -874,7 +873,7 @@ func (s *Server) handleGetDoc(w http.ResponseWriter, r *http.Request, name, id s
 }
 
 func (s *Server) handleGetSource(w http.ResponseWriter, r *http.Request, name, id string) {
-	defer s.lockGetView(r)()
+	defer s.lockGetViewForTarget(name, r)()
 	if err := unknownParams(r, getDocParams); err != nil {
 		writeError(w, err)
 		return
@@ -927,8 +926,7 @@ func (s *Server) handleGetSource(w http.ResponseWriter, r *http.Request, name, i
 }
 
 func (s *Server) handleDeleteDoc(w http.ResponseWriter, r *http.Request, name, id string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.lockSingleIndexWrite(name)()
 	if err := unknownParams(r, deleteDocParams); err != nil {
 		writeError(w, err)
 		return

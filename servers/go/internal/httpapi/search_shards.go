@@ -11,8 +11,7 @@ func (s *Server) handleSearchShards(w http.ResponseWriter, r *http.Request, inde
 		methodNotAllowed(w, r, "GET", "POST")
 		return
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	defer s.lockAllIndicesRead()()
 	indices, apiErr := s.resolveIndices(indexSpec, resolveOpts{missing404: true, wildcardClosed: true})
 	if apiErr != nil {
 		writeError(w, apiErr)

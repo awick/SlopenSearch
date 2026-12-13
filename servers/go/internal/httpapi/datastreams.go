@@ -298,8 +298,7 @@ func sortedDataStreamNames(s *Server) []string {
 
 // handleDataStreamStats renders GET /_data_stream/{name}/_stats.
 func (s *Server) handleDataStreamStats(w http.ResponseWriter, r *http.Request, spec string) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	defer s.lockAllIndicesRead()()
 	out := []any{}
 	count := 0
 	backing := 0

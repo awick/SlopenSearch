@@ -11,8 +11,7 @@ import (
 )
 
 func (s *Server) getMappingAPI(w http.ResponseWriter, r *http.Request, spec, fields string) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	defer s.lockAllIndicesRead()()
 	o := s.parseResolveParams(r, specOpts{})
 	indices, apiErr2 := s.resolveSpec(spec, o)
 	if apiErr2 != nil {

@@ -14,8 +14,7 @@ func (s *Server) handleResolveIndex(w http.ResponseWriter, r *http.Request, spec
 		methodNotAllowed(w, r, "GET", "HEAD")
 		return
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	defer s.lockAllIndicesRead()()
 	expand := defaultExpand()
 	if v := r.URL.Query().Get("expand_wildcards"); v != "" {
 		if set, err := parseExpandWildcards(v, nil); err == nil {

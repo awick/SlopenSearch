@@ -26,8 +26,7 @@ func deepMergeDoc(dst, patch map[string]any) {
 }
 
 func (s *Server) handleUpdateDoc(w http.ResponseWriter, r *http.Request, name, id string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.lockSingleIndexWrite(name)()
 	if err := unknownParams(r, updateDocParams); err != nil {
 		writeError(w, err)
 		return

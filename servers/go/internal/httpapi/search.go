@@ -315,7 +315,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		writeError(w, apiErr)
 		return
 	}
-	defer s.lockSearchFor(pitCtx)()
+	defer s.lockSearchViewForTarget(name, pitCtx)()
 	o := s.parseResolveParams(r, specOpts{closedError: true})
 	var indices []*model.Index
 	if pitCtx != nil {

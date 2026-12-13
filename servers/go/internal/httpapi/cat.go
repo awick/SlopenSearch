@@ -595,6 +595,7 @@ func catIndicesColumns() []catCol {
 }
 
 func (s *Server) catIndices(r *http.Request, spec, endpoint string) ([]catCol, []catRow, *apierr.Error) {
+	defer s.lockAllIndicesRead()()
 	all := catIndicesColumns()
 	expandRaw := r.URL.Query().Get("expand_wildcards")
 	expand := map[string]bool{"open": true, "closed": true}
@@ -708,8 +709,7 @@ func catHealthColumns() []catCol {
 }
 
 func (s *Server) catHealth(r *http.Request) ([]catCol, []catRow) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	defer s.lockAllIndicesRead()()
 	indices, _ := s.resolveIndices("*", resolveOpts{wildcardClosed: true})
 	status := "green"
 	pri, active, unassigned := 0, 0, 0
@@ -753,8 +753,7 @@ func (s *Server) catCount(r *http.Request, spec string) ([]catCol, []catRow, *ap
 		{key: "timestamp", aliases: []string{"ts"}, desc: "time of day"},
 		{key: "count", aliases: []string{"c"}, desc: "document count", numeric: true},
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	defer s.lockAllIndicesRead()()
 	indices, apiErr := s.resolveIndices(spec, resolveOpts{missing404: true, namedClosed: true})
 	if apiErr != nil {
 		return nil, nil, apiErr
@@ -829,8 +828,7 @@ func catAliasesColumns() []catCol {
 }
 
 func (s *Server) catAliases(r *http.Request, spec string) ([]catCol, []catRow) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	defer s.lockAllIndicesRead()()
 	rows := []catRow{}
 	if spec == "" {
 		spec = "*"
@@ -886,8 +884,7 @@ func catShardsColumns() []catCol {
 }
 
 func (s *Server) catShards(r *http.Request, spec string) ([]catCol, []catRow, *apierr.Error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	defer s.lockAllIndicesRead()()
 	indices, apiErr := s.resolveIndices(spec, resolveOpts{missing404: !paramBool(r, "ignore_unavailable")})
 	if apiErr != nil {
 		return nil, nil, apiErr
@@ -1127,8 +1124,7 @@ func (s *Server) catAllocation(r *http.Request) ([]catCol, []catRow, *apierr.Err
 		{key: "ip", aliases: []string{"ip"}, desc: "ip address"},
 		{key: "node", aliases: []string{"n"}, desc: "node name"},
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	defer s.lockAllIndicesRead()()
 	indices, _ := s.resolveIndices("*", resolveOpts{wildcardClosed: true})
 	shards, assignedBytes, unassigned := 0, int64(0), 0
 	for _, idx := range indices {
@@ -1199,8 +1195,7 @@ func (s *Server) catRecovery(r *http.Request, spec string) ([]catCol, []catRow, 
 		{key: "translog_ops_recovered", aliases: []string{"tor"}, desc: "translog ops recovered", numeric: true},
 		{key: "translog_ops_percent", aliases: []string{"top"}, desc: "translog ops percent"},
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	defer s.lockAllIndicesRead()()
 	indices, apiErr := s.resolveIndices(spec, resolveOpts{missing404: true})
 	if apiErr != nil {
 		return nil, nil, apiErr
@@ -1245,8 +1240,7 @@ func (s *Server) catSegments(r *http.Request, spec string) ([]catCol, []catRow, 
 		{key: "version", aliases: []string{"v"}, desc: "version"},
 		{key: "compound", aliases: []string{"c"}, desc: "compound"},
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	defer s.lockAllIndicesRead()()
 	indices, apiErr := s.resolveIndices(spec, resolveOpts{missing404: true})
 	if apiErr != nil {
 		return nil, nil, apiErr
@@ -1320,8 +1314,7 @@ func (s *Server) catTemplates(r *http.Request, spec string) ([]catCol, []catRow)
 		{key: "version", aliases: []string{"v"}, desc: "version", numeric: true},
 		{key: "composed_of", aliases: []string{"co"}, desc: "composed of"},
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	defer s.lockAllIndicesRead()()
 	rows := []catRow{}
 	match := func(name string) bool {
 		if spec == "" || spec == "*" {
