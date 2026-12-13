@@ -10,7 +10,7 @@ use crate::model::Index;
 use crate::settings::{find_setting, settings_value_int};
 use regex::Regex;
 use serde_json::{Map, Number, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use crate::calendar::{civil_from_days, days_from_civil};
 
 thread_local! {
@@ -145,17 +145,12 @@ impl<'a> QueryCtx<'a> {
             return false;
         }
         if let Some(dv) = self.raw_values() {
-            if let Some(vals) = dv.get(&resolved) {
-                if !array_values(vals).is_empty() {
-                    return true;
-                }
+            if dv.get(&resolved).is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty())) {
+                return true;
             }
-            let prefix = format!("{}.", resolved);
-            for path in dv.keys() {
-                if path.starts_with(&prefix) {
-                    return true;
-                }
-            }
+            return dv.keys().any(|path| {
+                path.strip_prefix(resolved.as_str()).is_some_and(|suffix| suffix.starts_with('.'))
+            });
         }
         false
     }
@@ -2057,7 +2052,7 @@ impl<'a> QueryCtx<'a> {
             let re = wildcard_regex(&field);
             if let Some(dv) = self.raw_values() {
                 for (path, vals) in dv {
-                    if re.is_match(path) && !array_values(vals).is_empty() {
+                    if re.is_match(path) && vals.as_array().is_none_or(|a| !a.is_empty()) {
                         return Ok((true, boost));
                     }
                 }
@@ -4331,6 +4326,30 @@ fn expand_intervals(pattern: &str) -> String {
 }
 
 pub fn wildcard_regex(pattern: &str) -> Regex {
+    // The evaluator can visit the same wildcard for every candidate.
+    // Keep the usual request patterns on this worker, with bounded retention.
+    if pattern.len() > 256 {
+        return compile_wildcard_regex(pattern);
+    }
+    thread_local! {
+        static WILDCARD_REGEXES: std::cell::RefCell<HashMap<String, Regex>> =
+            std::cell::RefCell::new(HashMap::new());
+    }
+    WILDCARD_REGEXES.with(|cache| {
+        if let Some(regex) = cache.borrow().get(pattern) {
+            return regex.clone();
+        }
+        let regex = compile_wildcard_regex(pattern);
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 32 {
+            cache.clear();
+        }
+        cache.insert(pattern.to_owned(), regex.clone());
+        regex
+    })
+}
+
+fn compile_wildcard_regex(pattern: &str) -> Regex {
     let mut b = String::from("^");
     let mut chars = pattern.chars().peekable();
     while let Some(ch) = chars.next() {
