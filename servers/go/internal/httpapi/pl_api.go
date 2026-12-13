@@ -145,7 +145,7 @@ func plTempIndex(idx *model.Index, doc map[string]any) *model.Index {
 		Mappings:   jsonv.DeepCopy(idx.Mappings).(map[string]any),
 		Docs:       map[string]map[string]any{"_execute": doc},
 		Order:      []string{"_execute"},
-		DocValues:  map[string]map[string][]any{},
+		DocValues:  map[string]model.DocFieldValues{},
 		Versions:   map[string]int64{"_execute": 1},
 		SeqNos:     map[string]int64{"_execute": 0},
 		Routing:    map[string]string{},

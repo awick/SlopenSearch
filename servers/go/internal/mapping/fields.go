@@ -40,8 +40,7 @@ type ParseContext struct {
 	Doc            map[string]any
 	ignored        []string
 	ignoredSet     map[string]bool
-	Values         map[string][]any
-	slab           []any
+	Values         model.DocFieldValues
 	totalFields    int
 	fieldNameLimit int
 	dyn            string
@@ -622,8 +621,8 @@ func (c *ParseContext) indexRawField(path string, def map[string]any, raw any) *
 			case nil:
 			default:
 				if s, ok := jsonv.ScalarString(v); ok {
-					c.Values[path+"."+prefix] = append(c.Values[path+"."+prefix], s)
-					c.Values[path] = append(c.Values[path], s)
+					c.Values.AppendOne(unique.Make(path+"."+prefix).Value(), s)
+					c.Values.AppendOne(unique.Make(path).Value(), s)
 				}
 			}
 		}
@@ -656,8 +655,8 @@ func (c *ParseContext) indexRawField(path string, def map[string]any, raw any) *
 				return mapperErr("mapper_parsing_exception", "failed to parse", "illegal_argument_exception",
 					fmt.Sprintf("featureValue must be a positive normal float, got: %.1f for feature %s on field %s which is less than the minimum positive normal float: 1.1754944E-38", shown, k, path))
 			}
-			sub := path + "." + k
-			c.Values[sub] = append(c.Values[sub], f)
+			sub := unique.Make(path + "." + k).Value()
+			c.Values.AppendOne(sub, f)
 		}
 		return nil
 	}
@@ -795,7 +794,7 @@ func (c *ParseContext) indexRawField(path string, def map[string]any, raw any) *
 			}
 		}
 		if len(prefixes) > 0 {
-			c.Values[path+"._index_prefix"] = append(c.Values[path+"._index_prefix"], prefixes...)
+			c.Values.Append(unique.Make(path+"._index_prefix").Value(), prefixes...)
 		}
 		if b, ok := def["index_phrases"].(bool); ok && b {
 			var phrases []any
@@ -810,7 +809,7 @@ func (c *ParseContext) indexRawField(path string, def map[string]any, raw any) *
 				}
 			}
 			if len(phrases) > 0 {
-				c.Values[path+"._index_phrase"] = append(c.Values[path+"._index_phrase"], phrases...)
+				c.Values.Append(unique.Make(path+"._index_phrase").Value(), phrases...)
 			}
 		}
 	}
@@ -848,12 +847,12 @@ func (c *ParseContext) indexRawField(path string, def map[string]any, raw any) *
 		}
 		for n, list := range grams {
 			if len(list) > 0 {
-				key := fmt.Sprintf("%s._%dgram", path, n)
-				c.Values[key] = append(c.Values[key], list...)
+				key := unique.Make(fmt.Sprintf("%s._%dgram", path, n)).Value()
+				c.Values.Append(key, list...)
 			}
 		}
 		if len(prefixes) > 0 {
-			c.Values[path+"._index_prefix"] = append(c.Values[path+"._index_prefix"], prefixes...)
+			c.Values.Append(unique.Make(path+"._index_prefix").Value(), prefixes...)
 		}
 	}
 	// multi-fields
@@ -881,7 +880,7 @@ func (c *ParseContext) indexRawField(path string, def map[string]any, raw any) *
 				}
 			}
 			if len(subVals) > 0 {
-				c.Values[sub] = append(c.Values[sub], subVals...)
+				c.Values.Append(unique.Make(sub).Value(), subVals...)
 			}
 		}
 	}
@@ -920,35 +919,21 @@ func (c *ParseContext) copyToField(target string, vals []any) *apierr.Error {
 			if nv == nil {
 				continue
 			}
-			c.Values[target] = append(c.Values[target], nv)
+			c.Values.AppendOne(unique.Make(target).Value(), nv)
 			continue
 		}
-		c.Values[target] = append(c.Values[target], v)
+		c.Values.AppendOne(unique.Make(target).Value(), v)
 	}
 	return nil
 }
 
 func (c *ParseContext) appendValues(path string, vals []any) {
-	if c.Values == nil {
-		c.Values = map[string][]any{}
-	}
 	path = unique.Make(path).Value()
 	if len(vals) == 0 {
-		if _, exists := c.Values[path]; !exists {
-			c.Values[path] = []any{}
-		}
+		c.Values.SetEmpty(path)
 		return
 	}
-	if cur := c.Values[path]; len(cur) > 0 {
-		c.Values[path] = append(cur, vals...)
-		return
-	}
-	start := len(c.slab)
-	c.slab = append(c.slab, vals...)
-	end := len(c.slab)
-	// Full-slice expression sets cap==len so any later append reallocates
-	// safely instead of overwriting adjacent fields in the slab.
-	c.Values[path] = c.slab[start:end:end]
+	c.Values.Append(path, vals...)
 }
 
 func (c *ParseContext) addIgnored(path string) {
@@ -1245,7 +1230,7 @@ func (c *ParseContext) fillConstants(props map[string]any, src map[string]any) {
 		if t, _ := def["type"].(string); t == "constant_keyword" {
 			if _, present := src[name]; !present {
 				if v, ok := def["value"]; ok {
-					c.Values[name] = []any{fmt.Sprint(v)}
+					c.Values.Set(unique.Make(name).Value(), []any{fmt.Sprint(v)})
 				}
 			}
 		}
@@ -1255,11 +1240,8 @@ func (c *ParseContext) fillConstants(props map[string]any, src map[string]any) {
 // BuildDocValues computes indexed values for a document.
 func (c *ParseContext) BuildDocValues() *apierr.Error {
 	n := len(c.Doc)
-	if c.Values == nil {
-		c.Values = make(map[string][]any, n)
-	}
-	if c.slab == nil && n > 0 {
-		c.slab = make([]any, 0, n)
+	if c.Values.IsNil() {
+		c.Values = model.NewDocFieldValues(n)
 	}
 	props, _ := c.Idx.Mappings["properties"].(map[string]any)
 	if props == nil {
@@ -1272,11 +1254,12 @@ func (c *ParseContext) BuildDocValues() *apierr.Error {
 	c.fillConstants(props, c.Doc)
 	if len(c.ignored) > 0 {
 		sort.Strings(c.ignored)
-		c.Values["_ignored"] = []any{}
+		c.Values.SetEmpty("_ignored")
 		for _, f := range c.ignored {
-			c.Values["_ignored"] = append(c.Values["_ignored"], f)
+			c.Values.AppendOne("_ignored", f)
 		}
 	}
+	c.Values.Finalize()
 	return nil
 }
 
@@ -1420,7 +1403,7 @@ func addDerivedValues(idx *model.Index, c *ParseContext) {
 			continue
 		}
 		if v, ok := evalDerived(def, c.Doc); ok {
-			c.Values[name] = []any{v}
+			c.Values.Set(unique.Make(name).Value(), []any{v})
 		}
 	}
 }
@@ -1509,11 +1492,12 @@ func computeDocValues(idx *model.Index, id string, doc map[string]any, trackPost
 	addDerivedValues(idx, c)
 	KnnDeriveSource(idx, doc)
 	if idx.DocValues == nil {
-		idx.DocValues = map[string]map[string][]any{}
+		idx.DocValues = map[string]model.DocFieldValues{}
 	}
 	if trackPostings {
 		idx.TrackPostingWrite(id)
 	}
+	c.Values.Finalize()
 	idx.DocValues[id] = c.Values
 	idx.DVGen++
 	if len(c.ignored) > 0 {
@@ -1549,7 +1533,7 @@ func RemoveDocValues(idx *model.Index, id string) {
 func RecomputeAllDocValues(idx *model.Index) {
 	idx.ResetPostings()
 	idx.DVGen++
-	idx.DocValues = map[string]map[string][]any{}
+	idx.DocValues = map[string]model.DocFieldValues{}
 	idx.DocIgnored = map[string][]string{}
 	for _, id := range idx.Order {
 		doc, live := idx.Docs[id]

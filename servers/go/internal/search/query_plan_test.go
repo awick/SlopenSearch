@@ -11,9 +11,9 @@ func TestQueryPlanKeywordTerms(t *testing.T) {
 		Mappings: map[string]any{"properties": map[string]any{
 			"tag": map[string]any{"type": "keyword", "normalizer": "lowercase"},
 		}},
-		DocValues: map[string]map[string][]any{
-			"first":  {"tag": {"red", "green"}},
-			"second": {"tag": {"blue"}},
+		DocValues: map[string]model.DocFieldValues{
+			"first":  model.DocFieldValuesFromMap(map[string][]any{"tag": {"red", "green"}}),
+			"second": model.DocFieldValuesFromMap(map[string][]any{"tag": {"blue"}}),
 		},
 	}
 	queryWithTerm := func(value any) map[string]any {
@@ -48,7 +48,7 @@ func TestQueryPlanKeywordTerms(t *testing.T) {
 }
 
 func TestQueryPlanScriptParams(t *testing.T) {
-	idx := &model.Index{DocValues: map[string]map[string][]any{"1": {}}}
+	idx := &model.Index{DocValues: map[string]model.DocFieldValues{"1": model.NewDocFieldValues(0)}}
 	queryWithFactor := func(factor int) map[string]any {
 		return map[string]any{"script_score": map[string]any{
 			"query":  map[string]any{"match_all": map[string]any{}},

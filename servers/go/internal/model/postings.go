@@ -19,7 +19,7 @@ type fieldPostingsCache struct {
 	mu      sync.Mutex
 	clean   postingsView
 	pending postingsView
-	changes map[string]map[string][]any
+	changes map[string]DocFieldValues
 	writes  uint64
 }
 
@@ -54,7 +54,7 @@ func (idx *Index) TrackPostingWrite(id string) {
 		return
 	}
 	if cache.changes == nil {
-		cache.changes = make(map[string]map[string][]any)
+		cache.changes = make(map[string]DocFieldValues)
 	}
 	cache.writes++
 	if _, known := cache.changes[id]; !known {
@@ -145,7 +145,9 @@ func (idx *Index) buildPostings(field string, visit postingsVisitor) postingsFie
 		}
 		ord32 := int32(ordinal)
 		tooLarge := false
-		if !visit(values[field], func(term string) {
+		var buf [1]any
+		fvals, _ := values.GetInto(field, &buf)
+		if !visit(fvals, func(term string) {
 			postings := fieldMap[term]
 			if len(postings) == 0 || postings[len(postings)-1] != ord32 {
 				if count == maxPostings {
@@ -162,7 +164,7 @@ func (idx *Index) buildPostings(field string, visit postingsVisitor) postingsFie
 	return postingsField{terms: fieldMap, count: count, visit: visit}
 }
 
-func (idx *Index) updatePostings(view *postingsView, changes map[string]map[string][]any) bool {
+func (idx *Index) updatePostings(view *postingsView, changes map[string]DocFieldValues) bool {
 	if len(changes) == 0 || len(view.fields) == 0 {
 		return true
 	}
@@ -187,13 +189,15 @@ func (idx *Index) updatePostings(view *postingsView, changes map[string]map[stri
 	return true
 }
 
-func (idx *Index) updatePostingField(field string, entry *postingsField, positions []Posting, changes map[string]map[string][]any) bool {
+func (idx *Index) updatePostingField(field string, entry *postingsField, positions []Posting, changes map[string]DocFieldValues) bool {
 	affected := make(map[string][]int32)
+	var buf [1]any
 	for id, old := range changes {
-		if _, live := idx.Docs[id]; !live && old == nil {
+		if _, live := idx.Docs[id]; !live && old.IsNil() {
 			continue
 		}
-		if !entry.visit(old[field], func(term string) { affected[term] = nil }) {
+		fvals, _ := old.GetInto(field, &buf)
+		if !entry.visit(fvals, func(term string) { affected[term] = nil }) {
 			return false
 		}
 	}
@@ -203,7 +207,8 @@ func (idx *Index) updatePostingField(field string, entry *postingsField, positio
 		}
 		dv, found := idx.DocValues[posting.ID]
 		ord32 := int32(posting.Ordinal)
-		if !found || !entry.visit(dv[field], func(term string) {
+		fvals, _ := dv.GetInto(field, &buf)
+		if !found || !entry.visit(fvals, func(term string) {
 			list := affected[term]
 			if len(list) == 0 || list[len(list)-1] != ord32 {
 				affected[term] = append(list, ord32)

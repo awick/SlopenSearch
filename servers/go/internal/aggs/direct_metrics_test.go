@@ -16,7 +16,7 @@ func TestDirectMetricsMatchGeneral(t *testing.T) {
 		"tag":  map[string]any{"type": "keyword"},
 	}
 	idx.FieldTypes = map[string]string{"pop": "long", "rate": "double", "tag": "keyword"}
-	idx.DocValues = make(map[string]map[string][]any)
+	idx.DocValues = make(map[string]model.DocFieldValues)
 	hits := make([]Hit, 120)
 	for i := range hits {
 		id := strconv.Itoa(i)
@@ -41,7 +41,7 @@ func TestDirectMetricsMatchGeneral(t *testing.T) {
 			dv["rate"] = []any{float64(i%11) + 0.5}
 			dv["tag"] = []any{"c"}
 		}
-		idx.DocValues[id] = dv
+		idx.DocValues[id] = model.DocFieldValuesFromMap(dv)
 		hits[i] = Hit{Idx: idx, ID: id, Doc: doc, Ordinal: i + 1}
 	}
 

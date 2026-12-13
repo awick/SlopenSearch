@@ -111,15 +111,18 @@ func prepareTermsMetrics(aggs map[string]any, hits []Hit, idx *model.Index, path
 	}
 }
 
-func rootAggValue(source map[string]any, indexed map[string][]any, field string) (any, bool) {
-	if vals, ok := indexed[field]; ok {
-		switch len(vals) {
-		case 0:
-			return nil, false
-		case 1:
-			return vals[0], true
-		default:
-			return vals, true
+func rootAggValue(source map[string]any, indexed model.DocFieldValues, field string) (any, bool) {
+	if !indexed.IsNil() {
+		var buf [1]any
+		if vals, ok := indexed.GetInto(field, &buf); ok {
+			switch len(vals) {
+			case 0:
+				return nil, false
+			case 1:
+				return vals[0], true
+			default:
+				return vals, true
+			}
 		}
 	}
 	v, ok := source[field]
@@ -133,12 +136,13 @@ func appendFielddataTerms(out []any, idx *analysis.Index, analyzer, value string
 	return out
 }
 
-func (p *termsMetricsPlan) termValue(doc map[string]any, dv map[string][]any, idx *analysis.Index, cache map[string][]any) (any, bool) {
+func (p *termsMetricsPlan) termValue(doc map[string]any, dv model.DocFieldValues, idx *analysis.Index, cache map[string][]any) (any, bool) {
 	var raw any
 	var present bool
+	var buf [1]any
 	if !p.termRootText {
 		raw, present = rootAggValue(doc, dv, p.termRoot)
-	} else if vals, indexed := dv[p.termRoot]; indexed && p.termFielddata {
+	} else if vals, indexed := dv.GetInto(p.termRoot, &buf); indexed && p.termFielddata {
 		var tokens []any
 		if len(vals) == 1 {
 			value, _ := jsonv.ScalarString(vals[0])
@@ -257,7 +261,7 @@ func (p *termsMetricsPlan) ordinalTerms(idx *model.Index, ignoreAbove int, limit
 	variant := strconv.FormatBool(limited) + "\x00" + strconv.Itoa(ignoreAbove) + "\x00" + string(settings)
 	analysisIndex := mapping.AnalysisIndex(idx)
 	values := make(map[string][]any)
-	return idx.TermOrdinals(p.termRoot+"\x00"+p.termChild, variant, func(doc map[string]any, dv map[string][]any) (string, bool, bool) {
+	return idx.TermOrdinals(p.termRoot+"\x00"+p.termChild, variant, func(doc map[string]any, dv model.DocFieldValues) (string, bool, bool) {
 		raw, present := p.termValue(doc, dv, analysisIndex, values)
 		if !present {
 			return "", false, true

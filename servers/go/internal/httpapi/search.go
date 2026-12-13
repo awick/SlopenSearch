@@ -96,8 +96,9 @@ func docValuesOutput(idx *model.Index, id, field string, spec fieldSpec, fallbac
 		}
 	}
 	var vals []any
-	if dv := idx.DocValues[id]; dv != nil {
-		vals = dv[field]
+	var dvBuf [1]any
+	if dv := idx.DocValues[id]; !dv.IsNil() {
+		vals, _ = dv.GetInto(field, &dvBuf)
 	}
 	if ftype == "join" {
 		out := []any{}

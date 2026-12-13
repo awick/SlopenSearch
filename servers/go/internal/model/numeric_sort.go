@@ -97,12 +97,12 @@ func (idx *Index) SortNumericColumn(field string, floating bool) *NumericSortCol
 	}
 	column := &NumericSortColumn{values: make([]uint64, len(idx.Order)), status: make([]uint8, len(idx.Order)), floating: floating}
 	for i, id := range idx.Order {
-		values := idx.DocValues[id][field]
-		if len(values) == 0 {
+		val, present, single := idx.DocValues[id].Single(field)
+		if !present {
 			continue
 		}
-		if len(values) == 1 {
-			switch v := values[0].(type) {
+		if single {
+			switch v := val.(type) {
 			case int64:
 				if !floating {
 					column.values[i], column.status[i] = uint64(v), sortSingle

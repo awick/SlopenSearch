@@ -17,12 +17,12 @@ func TestTermsMetricsMatchGeneralAggregation(t *testing.T) {
 			"total": map[string]any{"type": "double"},
 		}},
 		FieldTypes: map[string]string{"region": "text", "region.raw": "keyword", "total": "double"},
-		DocValues: map[string]map[string][]any{
-			"1": {"region": {"AT AT DE"}, "region.raw": {"AT AT DE"}, "total": {1e16}},
-			"2": {"region": {"AT"}, "total": {1.0, 1.0}},
-			"3": {"region": {"AT"}, "total": {-1e16}},
-			"4": {"region": {"LONG"}, "total": {}},
-			"5": {"region": {""}, "total": {5.0}},
+		DocValues: map[string]model.DocFieldValues{
+			"1": model.DocFieldValuesFromMap(map[string][]any{"region": {"AT AT DE"}, "region.raw": {"AT AT DE"}, "total": {1e16}}),
+			"2": model.DocFieldValuesFromMap(map[string][]any{"region": {"AT"}, "total": {1.0, 1.0}}),
+			"3": model.DocFieldValuesFromMap(map[string][]any{"region": {"AT"}, "total": {-1e16}}),
+			"4": model.DocFieldValuesFromMap(map[string][]any{"region": {"LONG"}, "total": {}}),
+			"5": model.DocFieldValuesFromMap(map[string][]any{"region": {""}, "total": {5.0}}),
 		},
 	}
 	hits := []Hit{
@@ -67,7 +67,7 @@ func TestTermsMetricsWithOrdinalBuckets(t *testing.T) {
 		"value":  map[string]any{"type": "long"},
 	}
 	idx.FieldTypes["region"], idx.FieldTypes["value"] = "keyword", "long"
-	idx.DocValues = make(map[string]map[string][]any)
+	idx.DocValues = make(map[string]model.DocFieldValues)
 	hits := make([]Hit, 600)
 	for i := range hits {
 		id := strconv.Itoa(i)
@@ -83,7 +83,7 @@ func TestTermsMetricsWithOrdinalBuckets(t *testing.T) {
 		case 2:
 			values["region"] = []any{"LONG"}
 		}
-		idx.DocValues[id] = values
+		idx.DocValues[id] = model.DocFieldValuesFromMap(values)
 		hits[i] = Hit{Idx: idx, ID: id, Doc: doc, Ordinal: i + 1}
 	}
 	agg := map[string]any{"country": map[string]any{
@@ -113,7 +113,7 @@ func TestPlainTermsOrdinalBucketsAndFilters(t *testing.T) {
 		"region": map[string]any{"type": "keyword", "ignore_above": 3},
 	}
 	idx.FieldTypes["region"] = "keyword"
-	idx.DocValues = make(map[string]map[string][]any)
+	idx.DocValues = make(map[string]model.DocFieldValues)
 	hits := make([]Hit, 600)
 	for i := range hits {
 		id := strconv.Itoa(i)
@@ -129,7 +129,7 @@ func TestPlainTermsOrdinalBucketsAndFilters(t *testing.T) {
 		case 2:
 			values["region"] = []any{"US"}
 		}
-		idx.DocValues[id] = values
+		idx.DocValues[id] = model.DocFieldValuesFromMap(values)
 		hits[i] = Hit{Idx: idx, ID: id, Doc: doc, Ordinal: i + 1}
 	}
 	cases := []map[string]any{

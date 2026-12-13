@@ -79,11 +79,13 @@ func (c *QueryCtx) bm25FieldScore(field string, qtokens []string, operator strin
 	}
 	var myTokens []string
 	var st *fieldTermStats
-	if c.vals == nil {
+	if c.vals.IsNil() {
 		st = termStatsFor(c.Idx, mapping.ResolveAliasField(c.Idx, field), analyzer, docTerms)
 		myTokens = st.docTokens[c.ID]
 	} else {
-		myTokens = docTerms(c.vals[mapping.ResolveAliasField(c.Idx, field)])
+		var buf [1]any
+		vals, _ := c.vals.GetInto(mapping.ResolveAliasField(c.Idx, field), &buf)
+		myTokens = docTerms(vals)
 	}
 	if len(myTokens) == 0 {
 		return 0
@@ -3842,10 +3844,10 @@ func (c *QueryCtx) evalKnn(body any) (bool, float64, *apierr.Error) {
 // ---------------------------------------------------------------------------
 
 func (c *QueryCtx) valuesMap() map[string][]any {
-	if c.vals != nil {
-		return c.vals
+	if !c.vals.IsNil() {
+		return c.vals.ToMap()
 	}
-	return c.Idx.DocValues[c.ID]
+	return c.Idx.DocValues[c.ID].ToMap()
 }
 
 // ---------------------------------------------------------------------------
@@ -5069,8 +5071,9 @@ func termStatsFor(idx *model.Index, field, analyzer string, docTerms func([]any)
 	}
 	st = &fieldTermStats{gen: idx.DVGen, mapVer: idx.MappingVersion, settings: len(idx.Settings),
 		df: map[string]int{}, docTokens: map[string][]string{}}
+	var buf [1]any
 	for id, dv := range idx.DocValues {
-		vals := dv[field]
+		vals, _ := dv.GetInto(field, &buf)
 		if len(vals) == 0 {
 			continue
 		}

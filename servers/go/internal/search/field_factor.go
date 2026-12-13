@@ -85,7 +85,7 @@ func (p *QueryPlan) PrepareFieldScoreColumn(idx *model.Index, query map[string]a
 func (f *preparedFieldFactor) score(c *QueryCtx) (float64, *apierr.Error) {
 	var value float64
 	var present, handled bool
-	if f.column != nil && c.vals == nil && c.NestedRoot == nil {
+	if f.column != nil && c.vals.IsNil() && c.NestedRoot == nil {
 		value, present, handled = f.column.FloatValue(c.docOrdinal - 1)
 	}
 	if !handled {

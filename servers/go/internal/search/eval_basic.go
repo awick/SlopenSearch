@@ -148,10 +148,11 @@ func (h MultiHit) sortValue(field string, desc bool, mode string) (any, bool) {
 		}
 	}
 	vals := h.Idx.DocValues[h.Id]
-	if vals == nil {
+	if vals.IsNil() {
 		return nil, false
 	}
-	list, ok := vals[field]
+	var buf [1]any
+	list, ok := vals.GetInto(field, &buf)
 	if !ok || len(list) == 0 {
 		return nil, false
 	}

@@ -88,10 +88,10 @@ type aggField struct {
 // only usable when fielddata is enabled, in which case analyzed terms are used.
 func injectAggDocValues(h Hit, doc map[string]any, fields map[string]aggField) {
 	dv := h.Idx.DocValues[h.ID]
-	if dv == nil {
+	if dv.IsNil() {
 		return
 	}
-	for field, vals := range dv {
+	dv.ForEach(func(field string, vals []any) {
 		info, known := fields[field]
 		if !known {
 			def, mapped := mapping.FieldDef(h.Idx, field)
@@ -102,11 +102,11 @@ func injectAggDocValues(h Hit, doc map[string]any, fields map[string]aggField) {
 			fields[field] = info
 		}
 		if !info.mapped {
-			continue
+			return
 		}
 		if info.text {
 			if !info.fielddata {
-				continue
+				return
 			}
 			toks := []any{}
 			index := mapping.AnalysisIndex(h.Idx)
@@ -119,11 +119,11 @@ func injectAggDocValues(h Hit, doc map[string]any, fields map[string]aggField) {
 			} else {
 				delete(doc, field)
 			}
-			continue
+			return
 		}
 		if len(vals) == 0 {
 			delete(doc, field)
-			continue
+			return
 		}
 		if len(vals) == 1 {
 			doc[field] = vals[0]
@@ -132,7 +132,7 @@ func injectAggDocValues(h Hit, doc map[string]any, fields map[string]aggField) {
 			copy(cp, vals)
 			doc[field] = cp
 		}
-	}
+	})
 }
 
 // A field-only terms aggregation only reads values of that field. Keep the full
@@ -192,9 +192,10 @@ func aggDocs(hits []Hit, idx *model.Index, field string) []map[string]any {
 			d["__slop_query_terms"] = h.Terms
 		}
 		if derived, ok := h.Idx.Mappings["derived"].(map[string]any); ok && len(derived) > 0 && h.ID != "" {
-			if dv := h.Idx.DocValues[h.ID]; dv != nil {
+			if dv := h.Idx.DocValues[h.ID]; !dv.IsNil() {
+				var buf [1]any
 				for name := range derived {
-					vals, ok := dv[name]
+					vals, ok := dv.GetInto(name, &buf)
 					if !ok || len(vals) == 0 {
 						continue
 					}
@@ -223,7 +224,8 @@ func projectTermDoc(h Hit, field string) (map[string]any, bool) {
 	if _, prepared := h.Doc["__slop_id"]; prepared {
 		return nil, false
 	}
-	if vals, indexed := h.Idx.DocValues[h.ID][field]; indexed {
+	var buf [1]any
+	if vals, indexed := h.Idx.DocValues[h.ID].GetInto(field, &buf); indexed {
 		switch len(vals) {
 		case 0:
 			// Keep the usual source fallback after removing an empty indexed field.
@@ -987,8 +989,9 @@ func termsAgg(name string, spec map[string]any, docs []map[string]any, idx *mode
 	}
 	minDocCount := jsonv.Int(spec, "min_doc_count", 1)
 	if minDocCount == 0 {
+		var buf [1]any
 		for _, docVals := range idx.DocValues {
-			raw, ok := docVals[resolved]
+			raw, ok := docVals.GetInto(resolved, &buf)
 			if !ok {
 				continue
 			}

@@ -15,10 +15,10 @@ func TestKeywordCandidatesKeepOrderAndNormalize(t *testing.T) {
 	for _, id := range idx.Order {
 		idx.Docs[id] = map[string]any{}
 	}
-	idx.DocValues = map[string]map[string][]any{
-		"z": {"tag": {"blue", "red"}},
-		"a": {"tag": {"yellow"}},
-		"b": {"tag": {"red", "red"}},
+	idx.DocValues = map[string]model.DocFieldValues{
+		"z": model.DocFieldValuesFromMap(map[string][]any{"tag": {"blue", "red"}}),
+		"a": model.DocFieldValuesFromMap(map[string][]any{"tag": {"yellow"}}),
+		"b": model.DocFieldValuesFromMap(map[string][]any{"tag": {"red", "red"}}),
 	}
 	query := map[string]any{"terms": map[string]any{"tag": []any{"RED", "BLUE", "red"}}}
 	got, ok := keywordCandidates(idx, query)
@@ -51,10 +51,10 @@ func TestPhraseCandidatesLeavePositionChecksToEvaluator(t *testing.T) {
 	idx := model.NewIndex("items")
 	idx.Mappings["properties"] = map[string]any{"title": map[string]any{"type": "text"}}
 	idx.Order = []string{"ordered", "reversed", "other"}
-	idx.DocValues = map[string]map[string][]any{
-		"ordered":  {"title": {"Red blue"}},
-		"reversed": {"title": {"blue red"}},
-		"other":    {"title": {"red green"}},
+	idx.DocValues = map[string]model.DocFieldValues{
+		"ordered":  model.DocFieldValuesFromMap(map[string][]any{"title": {"Red blue"}}),
+		"reversed": model.DocFieldValuesFromMap(map[string][]any{"title": {"blue red"}}),
+		"other":    model.DocFieldValuesFromMap(map[string][]any{"title": {"red green"}}),
 	}
 	for _, id := range idx.Order {
 		idx.Docs[id] = map[string]any{}
@@ -82,11 +82,11 @@ func TestBoolCandidatesUseSmallestRequiredClause(t *testing.T) {
 		"tag": map[string]any{"type": "keyword"}, "code": map[string]any{"type": "keyword"},
 	}
 	idx.Order = []string{"wide", "both", "only_filter", "optional"}
-	idx.DocValues = map[string]map[string][]any{
-		"wide":        {"tag": {"common"}},
-		"both":        {"tag": {"common"}, "code": {"selected"}},
-		"only_filter": {"code": {"selected"}},
-		"optional":    {"tag": {"common"}, "code": {"extra"}},
+	idx.DocValues = map[string]model.DocFieldValues{
+		"wide":        model.DocFieldValuesFromMap(map[string][]any{"tag": {"common"}}),
+		"both":        model.DocFieldValuesFromMap(map[string][]any{"tag": {"common"}, "code": {"selected"}}),
+		"only_filter": model.DocFieldValuesFromMap(map[string][]any{"code": {"selected"}}),
+		"optional":    model.DocFieldValuesFromMap(map[string][]any{"tag": {"common"}, "code": {"extra"}}),
 	}
 	for _, id := range idx.Order {
 		idx.Docs[id] = map[string]any{}
@@ -131,11 +131,11 @@ func TestTextMatchAndMultiMatchAndBoolCandidates(t *testing.T) {
 		"price":    map[string]any{"type": "float"},
 	}
 	idx.Order = []string{"d0", "d1", "d2", "d3"}
-	idx.DocValues = map[string]map[string][]any{
-		"d0": {"title": {"alpha"}, "body": {"quick brown fox"}, "category": {"books"}, "price": {10.0}},
-		"d1": {"title": {"beta"}, "body": {"quick dog"}, "category": {"books"}, "price": {50.0}},
-		"d2": {"title": {"gamma"}, "body": {"brown bear"}, "category": {"games"}, "price": {20.0}},
-		"d3": {"title": {"fox"}, "body": {"lazy cat"}, "category": {"books"}, "price": {5.0}},
+	idx.DocValues = map[string]model.DocFieldValues{
+		"d0": model.DocFieldValuesFromMap(map[string][]any{"title": {"alpha"}, "body": {"quick brown fox"}, "category": {"books"}, "price": {10.0}}),
+		"d1": model.DocFieldValuesFromMap(map[string][]any{"title": {"beta"}, "body": {"quick dog"}, "category": {"books"}, "price": {50.0}}),
+		"d2": model.DocFieldValuesFromMap(map[string][]any{"title": {"gamma"}, "body": {"brown bear"}, "category": {"games"}, "price": {20.0}}),
+		"d3": model.DocFieldValuesFromMap(map[string][]any{"title": {"fox"}, "body": {"lazy cat"}, "category": {"books"}, "price": {5.0}}),
 	}
 	for _, id := range idx.Order {
 		idx.Docs[id] = map[string]any{}

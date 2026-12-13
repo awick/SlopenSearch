@@ -39,9 +39,10 @@ func (c *QueryCtx) Bm25Explain(field, term string, score float64) map[string]any
 		}
 		return out
 	}
-	myVals := []any{}
+	var myVals []any
+	var myBuf [1]any
 	if dv, ok := c.rawValues(); ok {
-		myVals = dv[mapping.ResolveAliasField(c.Idx, field)]
+		myVals, _ = dv.GetInto(mapping.ResolveAliasField(c.Idx, field), &myBuf)
 	}
 	myTokens := docTerms(myVals)
 	freq := 0
@@ -53,8 +54,10 @@ func (c *QueryCtx) Bm25Explain(field, term string, score float64) map[string]any
 	N := 0
 	avgdl := 0.0
 	df := 0
+	resolvedField := mapping.ResolveAliasField(c.Idx, field)
+	var buf [1]any
 	for _, dv := range c.Idx.DocValues {
-		vals := dv[mapping.ResolveAliasField(c.Idx, field)]
+		vals, _ := dv.GetInto(resolvedField, &buf)
 		if len(vals) == 0 {
 			continue
 		}

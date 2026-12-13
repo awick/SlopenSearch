@@ -9,7 +9,7 @@ import (
 func TestKnnVectorIndexSmallExactAndHNSWRecall(t *testing.T) {
 	// Small corpus (exact flat float32 scan).
 	small := NewIndex("small_vec")
-	small.DocValues = map[string]map[string][]any{}
+	small.DocValues = map[string]DocFieldValues{}
 	vecs := [][]any{
 		{0.0, 0.0, 0.0},
 		{1.0, 0.0, 0.0},
@@ -20,7 +20,7 @@ func TestKnnVectorIndexSmallExactAndHNSWRecall(t *testing.T) {
 		id := fmt.Sprintf("d%d", i)
 		small.Order = append(small.Order, id)
 		small.Docs[id] = map[string]any{"v": v}
-		small.DocValues[id] = map[string][]any{"v": v}
+		small.DocValues[id] = DocFieldValuesFromMap(map[string][]any{"v": v})
 	}
 	vi := small.KnnVectorIndex("v", "l2", 16, 100)
 	if vi.HasHNSW() {
@@ -33,7 +33,7 @@ func TestKnnVectorIndexSmallExactAndHNSWRecall(t *testing.T) {
 
 	// Large corpus (> 256 vectors) builds HNSW graph and achieves high recall.
 	large := NewIndex("large_vec")
-	large.DocValues = map[string]map[string][]any{}
+	large.DocValues = map[string]DocFieldValues{}
 	const n = 600
 	const dim = 8
 	for i := 0; i < n; i++ {
@@ -44,7 +44,7 @@ func TestKnnVectorIndexSmallExactAndHNSWRecall(t *testing.T) {
 		}
 		large.Order = append(large.Order, id)
 		large.Docs[id] = map[string]any{"v": arr}
-		large.DocValues[id] = map[string][]any{"v": arr}
+		large.DocValues[id] = DocFieldValuesFromMap(map[string][]any{"v": arr})
 	}
 	lvi := large.KnnVectorIndex("v", "l2", 16, 100)
 	if !lvi.HasHNSW() {

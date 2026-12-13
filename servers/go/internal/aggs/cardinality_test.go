@@ -19,7 +19,7 @@ func TestDirectCardinalityMatchesGeneral(t *testing.T) {
 	idx.FieldTypes = map[string]string{
 		"num": "long", "flt": "double", "kw": "keyword", "loc": "geo_point",
 	}
-	idx.DocValues = make(map[string]map[string][]any)
+	idx.DocValues = make(map[string]model.DocFieldValues)
 	hits := make([]Hit, 100)
 	for i := range hits {
 		id := strconv.Itoa(i)
@@ -46,7 +46,7 @@ func TestDirectCardinalityMatchesGeneral(t *testing.T) {
 			dv["kw"] = []any{"k" + strconv.Itoa(i%9)}
 			dv["loc"] = []any{model.GeoPoint{Lat: float64(i % 5), Lon: float64(i % 5)}}
 		}
-		idx.DocValues[id] = dv
+		idx.DocValues[id] = model.DocFieldValuesFromMap(dv)
 		hits[i] = Hit{Idx: idx, ID: id, Doc: doc, Ordinal: i + 1}
 	}
 

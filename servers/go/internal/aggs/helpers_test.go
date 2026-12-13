@@ -21,9 +21,9 @@ func TestProjectedTermsMatchesFullAggregationDocs(t *testing.T) {
 	idx := &model.Index{
 		Mappings:   map[string]any{"properties": map[string]any{"tag": map[string]any{"type": "keyword"}}},
 		FieldTypes: map[string]string{"tag": "keyword"},
-		DocValues: map[string]map[string][]any{
-			"indexed": {"tag": {"a", "b"}},
-			"empty":   {"tag": {}},
+		DocValues: map[string]model.DocFieldValues{
+			"indexed": model.DocFieldValuesFromMap(map[string][]any{"tag": {"a", "b"}}),
+			"empty":   model.DocFieldValuesFromMap(map[string][]any{"tag": {}}),
 		},
 	}
 	hits := []Hit{

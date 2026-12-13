@@ -53,7 +53,7 @@ func TestNumericSortColumnsMatchGeneralValues(t *testing.T) {
 	idx.Mappings["properties"] = map[string]any{
 		"value": map[string]any{"type": "double"}, "stamp": map[string]any{"type": "date"},
 	}
-	idx.DocValues = make(map[string]map[string][]any)
+	idx.DocValues = make(map[string]model.DocFieldValues)
 	hits := make([]MultiHit, 600)
 	for i := range hits {
 		id := strconv.Itoa(i)
@@ -65,7 +65,7 @@ func TestNumericSortColumnsMatchGeneralValues(t *testing.T) {
 		case 1:
 			vals["value"] = append(vals["value"], 6.5)
 		}
-		idx.DocValues[id] = vals
+		idx.DocValues[id] = model.DocFieldValuesFromMap(vals)
 		hits[i] = MultiHit{Idx: idx, Id: id, DocOrdinal: i + 1}
 	}
 	specs := []SortSpec{{Field: "stamp", Desc: true}, {Field: "value"}}

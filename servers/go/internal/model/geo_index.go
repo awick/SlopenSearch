@@ -138,11 +138,11 @@ func (idx *Index) GeoPointColumn(field string, extract func(any) (float64, float
 		if _, pending := idx.Pending[id]; pending {
 			continue
 		}
-		vals := idx.DocValues[id][field]
-		if len(vals) == 0 {
+		v, ok := idx.DocValues[id].First(field)
+		if !ok {
 			continue
 		}
-		lat, lon, ok := extract(vals[0])
+		lat, lon, ok := extract(v)
 		if !ok || math.IsNaN(lat) || math.IsNaN(lon) {
 			continue
 		}
@@ -185,7 +185,9 @@ func (idx *Index) FieldGeoIndex(field string, extract func(any) (float64, float6
 		if _, pending := idx.Pending[id]; pending {
 			continue
 		}
-		for _, v := range idx.DocValues[id][field] {
+		var buf [1]any
+		vals, _ := idx.DocValues[id].GetInto(field, &buf)
+		for _, v := range vals {
 			lat, lon, ok := extract(v)
 			if !ok || math.IsNaN(lat) || math.IsNaN(lon) {
 				continue

@@ -89,7 +89,9 @@ func (idx *Index) FieldNumericIndex(field string, extract func(any) (float64, bo
 		if _, pending := idx.Pending[id]; pending {
 			continue
 		}
-		for _, v := range idx.DocValues[id][field] {
+		var buf [1]any
+		vals, _ := idx.DocValues[id].GetInto(field, &buf)
+		for _, v := range vals {
 			f, ok := extract(v)
 			if !ok || math.IsNaN(f) {
 				continue

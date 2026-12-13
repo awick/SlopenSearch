@@ -23,9 +23,9 @@ func TestGeoPointIndexQueryBox(t *testing.T) {
 			vals = append(vals, map[string]any{"lat": p.lat, "lon": p.lon})
 		}
 		if idx.DocValues == nil {
-			idx.DocValues = map[string]map[string][]any{}
+			idx.DocValues = map[string]DocFieldValues{}
 		}
-		idx.DocValues[d.id] = map[string][]any{"loc": vals}
+		idx.DocValues[d.id] = DocFieldValuesFromMap(map[string][]any{"loc": vals})
 	}
 	extract := func(v any) (float64, float64, bool) {
 		m, ok := v.(map[string]any)

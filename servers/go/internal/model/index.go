@@ -38,7 +38,7 @@ type Index struct {
 	IndexTotal     int64
 	DeleteTotal    int64
 	ForceMerged    bool
-	DocValues      map[string]map[string][]any // doc id -> field path -> indexed values
+	DocValues      map[string]DocFieldValues // doc id -> compact field path -> indexed values
 	DocIgnored     map[string][]string         // doc id -> ignored (malformed) fields
 	RawDocs        map[string][]byte           // doc id -> original _source bytes
 	Versions       map[string]int64

@@ -371,7 +371,7 @@ func (pf *preparedScoreFn) eval(c *QueryCtx, baseScore float64) (float64, *apier
 		}
 		return float64(float32(score)), nil
 	case fnGeoDecay:
-		if pf.geoCol != nil && c.vals == nil && c.NestedRoot == nil && c.docOrdinal > 0 {
+		if pf.geoCol != nil && c.vals.IsNil() && c.NestedRoot == nil && c.docOrdinal > 0 {
 			lat, lon, ok := pf.geoCol.Point(c.docOrdinal - 1)
 			if !ok {
 				return 1, nil
@@ -397,7 +397,7 @@ func (pf *preparedScoreFn) eval(c *QueryCtx, baseScore float64) (float64, *apier
 	case fnNumericDecay:
 		var val float64
 		var present, handled bool
-		if pf.numCol != nil && c.vals == nil && c.NestedRoot == nil && c.docOrdinal > 0 {
+		if pf.numCol != nil && c.vals.IsNil() && c.NestedRoot == nil && c.docOrdinal > 0 {
 			val, present, handled = pf.numCol.FloatValue(c.docOrdinal - 1)
 		}
 		if !handled {

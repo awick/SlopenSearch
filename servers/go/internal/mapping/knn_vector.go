@@ -164,7 +164,7 @@ func (c *ParseContext) indexKnnVector(path string, def map[string]any, raw any) 
 	for i, f := range vec {
 		vals[i] = f
 	}
-	c.Values[path] = append(c.Values[path], vals...)
+	c.Values.Append(path, vals...)
 	return nil
 }
 
@@ -190,7 +190,7 @@ func knnDeriveObject(idx *model.Index, props map[string]any, doc map[string]any)
 			if v == nil {
 				continue
 			}
-			c := &ParseContext{Idx: idx, Values: map[string][]any{}}
+			c := &ParseContext{Idx: idx}
 			vec, err := parseKnnVector(c, k, def, v)
 			if err != nil {
 				continue

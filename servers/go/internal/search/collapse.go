@@ -41,11 +41,13 @@ func ApplyCollapse(matched []MultiHit, body map[string]any) ([]MultiHit, map[str
 			RootCause: &apierr.Error{Type: "illegal_argument_exception", Reason: reason}}
 	}
 	for _, h := range matched {
-		if vals := h.Idx.DocValues[h.Id]; vals != nil && len(vals[field]) > 1 {
-			reason := "the collapse field must be single valued"
-			return nil, nil, nil, &apierr.Error{Type: "search_phase_execution_exception", Status: 500, Reason: "all shards failed",
-				RootCause: &apierr.Error{Type: "illegal_state_exception", Reason: reason},
-				CausedBy:  &apierr.Error{Type: "illegal_state_exception", Reason: reason}}
+		if vals := h.Idx.DocValues[h.Id]; !vals.IsNil() {
+			if _, present, single := vals.Single(field); present && !single {
+				reason := "the collapse field must be single valued"
+				return nil, nil, nil, &apierr.Error{Type: "search_phase_execution_exception", Status: 500, Reason: "all shards failed",
+					RootCause: &apierr.Error{Type: "illegal_state_exception", Reason: reason},
+					CausedBy:  &apierr.Error{Type: "illegal_state_exception", Reason: reason}}
+			}
 		}
 	}
 	groups := map[string][]MultiHit{}
@@ -53,8 +55,8 @@ func ApplyCollapse(matched []MultiHit, body map[string]any) ([]MultiHit, map[str
 	for _, h := range matched {
 		key := ""
 		vals := h.Idx.DocValues[h.Id]
-		if vals != nil && len(vals[field]) > 0 {
-			s, _ := jsonv.ScalarString(vals[field][0])
+		if v, ok := vals.First(field); ok {
+			s, _ := jsonv.ScalarString(v)
 			key = s
 		} else {
 			key = "\x00missing:" + h.Idx.Name + ":" + h.Id
@@ -74,8 +76,8 @@ func ApplyCollapse(matched []MultiHit, body map[string]any) ([]MultiHit, map[str
 		h := g[0]
 		collapsed = append(collapsed, h)
 		vals := h.Idx.DocValues[h.Id]
-		if vals != nil && len(vals[field]) > 0 {
-			fieldsByID[h.Id] = map[string]any{field: []any{vals[field][0]}}
+		if v, ok := vals.First(field); ok {
+			fieldsByID[h.Id] = map[string]any{field: []any{v}}
 		}
 	}
 	innerByID := map[string]map[string]any{}

@@ -33,7 +33,8 @@ type QueryCtx struct {
 	Idx          *model.Index
 	ID           string
 	Doc          map[string]any
-	vals         map[string][]any
+	vals         model.DocFieldValues
+	valBuf       [1]any
 	valsBuilt    bool
 	plan         *QueryPlan
 	docOrdinal   int
@@ -84,8 +85,8 @@ func NewQueryCtxForDoc(idx *model.Index, id string, doc map[string]any) *QueryCt
 	return &QueryCtx{Idx: idx, ID: id, Doc: doc, vals: c.Values}
 }
 
-func (c *QueryCtx) rawValues() (map[string][]any, bool) {
-	if c.vals != nil {
+func (c *QueryCtx) rawValues() (model.DocFieldValues, bool) {
+	if !c.vals.IsNil() {
 		return c.vals, true
 	}
 	if dv, ok := c.Idx.DocValues[c.ID]; ok {
@@ -100,7 +101,7 @@ func (c *QueryCtx) rawValues() (map[string][]any, bool) {
 			return c.vals, true
 		}
 	}
-	return nil, false
+	return model.DocFieldValues{}, false
 }
 
 func (c *QueryCtx) Values(field string) ([]any, bool) {
@@ -131,11 +132,11 @@ func (c *QueryCtx) valuesResolved(field, resolved string) ([]any, bool) {
 		return nil, false
 	}
 	if dv, ok := c.rawValues(); ok {
-		if vals, ok := dv[resolved]; ok {
+		if vals, ok := dv.GetInto(resolved, &c.valBuf); ok {
 			return vals, len(vals) > 0
 		}
 		if resolved != field {
-			if vals, ok := dv[field]; ok {
+			if vals, ok := dv.GetInto(field, &c.valBuf); ok {
 				return vals, len(vals) > 0
 			}
 		}
@@ -303,13 +304,18 @@ func (c *QueryCtx) hasField(field string) bool {
 		return false
 	}
 	if dv, ok := c.rawValues(); ok {
-		if vals, ok := dv[resolved]; ok && len(vals) > 0 {
+		if _, ok := dv.First(resolved); ok {
 			return true
 		}
-		for path := range dv {
-			if strings.HasPrefix(path, resolved+".") {
-				return true
+		prefix := resolved + "."
+		found := false
+		dv.ForEach(func(path string, _ []any) {
+			if !found && strings.HasPrefix(path, prefix) {
+				found = true
 			}
+		})
+		if found {
+			return true
 		}
 	}
 	return false
@@ -1625,10 +1631,14 @@ func (c *QueryCtx) evalExists(raw map[string]any) (bool, float64, *apierr.Error)
 	}
 	if strings.ContainsAny(field, "*?") {
 		re := WildcardRegex(field)
-		for path, vals := range c.Idx.DocValues[c.ID] {
-			if re.MatchString(path) && len(vals) > 0 {
-				return true, boost, nil
+		found := false
+		c.Idx.DocValues[c.ID].ForEach(func(path string, vals []any) {
+			if !found && len(vals) > 0 && re.MatchString(path) {
+				found = true
 			}
+		})
+		if found {
+			return true, boost, nil
 		}
 		for path := range objectPaths(c.Idx) {
 			if re.MatchString(path) && c.hasField(path) {
@@ -2053,8 +2063,10 @@ func (c *QueryCtx) evalFuzzy(field string, raw any, boost float64) (bool, float6
 	if maxExpansions > 0 {
 		resolved := mapping.ResolveAliasField(c.Idx, field)
 		termSet := map[string]bool{}
+		var buf [1]any
 		for _, dv := range c.Idx.DocValues {
-			for _, v := range dv[resolved] {
+			vals, _ := dv.GetInto(resolved, &buf)
+			for _, v := range vals {
 				s, ok := jsonv.ScalarString(v)
 				if !ok {
 					continue
@@ -3402,8 +3414,10 @@ func (c *QueryCtx) Eval(raw map[string]any) (bool, float64, *apierr.Error) {
 			if maxExp < 50 {
 				prefixes = map[string]bool{}
 				resolved := mapping.ResolveAliasField(c.Idx, field)
+				var buf [1]any
 				for _, dv := range c.Idx.DocValues {
-					for _, v := range dv[resolved] {
+					vals, _ := dv.GetInto(resolved, &buf)
+					for _, v := range vals {
 						s, _ := jsonv.ScalarString(v)
 						for _, t := range analysis.Tokens(mapping.AnalysisIndex(c.Idx), c.indexAnalyzerName(field), s) {
 							if strings.HasPrefix(t.Term, qtokens[len(qtokens)-1].Term) {

@@ -8,12 +8,12 @@ import (
 
 func TestPostingsApplyTrackedChangesAfterRefresh(t *testing.T) {
 	idx := NewIndex("terms")
-	idx.DocValues = make(map[string]map[string][]any)
+	idx.DocValues = make(map[string]DocFieldValues)
 	for i := range 128 {
 		id := strconv.Itoa(i)
 		idx.AppendOrder(id)
 		idx.Docs[id] = map[string]any{}
-		idx.DocValues[id] = map[string][]any{"tag": {"live"}}
+		idx.DocValues[id] = DocFieldValuesFromMap(map[string][]any{"tag": {"live"}})
 	}
 	visits := 0
 	lookup := func() map[string][]int32 {
@@ -30,7 +30,7 @@ func TestPostingsApplyTrackedChangesAfterRefresh(t *testing.T) {
 	}
 	idx.NoteWrite("1")
 	idx.TrackPostingWrite("1")
-	idx.DocValues["1"] = map[string][]any{"tag": {"updated"}}
+	idx.DocValues["1"] = DocFieldValuesFromMap(map[string][]any{"tag": {"updated"}})
 	idx.MarkPending("1", idx.Docs["1"], true)
 	idx.NoteWrite("2")
 	idx.TrackPostingWrite("2")
@@ -39,7 +39,7 @@ func TestPostingsApplyTrackedChangesAfterRefresh(t *testing.T) {
 	idx.TrackPostingWrite("added")
 	idx.AppendOrder("added")
 	idx.Docs["added"] = map[string]any{}
-	idx.DocValues["added"] = map[string][]any{"tag": {"updated", "updated"}}
+	idx.DocValues["added"] = DocFieldValuesFromMap(map[string][]any{"tag": {"updated", "updated"}})
 	idx.MarkPending("added", idx.Docs["added"], false)
 	idx.DVGen += 3
 

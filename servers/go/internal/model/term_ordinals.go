@@ -29,7 +29,7 @@ type termOrdinalCache struct {
 }
 
 // TermOrdinals uses the same visibility and invalidation rules as postings.
-func (idx *Index) TermOrdinals(field, variant string, read func(map[string]any, map[string][]any) (string, bool, bool)) *TermOrdinalColumn {
+func (idx *Index) TermOrdinals(field, variant string, read func(map[string]any, DocFieldValues) (string, bool, bool)) *TermOrdinalColumn {
 	if len(idx.Order) > 2_000_000 || idx.DVGen&snapshotGenerationMask != 0 ||
 		(idx.HasStale() && idx.DVGen&searchViewGenerationMask == 0) {
 		return nil

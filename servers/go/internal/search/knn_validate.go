@@ -313,7 +313,8 @@ func IsKnnVectorField(idx *model.Index, field string) bool {
 // KnnFieldOutput renders a vector for the fields option (the float array) or
 // for docvalue_fields (the stored little-endian bytes, base64 encoded).
 func KnnFieldOutput(idx *model.Index, id, field string, def map[string]any, fields bool) ([]any, bool, *apierr.Error) {
-	vals := idx.DocValues[id][field]
+	var buf [1]any
+	vals, _ := idx.DocValues[id].GetInto(field, &buf)
 	if len(vals) == 0 {
 		return nil, false, nil
 	}

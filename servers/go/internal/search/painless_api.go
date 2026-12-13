@@ -197,7 +197,7 @@ func newReusableDocLookup() *reusableDocLookup {
 
 func (r *reusableDocLookup) getFloat(field string, _ int) (float64, bool, *painless.RuntimeError) {
 	qc := r.qc
-	if qc == nil || qc.vals != nil || qc.NestedRoot != nil || qc.docOrdinal <= 0 {
+	if qc == nil || !qc.vals.IsNil() || qc.NestedRoot != nil || qc.docOrdinal <= 0 {
 		return 0, false, nil
 	}
 	var col *model.NumericSortColumn

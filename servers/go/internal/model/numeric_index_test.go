@@ -13,11 +13,11 @@ func TestNumericRangeIndex(t *testing.T) {
 		{"c", []any{int64(25)}},
 		{"d", []any{int64(100)}},
 	}
-	idx.DocValues = map[string]map[string][]any{}
+	idx.DocValues = map[string]DocFieldValues{}
 	for _, r := range rows {
 		idx.Docs[r.id] = map[string]any{}
 		idx.Order = append(idx.Order, r.id)
-		idx.DocValues[r.id] = map[string][]any{"n": r.vals}
+		idx.DocValues[r.id] = DocFieldValuesFromMap(map[string][]any{"n": r.vals})
 	}
 	extract := func(v any) (float64, bool) {
 		n, ok := v.(int64)

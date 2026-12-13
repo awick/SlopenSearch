@@ -12,7 +12,7 @@ package model
 // DocState is one version of a document: everything a search reads of it.
 type DocState struct {
 	Doc     map[string]any
-	DV      map[string][]any
+	DV      DocFieldValues
 	Ignored []string
 	Raw     []byte
 	Version int64

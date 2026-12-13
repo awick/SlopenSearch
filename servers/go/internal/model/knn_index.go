@@ -109,10 +109,11 @@ func buildKnnVectorIndex(idx *Index, field, space string, m, efConstruction int)
 			continue
 		}
 		dv := idx.DocValues[id]
-		if dv == nil {
+		if dv.IsNil() {
 			continue
 		}
-		vals := dv[field]
+		var buf [1]any
+		vals, _ := dv.GetInto(field, &buf)
 		if len(vals) == 0 {
 			continue
 		}
