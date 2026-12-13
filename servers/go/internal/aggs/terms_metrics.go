@@ -42,6 +42,9 @@ func prepareTermsMetrics(aggs map[string]any, hits []Hit, idx *model.Index, path
 	for _, raw := range aggs {
 		def, _ = raw.(map[string]any)
 	}
+	if aggTypeOf(def) != "terms" {
+		return nil
+	}
 	terms, _ := def["terms"].(map[string]any)
 	field, _ := terms["field"].(string)
 	root, child, multifield := strings.Cut(field, ".")
@@ -60,10 +63,10 @@ func prepareTermsMetrics(aggs map[string]any, hits []Hit, idx *model.Index, path
 		return nil
 	}
 	sub := subAggsOf(def)
-	if len(sub) == 0 {
-		return nil
+	var metrics []projectedMetric
+	if len(sub) > 0 {
+		metrics = make([]projectedMetric, 0, len(sub))
 	}
-	metrics := make([]projectedMetric, 0, len(sub))
 	for _, name := range jsonv.SortedKeys(sub) {
 		metric, _ := sub[name].(map[string]any)
 		if len(metric) != 1 || strings.ContainsAny(name, "[]>") {
@@ -286,13 +289,52 @@ func (p *termsMetricsPlan) collect(idx *model.Index, ignoreAbove int, limited bo
 			ordinalBuckets = make([]*termBucket, column.NumTerms())
 		}
 	}
+	if column != nil && len(p.metrics) == 0 {
+		counts := make([]int, column.NumTerms())
+		var missingCount int
+		for _, hit := range p.hits {
+			if ord, ok := column.Ordinal(hit.Ordinal - 1); ok {
+				if ord == 0 {
+					missingCount++
+				} else {
+					counts[ord]++
+				}
+				continue
+			}
+			dv := idx.DocValues[hit.ID]
+			rawTerm, present := p.termValue(hit.Doc, dv, analysisIndex, cache)
+			if present && visitProjectedTerms(rawTerm, ignoreAbove, limited, func(v any) {
+				add(v, nil, false)
+			}) {
+				continue
+			}
+			if hasMissingTerm {
+				missingCount++
+			}
+		}
+		for ord := uint32(1); int(ord) < len(counts); ord++ {
+			c := counts[ord]
+			if c == 0 {
+				continue
+			}
+			if b := add(column.Term(ord), nil, false); b != nil {
+				b.count += c - 1
+			}
+		}
+		if missingCount > 0 && hasMissingTerm {
+			if b := add(missingTerm, nil, true); b != nil {
+				b.count += missingCount - 1
+			}
+		}
+		return
+	}
 	for _, hit := range p.hits {
 		dv := idx.DocValues[hit.ID]
 		for i, metric := range p.metrics {
 			rawMetrics[i], _ = rootAggValue(hit.Doc, dv, metric.field)
 		}
 		accumulate := func(bucket *termBucket) {
-			if bucket == nil {
+			if bucket == nil || len(p.metrics) == 0 {
 				return
 			}
 			if bucket.metrics == nil {

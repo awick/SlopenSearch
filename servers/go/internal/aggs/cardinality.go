@@ -124,6 +124,16 @@ func cardinalityFieldHash(fieldType string, def map[string]any, value any) (uint
 	if str, ok := jsonv.ToString(value); ok {
 		return cardinalityStringHash(str), true
 	}
+	if gp, ok := value.(model.GeoPoint); ok {
+		var buf [16]byte
+		latBits := math.Float64bits(gp.Lat)
+		lonBits := math.Float64bits(gp.Lon)
+		for i := 0; i < 8; i++ {
+			buf[i] = byte(latBits >> (8 * i))
+			buf[8+i] = byte(lonBits >> (8 * i))
+		}
+		return cardinalityStringHash(string(buf[:])), true
+	}
 	if obj, ok := value.(map[string]any); ok {
 		data, _ := json.Marshal(obj)
 		return cardinalityStringHash(string(data)), true

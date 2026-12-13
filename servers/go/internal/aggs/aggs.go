@@ -897,7 +897,7 @@ func termsAgg(name string, spec map[string]any, docs []map[string]any, idx *mode
 		return tb
 	}
 	if metrics != nil {
-		metrics.collect(idx, ignoreAbove, hasIgnoreAbove, missingRaw, hasMissing, !hasInc && !hasExc, addVal)
+		metrics.collect(idx, ignoreAbove, hasIgnoreAbove, missingRaw, hasMissing, true, addVal)
 	}
 	scriptSpec, hasScript := spec["script"]
 	var termsScript *search.CompiledScript

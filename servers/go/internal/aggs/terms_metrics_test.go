@@ -106,3 +106,53 @@ func TestTermsMetricsWithOrdinalBuckets(t *testing.T) {
 		t.Fatalf("ordinal buckets = %v, want %v, %v", got, want, err)
 	}
 }
+
+func TestPlainTermsOrdinalBucketsAndFilters(t *testing.T) {
+	idx := model.NewIndex("regions")
+	idx.Mappings["properties"] = map[string]any{
+		"region": map[string]any{"type": "keyword", "ignore_above": 3},
+	}
+	idx.FieldTypes["region"] = "keyword"
+	idx.DocValues = make(map[string]map[string][]any)
+	hits := make([]Hit, 600)
+	for i := range hits {
+		id := strconv.Itoa(i)
+		idx.Order = append(idx.Order, id)
+		doc := map[string]any{}
+		idx.Docs[id] = doc
+		values := map[string][]any{}
+		switch i % 4 {
+		case 0:
+			values["region"] = []any{"AT"}
+		case 1:
+			values["region"] = []any{"AT", "DE"}
+		case 2:
+			values["region"] = []any{"US"}
+		}
+		idx.DocValues[id] = values
+		hits[i] = Hit{Idx: idx, ID: id, Doc: doc, Ordinal: i + 1}
+	}
+	cases := []map[string]any{
+		{"country": map[string]any{"terms": map[string]any{"field": "region", "missing": "NONE"}}},
+		{"country": map[string]any{"terms": map[string]any{"field": "region", "include": []any{"AT", "DE"}, "missing": "NONE"}}},
+		{"country": map[string]any{"terms": map[string]any{"field": "region", "exclude": "US", "missing": "NONE"}}},
+	}
+	for _, agg := range cases {
+		if prepareTermsMetrics(agg, hits, idx, "", false) == nil {
+			t.Fatalf("expected plain terms agg to use direct ordinal plan: %v", agg)
+		}
+		got, err := Evaluate(agg, hits, idx, "", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		noOrd := make([]Hit, len(hits))
+		copy(noOrd, hits)
+		for i := range noOrd {
+			noOrd[i].Ordinal = 0
+		}
+		want, err := Evaluate(agg, noOrd, idx, "", false)
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("agg %v: got %v, want %v, err=%v", agg, got, want, err)
+		}
+	}
+}
