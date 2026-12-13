@@ -18,7 +18,7 @@ import (
 func isDirectMetricKind(kind string) bool {
 	switch kind {
 	case "sum", "min", "max", "avg", "stats", "extended_stats", "value_count", "cardinality",
-		"percentiles", "percentile_ranks", "histogram", "range":
+		"percentiles", "percentile_ranks", "histogram", "range", "date_histogram", "date_range":
 		return true
 	}
 	return false
@@ -60,6 +60,12 @@ func canDirectMetrics(aggs map[string]any, hits []Hit, idx *model.Index, pathPre
 				return false
 			}
 			if ft == "date" || ft == "date_nanos" {
+				return false
+			}
+		}
+		if kind == "date_histogram" || kind == "date_range" {
+			ft := idx.FieldTypes[field]
+			if ft != "date" && ft != "date_nanos" {
 				return false
 			}
 		}
@@ -187,6 +193,12 @@ func evalDirectMetricAgg(name string, def map[string]any, hits []Hit, idx *model
 
 	case "range":
 		return rangeAggDirect(name, field, spec, hits, idx)
+
+	case "date_histogram":
+		return dateHistogramAggDirect(field, spec, hits, idx)
+
+	case "date_range":
+		return dateRangeAggDirect(name, field, spec, hits, idx)
 
 	case "cardinality":
 		return cardinalityAggDirect(spec, hits, idx)
