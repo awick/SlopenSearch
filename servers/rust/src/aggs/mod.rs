@@ -6493,17 +6493,35 @@ fn variable_width_histogram(
 /// Numeric values of a numeric bucket aggregation for each document: the
 /// field's values, or the values of its script when it has no field (or the
 /// field values passed through a value script).
-fn numeric_agg_values(
+/// Visit each document's numeric bucket values in document order. Single
+/// values can come straight from the metric column. Dates keep the same
+/// conversion as the general path because the metric column also parses
+/// date strings.
+fn for_each_numeric_doc<'a>(
     idx: &Index,
     t: &Map<String, Value>,
-    docs: &[&Value],
+    docs: &[&'a Value],
     field: &str,
     prefix: &str,
-) -> Result<Vec<Vec<f64>>, ApiError> {
+    mut visit: impl FnMut(&'a Value, &[f64]),
+) -> Result<(), ApiError> {
     let script = agg_script_source(t);
-    let mut out = Vec::with_capacity(docs.len());
-    for d in docs {
-        let mut vals = Vec::new();
+    let missing = t.get("missing").and_then(to_f64);
+    let column = if script.is_none() && prefix.is_empty() && !field_is_date(idx, field, prefix) {
+        root_column(idx, docs, field)
+    } else {
+        None
+    };
+    let mut vals = Vec::new();
+    for (i, &d) in docs.iter().enumerate() {
+        if let Some(value) = column
+            .as_ref()
+            .and_then(|(nums, values)| values.get(nums[i] as usize).copied().flatten())
+        {
+            visit(d, std::slice::from_ref(&value));
+            continue;
+        }
+        vals.clear();
         match &script {
             Some(src) if field.is_empty() => {
                 let r = run_agg_script(idx, d, src, &Map::new(), None)?;
@@ -6529,9 +6547,12 @@ fn numeric_agg_values(
                 }
             }
         }
-        out.push(vals);
+        if vals.is_empty() {
+            vals.extend(missing);
+        }
+        visit(d, &vals);
     }
-    Ok(out)
+    Ok(())
 }
 
 fn histogram_agg(
@@ -6577,7 +6598,6 @@ fn histogram_agg(
         }
     };
     let off = t.get("offset").and_then(to_f64).unwrap_or(0.0);
-    let missing = t.get("missing").and_then(to_f64);
     let min_doc_count = t
         .get("min_doc_count")
         .and_then(to_f64)
@@ -6585,18 +6605,12 @@ fn histogram_agg(
         .unwrap_or(0);
     let keyed = t.get("keyed").and_then(|v| v.as_bool()).unwrap_or(false);
     let mut counts: HashMap<i64, Vec<&Value>> = HashMap::new();
-    let per_doc = numeric_agg_values(idx, t, docs, &field, prefix)?;
-    for (d, mut vals) in docs.iter().zip(per_doc) {
-        if vals.is_empty() {
-            if let Some(m) = missing {
-                vals.push(m);
-            }
-        }
-        for x in vals {
+    for_each_numeric_doc(idx, t, docs, &field, prefix, |d, vals| {
+        for &x in vals {
             let ki = ((x - off) / interval + 1e-9).floor() as i64;
             counts.entry(ki).or_default().push(d);
         }
-    }
+    })?;
     let mut start = counts.keys().min().copied();
     let mut end = counts.keys().max().copied();
     if let Some(eb) = t.get("extended_bounds").and_then(|v| v.as_object()) {
@@ -7289,7 +7303,6 @@ fn range_agg<'a>(
         }
     };
     let keyed = t.get("keyed").and_then(|v| v.as_bool()).unwrap_or(false);
-    let missing = t.get("missing").and_then(to_f64);
     let format = map_str(t, "format");
     struct RBucket<'b> {
         from: Option<f64>,
@@ -7310,24 +7323,18 @@ fn range_agg<'a>(
             docs: vec![],
         });
     }
-    let per_doc = numeric_agg_values(idx, t, docs, &field, prefix)?;
-    for (d, mut vals) in docs.iter().zip(per_doc) {
-        if vals.is_empty() {
-            if let Some(m) = missing {
-                vals.push(m);
-            }
-        }
+    for_each_numeric_doc(idx, t, docs, &field, prefix, |d, vals| {
         for b in parsed.iter_mut() {
-            for n in &vals {
+            for n in vals {
                 let ok_from = b.from.map(|f| *n >= f).unwrap_or(true);
                 let ok_to = b.to.map(|tt| *n < tt).unwrap_or(true);
                 if ok_from && ok_to {
-                    b.docs.push(*d);
+                    b.docs.push(d);
                     break;
                 }
             }
         }
-    }
+    })?;
     let mut order: Vec<usize> = (0..parsed.len()).collect();
     order.sort_by(|&i, &j| {
         let a = &parsed[i];
