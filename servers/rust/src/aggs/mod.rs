@@ -6503,7 +6503,7 @@ fn for_each_numeric_doc<'a>(
     docs: &[&'a Value],
     field: &str,
     prefix: &str,
-    mut visit: impl FnMut(&'a Value, &[f64]),
+    mut visit: impl FnMut(usize, &'a Value, &[f64]),
 ) -> Result<(), ApiError> {
     let script = agg_script_source(t);
     let missing = t.get("missing").and_then(to_f64);
@@ -6518,7 +6518,7 @@ fn for_each_numeric_doc<'a>(
             .as_ref()
             .and_then(|(nums, values)| values.get(nums[i] as usize).copied().flatten())
         {
-            visit(d, std::slice::from_ref(&value));
+            visit(i, d, std::slice::from_ref(&value));
             continue;
         }
         vals.clear();
@@ -6550,9 +6550,44 @@ fn for_each_numeric_doc<'a>(
         if vals.is_empty() {
             vals.extend(missing);
         }
-        visit(d, &vals);
+        visit(i, d, &vals);
     }
     Ok(())
+}
+
+/// Keep bucket sources and their document numbers only when a
+/// sub-aggregation needs them. The numbers let it use index columns.
+#[derive(Default)]
+struct BucketMatches<'a> {
+    count: usize,
+    docs: Vec<&'a Value>,
+    numbers: Vec<u32>,
+}
+
+impl<'a> BucketMatches<'a> {
+    fn push(&mut self, doc: &'a Value, number: Option<u32>, collect_docs: bool) {
+        self.count += 1;
+        if collect_docs {
+            self.docs.push(doc);
+            self.numbers.extend(number);
+        }
+    }
+
+    fn eval_sub_aggs(
+        self,
+        sub: &Map<String, Value>,
+        idx: &Index,
+        prefix: &str,
+        typed: bool,
+        version: Option<u64>,
+    ) -> Result<Value, ApiError> {
+        let Self { docs, numbers, .. } = self;
+        let evaluate = || eval_aggs_typed(sub, &docs, idx, prefix, typed);
+        match version {
+            Some(version) => with_bucket_docs(&docs, version, numbers, evaluate),
+            None => evaluate(),
+        }
+    }
 }
 
 fn histogram_agg(
@@ -6604,11 +6639,14 @@ fn histogram_agg(
         .map(|f| f as usize)
         .unwrap_or(0);
     let keyed = t.get("keyed").and_then(|v| v.as_bool()).unwrap_or(false);
-    let mut counts: HashMap<i64, Vec<&Value>> = HashMap::new();
-    for_each_numeric_doc(idx, t, docs, &field, prefix, |d, vals| {
+    let doc_numbers = sub.as_ref().and_then(|_| docs_numbers(docs));
+    let version = doc_numbers.as_ref().map(|(version, _)| *version);
+    let mut counts: HashMap<i64, BucketMatches<'_>> = HashMap::new();
+    for_each_numeric_doc(idx, t, docs, &field, prefix, |i, d, vals| {
+        let number = doc_numbers.as_ref().map(|(_, nums)| nums[i]);
         for &x in vals {
             let ki = ((x - off) / interval + 1e-9).floor() as i64;
-            counts.entry(ki).or_default().push(d);
+            counts.entry(ki).or_default().push(d, number, sub.is_some());
         }
     })?;
     let mut start = counts.keys().min().copied();
@@ -6655,16 +6693,14 @@ fn histogram_agg(
         if hard_max.map(|h| key > h).unwrap_or(false) {
             break;
         }
-        let bucket_docs = counts.get(&ki);
-        let n = bucket_docs.map(|v| v.len()).unwrap_or(0);
+        let bucket = counts.remove(&ki).unwrap_or_default();
+        let n = bucket.count;
         if n > 0 || min_doc_count == 0 {
             let mut bm = Map::new();
             bm.insert("key".to_string(), json_num(key));
             bm.insert("doc_count".to_string(), json!(n));
             if let Some(sub) = &sub {
-                let empty: Vec<&Value> = Vec::new();
-                let bd = bucket_docs.unwrap_or(&empty);
-                if let Value::Object(m) = eval_aggs_typed(sub, bd, idx, prefix, typed)? {
+                if let Value::Object(m) = bucket.eval_sub_aggs(sub, idx, prefix, typed, version)? {
                     for (sk, sv) in m {
                         bm.insert(sk, sv);
                     }
@@ -6922,8 +6958,10 @@ fn date_histogram(
             }
         }
     };
-    let mut counts: HashMap<i64, Vec<&Value>> = HashMap::new();
-    for d in docs {
+    let doc_numbers = sub.as_ref().and_then(|_| docs_numbers(docs));
+    let version = doc_numbers.as_ref().map(|(version, _)| *version);
+    let mut counts: HashMap<i64, BucketMatches<'_>> = HashMap::new();
+    for (i, &d) in docs.iter().enumerate() {
         let mut vals: Vec<i64> = vec![];
         for v in doc_field_values(idx, d, &field, prefix) {
             let ms = if numeric_mode {
@@ -6940,9 +6978,10 @@ fn date_histogram(
                 vals.push(m);
             }
         }
+        let number = doc_numbers.as_ref().map(|(_, nums)| nums[i]);
         for ms in vals {
             let k = bstart(ms);
-            counts.entry(k).or_default().push(d);
+            counts.entry(k).or_default().push(d, number, sub.is_some());
         }
     }
     let mut start = counts.keys().min().copied();
@@ -7008,8 +7047,7 @@ fn date_histogram(
     let (order_key, desc) = order_of(t);
     let mut buckets: Vec<(i64, Map<String, Value>)> = vec![];
     let emit = |k: i64,
-                    n: usize,
-                    bucket_docs: Option<&Vec<&Value>>,
+                    bucket: BucketMatches<'_>,
                     buckets: &mut Vec<(i64, Map<String, Value>)>|
      -> Result<(), ApiError> {
         let mut bm = Map::new();
@@ -7017,11 +7055,9 @@ fn date_histogram(
             bm.insert("key_as_string".to_string(), json!(key_str(k)));
         }
         bm.insert("key".to_string(), json!(k));
-        bm.insert("doc_count".to_string(), json!(n));
+        bm.insert("doc_count".to_string(), json!(bucket.count));
         if let Some(sub) = &sub {
-            let empty: Vec<&Value> = Vec::new();
-            let bd = bucket_docs.unwrap_or(&empty);
-            if let Value::Object(m) = eval_aggs_typed(sub, bd, idx, prefix, typed)? {
+            if let Value::Object(m) = bucket.eval_sub_aggs(sub, idx, prefix, typed, version)? {
                 for (sk, sv) in m {
                     bm.insert(sk, sv);
                 }
@@ -7043,10 +7079,9 @@ fn date_histogram(
             if hard_max.map(|h| k >= h).unwrap_or(false) {
                 continue;
             }
-            let bucket_docs = counts.get(&k);
-            let n = bucket_docs.map(|v| v.len()).unwrap_or(0);
-            if n >= min_doc_count && n > 0 {
-                emit(k, n, bucket_docs, &mut buckets)?;
+            let bucket = counts.remove(&k).unwrap_or_default();
+            if bucket.count >= min_doc_count {
+                emit(k, bucket, &mut buckets)?;
             }
         }
     } else {
@@ -7064,9 +7099,7 @@ fn date_histogram(
             if hard_max.map(|h| k >= h).unwrap_or(false) {
                 break;
             }
-            let bucket_docs = counts.get(&k);
-            let n = bucket_docs.map(|v| v.len()).unwrap_or(0);
-            emit(k, n, bucket_docs, &mut buckets)?;
+            emit(k, counts.remove(&k).unwrap_or_default(), &mut buckets)?;
             k = next_key(k);
         }
     }
@@ -7291,6 +7324,7 @@ fn range_agg<'a>(
     prefix: &str,
     typed: bool,
 ) -> Result<Value, ApiError> {
+    let sub = sub_aggs(def);
     let field = map_str(t, "field");
     let ranges = match t.get("ranges").and_then(|r| r.as_array()) {
         Some(r) if !r.is_empty() => r.clone(),
@@ -7308,7 +7342,7 @@ fn range_agg<'a>(
         from: Option<f64>,
         to: Option<f64>,
         key: Option<String>,
-        docs: Vec<&'b Value>,
+        matches: BucketMatches<'b>,
     }
     let mut parsed: Vec<RBucket> = vec![];
     for r in ranges {
@@ -7320,25 +7354,25 @@ fn range_agg<'a>(
             from: rm.get("from").and_then(to_f64),
             to: rm.get("to").and_then(to_f64),
             key: rm.get("key").and_then(value_to_string),
-            docs: vec![],
+            matches: BucketMatches::default(),
         });
     }
-    for_each_numeric_doc(idx, t, docs, &field, prefix, |d, vals| {
+    let doc_numbers = sub.as_ref().and_then(|_| docs_numbers(docs));
+    let version = doc_numbers.as_ref().map(|(version, _)| *version);
+    for_each_numeric_doc(idx, t, docs, &field, prefix, |i, d, vals| {
+        let number = doc_numbers.as_ref().map(|(_, nums)| nums[i]);
         for b in parsed.iter_mut() {
             for n in vals {
                 let ok_from = b.from.map(|f| *n >= f).unwrap_or(true);
                 let ok_to = b.to.map(|tt| *n < tt).unwrap_or(true);
                 if ok_from && ok_to {
-                    b.docs.push(d);
+                    b.matches.push(d, number, sub.is_some());
                     break;
                 }
             }
         }
     })?;
-    let mut order: Vec<usize> = (0..parsed.len()).collect();
-    order.sort_by(|&i, &j| {
-        let a = &parsed[i];
-        let b = &parsed[j];
+    parsed.sort_by(|a, b| {
         let fa = a.from.unwrap_or(f64::NEG_INFINITY);
         let fb = b.from.unwrap_or(f64::NEG_INFINITY);
         fa.partial_cmp(&fb).unwrap_or(Ordering::Equal).then_with(|| {
@@ -7355,9 +7389,8 @@ fn range_agg<'a>(
         }
     };
     let mut out = vec![];
-    for i in order {
-        let b = &parsed[i];
-        let key = b.key.clone().unwrap_or_else(|| {
+    for b in parsed {
+        let key = b.key.unwrap_or_else(|| {
             let f = b.from.map(fmt_bound).unwrap_or_else(|| "*".to_string());
             let tt = b.to.map(fmt_bound).unwrap_or_else(|| "*".to_string());
             format!("{}-{}", f, tt)
@@ -7376,10 +7409,9 @@ fn range_agg<'a>(
                 bm.insert("to_as_string".to_string(), json!(num_fmt(tt)));
             }
         }
-        bm.insert("doc_count".to_string(), json!(b.docs.len()));
-        if let Some(sub) = sub_aggs(def) {
-            let refs: Vec<&Value> = b.docs.clone();
-            if let Value::Object(m) = eval_aggs_typed(&sub, &refs, idx, prefix, typed)? {
+        bm.insert("doc_count".to_string(), json!(b.matches.count));
+        if let Some(sub) = &sub {
+            if let Value::Object(m) = b.matches.eval_sub_aggs(sub, idx, prefix, typed, version)? {
                 for (sk, sv) in m {
                     bm.insert(sk, sv);
                 }
