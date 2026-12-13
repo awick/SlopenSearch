@@ -132,7 +132,7 @@ func (s *Server) handleResize(w http.ResponseWriter, r *http.Request, src, op, t
 	for _, id := range idx.Order {
 		doc := jsonv.DeepCopy(idx.Docs[id]).(map[string]any)
 		newIdx.Docs[id] = doc
-		newIdx.MarkWalDoc(id)
+		s.markWalDoc(newIdx, id)
 		newIdx.Order = append(newIdx.Order, id)
 		_ = mapping.ComputeDocValues(newIdx, id, doc)
 	}

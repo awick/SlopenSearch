@@ -701,7 +701,7 @@ func (s *Server) handleIndexDoc(w http.ResponseWriter, r *http.Request, name, id
 		idx.AppendOrder(id)
 	}
 	idx.Docs[id] = body
-	idx.MarkWalDoc(id)
+	s.markWalDoc(idx, id)
 	if mapping.KnnDeriveSource(idx, body) {
 		rawBody = nil
 	}
@@ -990,7 +990,7 @@ func (s *Server) handleDeleteDoc(w http.ResponseWriter, r *http.Request, name, i
 		return
 	}
 	delete(idx.Docs, id)
-	idx.MarkWalDoc(id)
+	s.markWalDoc(idx, id)
 	delete(idx.Pending, id)
 	delete(idx.RawDocs, id)
 	mapping.RemoveDocValues(idx, id)

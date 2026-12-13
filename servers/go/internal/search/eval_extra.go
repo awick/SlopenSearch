@@ -1349,6 +1349,12 @@ func collectOneJoinInnerHits(c *QueryCtx, clause string, bm map[string]any, spec
 
 func GeoPointOf(v any) (float64, float64, bool) {
 	switch t := v.(type) {
+	case model.GeoPoint:
+		return t.Lat, t.Lon, true
+	case *model.GeoPoint:
+		if t != nil {
+			return t.Lat, t.Lon, true
+		}
 	case map[string]any:
 		lat, ok1 := jsonv.ToFloat(t["lat"])
 		lon, ok2 := jsonv.ToFloat(t["lon"])

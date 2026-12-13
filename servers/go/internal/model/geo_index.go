@@ -7,6 +7,13 @@ import (
 	"sync"
 )
 
+// GeoPoint is a compact, pointer-free representation of a geo_point value
+// stored in Index.DocValues (16 bytes vs ~300 bytes for map[string]any).
+type GeoPoint struct {
+	Lat float64 `json:"lat"`
+	Lon float64 `json:"lon"`
+}
+
 // GeoPointEntry is one indexed geo_point value in a search view.
 type GeoPointEntry struct {
 	Lat     float64

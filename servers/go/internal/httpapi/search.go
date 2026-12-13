@@ -155,9 +155,17 @@ func docValuesOutput(idx *model.Index, id, field string, spec fieldSpec, fallbac
 	}
 	if ftype == "geo_point" && spec.format == "" {
 		for i, v := range res {
-			if m, ok := v.(map[string]any); ok {
-				lat, _ := jsonv.ToFloat(m["lat"])
-				lon, _ := jsonv.ToFloat(m["lon"])
+			var lat, lon float64
+			var ok bool
+			switch gp := v.(type) {
+			case model.GeoPoint:
+				lat, lon, ok = gp.Lat, gp.Lon, true
+			case map[string]any:
+				lat, _ = jsonv.ToFloat(gp["lat"])
+				lon, _ = jsonv.ToFloat(gp["lon"])
+				ok = true
+			}
+			if ok {
 				if fallbackSource {
 					res[i] = map[string]any{"type": "Point", "coordinates": []any{lon, lat}}
 				} else {

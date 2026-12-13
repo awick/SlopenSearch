@@ -335,7 +335,7 @@ func (s *Server) handleReindex(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		destIdx.Docs[id] = doc
-		destIdx.MarkWalDoc(id)
+		s.markWalDoc(destIdx, id)
 		destIdx.IndexTotal++
 	}
 	destIdx = s.Indices[destName]

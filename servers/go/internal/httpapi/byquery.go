@@ -168,7 +168,7 @@ func (s *Server) runByQuery(w http.ResponseWriter, r *http.Request, name string,
 				base := idx.CurrentVersion(id)
 				seq := idx.AllocSeqNo()
 				delete(idx.Docs, id)
-				idx.MarkWalDoc(id)
+				s.markWalDoc(idx, id)
 				delete(idx.Pending, id)
 				mapping.RemoveDocValues(idx, id)
 				idx.DeleteTotal++
@@ -209,7 +209,7 @@ func (s *Server) runByQuery(w http.ResponseWriter, r *http.Request, name string,
 				base := idx.CurrentVersion(id)
 				seq := idx.AllocSeqNo()
 				delete(idx.Docs, id)
-				idx.MarkWalDoc(id)
+				s.markWalDoc(idx, id)
 				delete(idx.Pending, id)
 				mapping.RemoveDocValues(idx, id)
 				idx.DeleteTotal++
@@ -255,7 +255,7 @@ func (s *Server) runByQuery(w http.ResponseWriter, r *http.Request, name string,
 			}
 			seq := idx.AllocSeqNo()
 			idx.Docs[id] = newDoc
-			idx.MarkWalDoc(id)
+			s.markWalDoc(idx, id)
 			idx.Versions[id] = idx.CurrentVersion(id) + 1
 			idx.SeqNos[id] = seq
 			idx.PrimaryTerms[id] = 1

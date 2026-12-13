@@ -453,7 +453,7 @@ func (s *Server) runBulkAction(a bulkAction, rv string, requireAliasURL bool, ur
 			return bulkOKItem("delete", bulkItem("delete", idx.Name, id, ver, seq, 1, "not_found", 404, false)), false
 		}
 		delete(idx.Docs, id)
-		idx.MarkWalDoc(id)
+		s.markWalDoc(idx, id)
 		delete(idx.Pending, id)
 		delete(idx.RawDocs, id)
 		mapping.RemoveDocValues(idx, id)
@@ -531,7 +531,7 @@ func (s *Server) runBulkIndex(idx *model.Index, a bulkAction, id, routing, rv, u
 		idx.AppendOrder(id)
 	}
 	idx.Docs[id] = src
-	idx.MarkWalDoc(id)
+	s.markWalDoc(idx, id)
 	delete(idx.RawDocs, id)
 	idx.Versions[id] = ver
 	seq := idx.AllocSeqNo()
@@ -607,7 +607,7 @@ func (s *Server) runBulkUpdate(idx *model.Index, a bulkAction, id, routing, rv, 
 		}
 		idx.AppendOrder(id)
 		idx.Docs[id] = src
-		idx.MarkWalDoc(id)
+		s.markWalDoc(idx, id)
 		delete(idx.RawDocs, id)
 		idx.Versions[id] = 1
 		seq := idx.AllocSeqNo()
@@ -647,7 +647,7 @@ func (s *Server) runBulkUpdate(idx *model.Index, a bulkAction, id, routing, rv, 
 		ver := idx.CurrentVersion(id) + 1
 		seq := idx.AllocSeqNo()
 		delete(idx.Docs, id)
-		idx.MarkWalDoc(id)
+		s.markWalDoc(idx, id)
 		delete(idx.Pending, id)
 		delete(idx.RawDocs, id)
 		mapping.RemoveDocValues(idx, id)
@@ -676,7 +676,7 @@ func (s *Server) runBulkUpdate(idx *model.Index, a bulkAction, id, routing, rv, 
 	ver := idx.CurrentVersion(id) + 1
 	seq := idx.AllocSeqNo()
 	idx.Docs[id] = newDoc
-	idx.MarkWalDoc(id)
+	s.markWalDoc(idx, id)
 	delete(idx.RawDocs, id)
 	idx.Versions[id] = ver
 	idx.SeqNos[id] = seq

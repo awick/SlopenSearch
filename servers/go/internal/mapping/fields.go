@@ -40,6 +40,7 @@ type ParseContext struct {
 	ignored        []string
 	ignoredSet     map[string]bool
 	Values         map[string][]any
+	slab           []any
 	totalFields    int
 	fieldNameLimit int
 	dyn            string
@@ -47,10 +48,8 @@ type ParseContext struct {
 
 func NewParseContext(idx *model.Index, docID string) *ParseContext {
 	c := &ParseContext{
-		Idx:        idx,
-		docID:      docID,
-		ignoredSet: map[string]bool{},
-		Values:     map[string][]any{},
+		Idx:   idx,
+		docID: docID,
 	}
 	c.IndexCoerce = true
 	if v, ok := settings.Find(idx.Settings, "mapping.coerce"); ok {
@@ -705,14 +704,26 @@ func (c *ParseContext) indexRawField(path string, def map[string]any, raw any) *
 			}
 		}
 	}
+	var singleIn [1]any
 	if values == nil {
-		var err *apierr.Error
-		values, err = c.flattenScalars(path, raw)
-		if err != nil {
-			return err
+		if _, isArr := raw.([]any); !isArr {
+			singleIn[0] = raw
+			values = singleIn[:]
+		} else {
+			var err *apierr.Error
+			values, err = c.flattenScalars(path, raw)
+			if err != nil {
+				return err
+			}
 		}
 	}
-	out := []any{}
+	var singleOut [1]any
+	var out []any
+	if len(values) <= 1 {
+		out = singleOut[:0]
+	} else {
+		out = make([]any, 0, len(values))
+	}
 	ignoreMalformed := c.indexIgnoreMal
 	if b, ok := def["ignore_malformed"].(bool); ok {
 		ignoreMalformed = b
@@ -752,7 +763,7 @@ func (c *ParseContext) indexRawField(path string, def map[string]any, raw any) *
 		}
 	}
 	if len(out) > 0 || hasNull {
-		c.Values[path] = append(c.Values[path], out...)
+		c.appendValues(path, out)
 	}
 	if typ == "text" {
 		var prefixes []any
@@ -916,7 +927,32 @@ func (c *ParseContext) copyToField(target string, vals []any) *apierr.Error {
 	return nil
 }
 
+func (c *ParseContext) appendValues(path string, vals []any) {
+	if c.Values == nil {
+		c.Values = map[string][]any{}
+	}
+	if len(vals) == 0 {
+		if _, exists := c.Values[path]; !exists {
+			c.Values[path] = []any{}
+		}
+		return
+	}
+	if cur := c.Values[path]; len(cur) > 0 {
+		c.Values[path] = append(cur, vals...)
+		return
+	}
+	start := len(c.slab)
+	c.slab = append(c.slab, vals...)
+	end := len(c.slab)
+	// Full-slice expression sets cap==len so any later append reallocates
+	// safely instead of overwriting adjacent fields in the slab.
+	c.Values[path] = c.slab[start:end:end]
+}
+
 func (c *ParseContext) addIgnored(path string) {
+	if c.ignoredSet == nil {
+		c.ignoredSet = map[string]bool{}
+	}
 	if !c.ignoredSet[path] {
 		c.ignoredSet[path] = true
 		c.ignored = append(c.ignored, path)
@@ -1213,6 +1249,13 @@ func (c *ParseContext) fillConstants(props map[string]any, src map[string]any) {
 
 // BuildDocValues computes indexed values for a document.
 func (c *ParseContext) BuildDocValues() *apierr.Error {
+	n := len(c.Doc)
+	if c.Values == nil {
+		c.Values = make(map[string][]any, n)
+	}
+	if c.slab == nil && n > 0 {
+		c.slab = make([]any, 0, n)
+	}
 	props, _ := c.Idx.Mappings["properties"].(map[string]any)
 	if props == nil {
 		props = map[string]any{}
@@ -1622,7 +1665,7 @@ func (c *ParseContext) parseGeoPoint(path string, def map[string]any, v any) (an
 		if !ignoreMal && (lon > 180 || lon < -180) {
 			return nil, errf("illegal_argument_exception", fmt.Sprintf("illegal longitude value [%.1f] for %s", lon, path))
 		}
-		return map[string]any{"lat": lat, "lon": lon}, nil
+		return model.GeoPoint{Lat: lat, Lon: lon}, nil
 	}
 	switch t := v.(type) {
 	case string:

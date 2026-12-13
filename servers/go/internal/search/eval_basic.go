@@ -62,6 +62,9 @@ var TextLikeTypes = map[string]bool{
 
 func FormatDocValue(idx *model.Index, field, ftype string, v any, format string) any {
 	if ftype == "geo_point" && format == "wkt" {
+		if gp, ok := v.(model.GeoPoint); ok {
+			return "POINT (" + strconv.FormatFloat(gp.Lon, 'f', 1, 64) + " " + strconv.FormatFloat(gp.Lat, 'f', 1, 64) + ")"
+		}
 		if m, ok := v.(map[string]any); ok {
 			lat, _ := jsonv.ToFloat(m["lat"])
 			lon, _ := jsonv.ToFloat(m["lon"])

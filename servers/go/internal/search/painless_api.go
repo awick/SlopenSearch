@@ -10,6 +10,7 @@ import (
 	"slopensearch/internal/analysis"
 	"slopensearch/internal/jsonv"
 	"slopensearch/internal/mapping"
+	"slopensearch/internal/model"
 	"slopensearch/internal/ojson"
 	"slopensearch/internal/painless"
 )
@@ -311,9 +312,12 @@ func plDocValuesFor(qc *QueryCtx, field string, off int) (*painless.DocValues, *
 	case "geo_point":
 		dv.Kind = "GeoPoints"
 		for _, v := range vals {
-			if m, ok := v.(map[string]any); ok {
-				lat, _ := jsonv.ToFloat(m["lat"])
-				lon, _ := jsonv.ToFloat(m["lon"])
+			switch gp := v.(type) {
+			case model.GeoPoint:
+				dv.Values = append(dv.Values, &painless.GeoPoint{Lat: gp.Lat, Lon: gp.Lon})
+			case map[string]any:
+				lat, _ := jsonv.ToFloat(gp["lat"])
+				lon, _ := jsonv.ToFloat(gp["lon"])
 				dv.Values = append(dv.Values, &painless.GeoPoint{Lat: lat, Lon: lon})
 			}
 		}

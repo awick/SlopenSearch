@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"slopensearch/internal/mapping"
+	"slopensearch/internal/model"
 	"slopensearch/internal/storage"
 )
 
@@ -55,6 +56,14 @@ func (s *Server) FlushPersistence() error {
 		return nil
 	}
 	return s.persist.Flush()
+}
+
+// markWalDoc records a modified document for incremental WAL journaling only
+// when persistence is enabled, avoiding unbounded dirty-set growth in memory-only mode.
+func (s *Server) markWalDoc(idx *model.Index, id string) {
+	if s.persist != nil {
+		idx.MarkWalDoc(id)
+	}
 }
 
 // persistAfterRequest makes the changes of a finished request durable before
