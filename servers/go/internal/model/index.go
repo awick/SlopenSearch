@@ -40,8 +40,11 @@ type Index struct {
 	PrimaryTerms   map[string]int64
 	NextSeq        int64
 
-	DVGen    uint64 // bumped whenever DocValues changes; validates derived caches
-	postings fieldPostingsCache
+	DVGen        uint64 // bumped whenever DocValues changes; validates derived caches
+	postings     fieldPostingsCache
+	shardCounts  shardCountsCache
+	numericSort  numericSortCache
+	termOrdinals termOrdinalCache
 
 	Stale map[string]*DocState // last refreshed versions of documents written since (visibility.go)
 

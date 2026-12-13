@@ -43,9 +43,37 @@ fn main() {
     runtime.block_on(run());
 }
 
+fn parse_host_port() -> (String, String) {
+    let mut host = std::env::var("HOST").unwrap_or_default();
+    let mut port = std::env::var("PORT").unwrap_or_default();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if let Some(v) = a.strip_prefix("--host=") {
+            host = v.to_string();
+        } else if a == "--host" && i + 1 < args.len() {
+            i += 1;
+            host = args[i].clone();
+        } else if let Some(v) = a.strip_prefix("--port=") {
+            port = v.to_string();
+        } else if a == "--port" && i + 1 < args.len() {
+            i += 1;
+            port = args[i].clone();
+        }
+        i += 1;
+    }
+    if host.is_empty() {
+        host = "127.0.0.1".to_string();
+    }
+    if port.is_empty() {
+        port = "9200".to_string();
+    }
+    (host, port)
+}
+
 async fn run() {
-    let host = std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
-    let port = std::env::var("PORT").unwrap_or_else(|_| "9200".to_string());
+    let (host, port) = parse_host_port();
     let addr = format!("{}:{}", host, port);
     let store: http::Shared = Arc::new(RwLock::new(storage::open()));
     // Index every recovered document in the background (several indices and
@@ -71,6 +99,8 @@ async fn run() {
     println!("slopensearch (rust) listening on {}", addr);
     if let Err(e) = http::serve(listener, store).await {
         eprintln!("slopensearch (rust): {}", e);
+        storage::flush();
         std::process::exit(1);
     }
+    storage::flush();
 }

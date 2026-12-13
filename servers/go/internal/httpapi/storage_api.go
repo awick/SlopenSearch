@@ -49,6 +49,14 @@ func (s *Server) OpenPersistence(dir string) error {
 	return nil
 }
 
+// FlushPersistence flushes any async-durability journal frames to disk.
+func (s *Server) FlushPersistence() error {
+	if s.persist == nil {
+		return nil
+	}
+	return s.persist.Flush()
+}
+
 // persistAfterRequest makes the changes of a finished request durable before
 // its response is sent.
 func (s *Server) persistAfterRequest(method, path string) {

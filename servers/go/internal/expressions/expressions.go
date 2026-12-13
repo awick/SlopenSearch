@@ -418,21 +418,21 @@ func Link(s *Script, env Env) (*Linked, *Error) {
 	return l, nil
 }
 
-func exNumericValues(doc Doc, field, kind string, toFloat func(any) (float64, bool)) []float64 {
-	vals := doc.Values(field)
+func exNumber(v any, toFloat func(any) (float64, bool)) (float64, bool) {
+	if b, ok := v.(bool); ok {
+		if b {
+			return 1, true
+		}
+		return 0, true
+	}
+	return toFloat(v)
+}
+
+func exNumericValues(vals []any, toFloat func(any) (float64, bool)) []float64 {
 	out := []float64{}
 	for _, v := range vals {
-		switch t := v.(type) {
-		case bool:
-			if t {
-				out = append(out, 1)
-			} else {
-				out = append(out, 0)
-			}
-		default:
-			if f, ok := toFloat(v); ok {
-				out = append(out, f)
-			}
+		if f, ok := exNumber(v, toFloat); ok {
+			out = append(out, f)
 		}
 	}
 	sort.Float64s(out)
@@ -442,14 +442,32 @@ func exNumericValues(doc Doc, field, kind string, toFloat func(any) (float64, bo
 func exDocBinding(field, kind, member string, pos int, toFloat func(any) (float64, bool)) (exBinding, *Error) {
 	agg := func(f func([]float64) float64) exBinding {
 		return func(doc Doc, score float64, value any) float64 {
-			vals := exNumericValues(doc, field, kind, toFloat)
+			vals := exNumericValues(doc.Values(field), toFloat)
 			if len(vals) == 0 {
 				return 0
 			}
 			return f(vals)
 		}
 	}
-	first := func(v []float64) float64 { return v[0] }
+	extreme := func(largest bool) exBinding {
+		return func(doc Doc, score float64, value any) float64 {
+			raw := doc.Values(field)
+			if len(raw) == 1 {
+				if n, ok := exNumber(raw[0], toFloat); ok {
+					return n
+				}
+				return 0
+			}
+			vals := exNumericValues(raw, toFloat)
+			if len(vals) == 0 {
+				return 0
+			}
+			if largest {
+				return vals[len(vals)-1]
+			}
+			return vals[0]
+		}
+	}
 	if kind == "geo" {
 		switch member {
 		case "lat", "lon":
@@ -474,23 +492,21 @@ func exDocBinding(field, kind, member string, pos int, toFloat func(any) (float6
 		return nil, &Error{Link: true, Reason: "Member variable [" + member + "] does not exist for geo field [" + field + "].", Offset: pos}
 	}
 	switch member {
-	case "", "value":
-		return agg(first), nil
+	case "", "value", "min()":
+		return extreme(false), nil
 	case "empty":
 		return func(doc Doc, score float64, value any) float64 {
-			if len(exNumericValues(doc, field, kind, toFloat)) == 0 {
+			if len(exNumericValues(doc.Values(field), toFloat)) == 0 {
 				return 1
 			}
 			return 0
 		}, nil
 	case "length", "count()":
 		return func(doc Doc, score float64, value any) float64 {
-			return float64(len(exNumericValues(doc, field, kind, toFloat)))
+			return float64(len(exNumericValues(doc.Values(field), toFloat)))
 		}, nil
-	case "min()":
-		return agg(first), nil
 	case "max()":
-		return agg(func(v []float64) float64 { return v[len(v)-1] }), nil
+		return extreme(true), nil
 	case "sum()":
 		return agg(func(v []float64) float64 {
 			s := 0.0
@@ -621,9 +637,10 @@ func (l *Linked) Eval(doc Doc, score float64, value any) float64 {
 				return float64(uint64(int64(a)) >> uint(int64(b)&63))
 			}
 		case *exCall:
-			args := make([]float64, len(t.args))
-			for i, a := range t.args {
-				args[i] = ev(a)
+			var small [4]float64
+			args := small[:0]
+			for _, a := range t.args {
+				args = append(args, ev(a))
 			}
 			return exFunc(t.fn, args)
 		}

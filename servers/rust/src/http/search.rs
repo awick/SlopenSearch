@@ -278,21 +278,30 @@ pub fn run_search(
         && hit_page_params;
     // a search sorted by fields (and `_doc`) where only the page is read:
     // select the page from sort columns (see search::sort_topk)
-    let sort_topk_specs = if names.len() == 1
-        && bodym.contains_key("sort")
-        && bodym.keys().all(|k| matches!(k.as_str(), "query" | "from" | "size" | "_source" | "track_total_hits" | "timeout" | "sort" | "search_after"))
+    let sort_topk_specs = if bodym.contains_key("sort")
+        && bodym.keys().all(|k| matches!(k.as_str(),
+            "query" | "from" | "size" | "_source" | "track_total_hits" | "timeout" | "sort" | "search_after"
+            | "stored_fields" | "docvalue_fields" | "fields" | "version" | "seq_no_primary_term"
+        ))
         && req.query.iter().all(|(k, _)| {
-            matches!(k.as_str(), "pretty" | "human" | "error_trace" | "filter_path" | "from" | "size" | "track_total_hits" | "rest_total_hits_as_int" | "timeout" | "typed_keys" | "sort" | "scroll" | "request_cache")
+            matches!(k.as_str(),
+                "pretty" | "human" | "error_trace" | "filter_path" | "from" | "size" | "track_total_hits"
+                | "rest_total_hits_as_int" | "timeout" | "typed_keys" | "sort" | "scroll" | "request_cache"
+                | "_source" | "_source_includes" | "_source_excludes" | "stored_fields" | "docvalue_fields"
+                | "version" | "seq_no_primary_term"
+            )
         }) {
         let body_text = String::from_utf8_lossy(&req.body);
         let loc = crate::search::sort::SortLocation { body: &body_text, path: vec!["sort".to_string()] };
         crate::search::sort::parse_sort_specs_at(bodym.get("sort"), Some(&loc))
             .ok()
             .filter(|sp| crate::search::sort_topk::eligible(sp))
+            .filter(|specs| names.len() == 1 || same_index_sort_types(store, names, specs))
     } else {
         None
     };
     let mut total_matches: Option<usize> = None;
+    let mut unretained_sort_hits = 0;
     for n in names {
         let idx = &store.indices[n];
         if let Some(e) = shared::read_block_error(idx) {
@@ -339,6 +348,16 @@ pub fn run_search(
                 }
             }
         }
+        if !named_queries && extra.is_empty() && routing_tokens.is_none() && pref_shard.is_none() {
+            if let Some(hits) = crate::search::knn_query::root_top_k(idx, qm)? {
+                matched.extend(hits.into_iter().filter_map(|(position, score)| {
+                    let id = &idx.order[position];
+                    let doc = idx.docs.get(id)?;
+                    Some(MultiHit { idx_name: n, id, doc, score, pos: position as i64, named: Vec::new() })
+                }));
+                continue;
+            }
+        }
         let cands = crate::search::index::candidates(idx, qm, !extra.is_empty());
         crate::search::index::trace("candidates");
         let verify = cands.is_some() && crate::search::index::verify();
@@ -378,6 +397,7 @@ pub fn run_search(
             let after = bodym.get("search_after").and_then(|v| v.as_array()).map(|a| a.as_slice());
             let specs = sort_topk_specs.as_deref().unwrap_or_default();
             if let Some(sel) = crate::search::sort_topk::select(store, n, idx, c.version, &cand, specs, after, want) {
+                let before = matched.len();
                 for i in sel.positions {
                     let Ok(k) = c.positions.binary_search(&i) else { continue };
                     let id = &idx.order[i];
@@ -385,7 +405,7 @@ pub fn run_search(
                     let score = crate::mapping::knn::f32r(results[k].1);
                     matched.push(MultiHit { idx_name: n, id, doc, score, pos: i as i64, named: Vec::new() });
                 }
-                total_matches = Some(sel.count);
+                unretained_sort_hits += sel.count - (matched.len() - before);
                 continue;
             }
         }
@@ -495,6 +515,13 @@ pub fn run_search(
             }
         }
         for (k, &i) in positions.iter().enumerate() {
+            if k & 255 == 0 && req.is_cancelled() {
+                return Err(ApiError::new(
+                    "task_cancelled_exception",
+                    "client disconnected",
+                    499,
+                ));
+            }
             let id = &idx.order[i];
             let cand_at = match &cands {
                 Some(c) if verify => c.find(i),
@@ -638,7 +665,7 @@ pub fn run_search(
         }
         matched = kept;
     }
-    let mut total = total_matches.unwrap_or(matched.len());
+    let mut total = total_matches.unwrap_or(matched.len() + unretained_sort_hits);
 
     let collapse_cfg = bodym.get("collapse").and_then(|v| v.as_object()).cloned();
     if let Some(c) = &collapse_cfg {
@@ -1190,17 +1217,7 @@ pub fn run_search(
         } else {
             crate::search::javanum::score_value(h.score)
         };
-        let mut entry = Map::new();
-        entry.insert("_index".to_string(), json!(h.idx_name));
-        if !omit_id {
-            entry.insert("_id".to_string(), json!(h.id));
-        }
-        if let Some(r) = idx.routing.get(h.id) {
-            if !r.is_empty() {
-                entry.insert("_routing".to_string(), json!(r));
-            }
-        }
-        entry.insert("_score".to_string(), score_val);
+        let mut entry = base_search_hit(idx, h.idx_name, h.id, score_val, omit_id);
         if !h.named.is_empty() {
             let with_scores = req.param("include_named_queries_score") == Some("true")
                 || bodym
@@ -1614,6 +1631,25 @@ pub fn run_search(
     Ok(Value::Object(resp))
 }
 
+fn same_index_sort_types(store: &Store, names: &[String], specs: &[SortSpec]) -> bool {
+    let Some(first) = names.first() else { return false };
+    specs.iter().all(|sp| {
+        if sp.kind == 4 {
+            return true;
+        }
+        let Some(first_type) = sort_mapping_def(&store.indices[first], &sp.field)
+            .and_then(|def| def.get("type").and_then(Value::as_str).map(str::to_owned))
+        else {
+            return false;
+        };
+        names.iter().skip(1).all(|name| {
+            sort_mapping_def(&store.indices[name], &sp.field).is_some_and(|def| {
+                def.get("type").and_then(Value::as_str) == Some(first_type.as_str())
+            })
+        })
+    })
+}
+
 // ------------------------------------------------------------- HTTP handlers
 
 fn profile_query(q: &Value) -> Value {
@@ -1707,6 +1743,21 @@ fn profile_query(q: &Value) -> Value {
         "time_in_nanos": 0,
         "breakdown": breakdown
     })
+}
+
+pub(crate) fn base_search_hit(
+    idx: &Index, index_name: &str, id: &str, score: Value, omit_id: bool,
+) -> Map<String, Value> {
+    let mut entry = Map::new();
+    entry.insert("_index".to_string(), json!(index_name));
+    if !omit_id {
+        entry.insert("_id".to_string(), json!(id));
+    }
+    entry.insert("_score".to_string(), score);
+    if let Some(r) = idx.routing.get(id).filter(|r| !r.is_empty()) {
+        entry.insert("_routing".to_string(), json!(r));
+    }
+    entry
 }
 
 /// The keys of a search hit in the order OpenSearch writes them
@@ -2384,10 +2435,17 @@ fn scroll_parse_id(id: &str) -> Result<(), ApiError> {
 /// several pages, kept in the state, when the page can be cut from it.
 fn scroll_search(store: &mut Store, state: &mut ScrollState, req: &Req) -> Result<Value, ApiError> {
     use crate::http::scroll_pages;
+    if let Some(linear) = state.linear.as_ref() {
+        if req.query.iter().all(|(key, _)| matches!(key.as_str(), "scroll" | "scroll_id" | "rest_total_hits_as_int")) {
+            if let Some(page) = state.snapshot.get(&state.url_name).and_then(|idx| linear.page(idx, state.pos, state.page)) {
+                return Ok(page);
+            }
+        }
+    }
     // the starting request's parameters, then the page request's own
     let mut query = state.params.clone();
     query.extend(scroll_pages::carried_params(&req.query).into_iter().filter(|(k, _)| k != "scroll_id"));
-    let preq = Req { method: req.method.clone(), path: req.path.clone(), query, headers: req.headers.clone(), body: state.raw_body.clone() };
+    let preq = Req { method: req.method.clone(), path: req.path.clone(), query, headers: req.headers.clone(), body: state.raw_body.clone(), cancel: req.cancel.clone() };
     let windowed = state.body.get("profile").is_none();
     if windowed {
         let size = scroll_pages::window_size(state.page);
@@ -3091,6 +3149,15 @@ fn handle_search_in(st: &mut StoreRef, req: &Req, name: &str) -> Response {
                     filter_slice_hits(hits, slice);
                 }
                 let store = st.get_mut();
+                let linear = if names.len() == 1 && names[0] == name && !sp_state.verbose
+                    && sp_state.response_processors.is_empty() && sp_state.original_size.is_none()
+                {
+                    store.indices.get(name).and_then(|idx| {
+                        crate::http::scroll_pages::LinearScroll::prepare(idx, &scroll_body, req, &v)
+                    })
+                } else {
+                    None
+                };
                 let id = scroll_new_id(store);
                 store.scrolls.insert(
                     id.clone(),
@@ -3108,6 +3175,7 @@ fn handle_search_in(st: &mut StoreRef, req: &Req, name: &str) -> Response {
                         params: crate::http::scroll_pages::carried_params(&req.query),
                         raw_body: req.body.clone(),
                         window: None,
+                        linear,
                     },
                 );
                 return crate::http::scroll_pages::response(id, v);

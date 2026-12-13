@@ -22,7 +22,7 @@ PYTEST := pytest -n $(JOBS) --dist loadfile --tb=$(TB)
         ref-show ref-record \
         go-dev rust-dev go-unit test go-logs rust-logs down bench bench-report \
         bench-osb-setup bench-quick bench-full bench-osb bench-geonames bench-geonames-memory bench-geonames-regression bench-history bench-scorecard \
-        profile profiling-tools profiling-setup
+        profile profile-go profiling-tools profiling-setup
 
 help: ## list targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-12s %s\n", $$1, $$2}'
@@ -95,7 +95,7 @@ GEONAMES_LIMITS := --cpus 4 --memory 24g --heap 12g
 $(OSB):
 	sh bench/osb_setup.sh
 
-bench-osb-setup: ## (re)create bench/.venv-osb with opensearch-benchmark and the compat shim
+bench-osb-setup: ## (re)create bench/.venv-osb with opensearch-benchmark
 	sh bench/osb_setup.sh
 
 bench-quick: $(OSB) ## few minutes: Go+Rust, tiny harness + OSB geonames test mode, ratios vs cached ref
@@ -141,6 +141,9 @@ down: ## stop everything
 # profiling: the Rust server samples itself (no perf/root needed), see scripts/profile.sh
 profile: ## CPU profile of a running Rust server: make profile [PORT=9292] [SECS=10 | CMD="..."]
 	sh scripts/profile.sh -p $(or $(PORT),9292) $(if $(CMD),-- $(CMD),-s $(or $(SECS),10))
+
+profile-go: ## CPU profile of a running Go server (start with SLOP_PPROF_ADDR=127.0.0.1:6060)
+	go tool pprof -top "http://$(or $(PPROF_ADDR),127.0.0.1:6060)/debug/pprof/profile?seconds=$(or $(SECS),10)"
 
 profiling-tools: ## user-level profiling tools (inferno flamegraphs)
 	cargo install inferno

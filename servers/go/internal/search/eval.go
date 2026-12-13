@@ -35,6 +35,7 @@ type QueryCtx struct {
 	Doc          map[string]any
 	vals         map[string][]any
 	plan         *QueryPlan
+	docOrdinal   int
 	NestedPath   string
 	NestedRoot   map[string]any
 	nestedOffset int

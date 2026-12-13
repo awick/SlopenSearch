@@ -32,31 +32,34 @@ implemented.
 ## Performance
 
 The benchmark harness is in [bench/](bench/README.md); the first report, from a busy
-machine, is [docs/benchmarks.md](docs/benchmarks.md); it now includes standard
+machine, is [docs/benchmarks.md](docs/benchmarks.md); it includes standard
 opensearch-benchmark workloads (geonames) and a ratio scorecard per commit
 (`make bench-quick`, `make bench-history`). Ordered by impact:
 
-- **Inverted index and doc values.** Both servers scan every document for every query:
-  a `match` over 100k docs takes 12–16 s (reference: 11 ms), term/range filters are
-  75–200x slower, k-NN over 20k vectors is 100x slower or worse. Needs a real inverted
-  index per field, columnar doc values for filters, sorts and aggregations, and
-  float32 vector storage.
+- **Inverted index, doc values, and k-NN.** Rust has phase 1–2 write-time inverted
+  indexes, numeric/date/geo-latitude columns, and direct evaluation (see
+  [docs/engine-design.md](docs/engine-design.md)); Go has keyword/text postings,
+  ordinal caches, and bounded field sorting. Remaining: Rust phase 3 (sort columns,
+  bucket aggregations from columns, broader direct results), Go eager indexing and
+  numeric/geo columns, `geo_bounding_box` indexing, and compact float32 + HNSW k-NN.
 - **Memory.** Go holds ~13x the source size in RAM, Rust ~45x; both are OOM-killed
-  indexing 1M docs (0.73 GB) in 8 GB. Store raw `_source` bytes compactly, and add a
-  memory circuit breaker that answers `429` instead of dying.
-- **Concurrency in Rust.** A global store mutex keeps Rust at one core; use per-index
-  locks.
-- **Write path.** Go's journal diffs the whole state after each write, so single
-  updates drop from 320/s at 10k docs to 21/s at 100k; journal the operation instead
-  (Rust: in progress). Every write is fsynced before the response; consider an
-  OpenSearch-like `index.translog.durability: async` mode.
-- **Cancellation.** Cancel a search when the client disconnects.
-- **Rust as PID 1** ignores SIGTERM, so `docker stop` waits for the timeout.
+  indexing 1M docs (0.73 GB) in 8 GB. Store raw `_source` bytes compactly without
+  duplicating parsed trees, and add a memory circuit breaker that answers `429`
+  instead of dying.
+- **Per-index concurrency.** Both servers still use a store-wide `RwLock`/`RWMutex`
+  for writes; move to per-index locks so writes to one index do not block searches of
+  another.
+- **Write path.** Go's journal still diffs the whole state after each write, so single
+  updates slow down with index size; switch Go to operation-based journaling (done in
+  Rust via `SeqNos` write log). `index.translog.durability: async` (and
+  `SLOP_TRANSLOG_DURABILITY=async`) is now supported in both servers with 5 s
+  background sync and flush on graceful shutdown.
+- **Lifecycle & cancellation.** Graceful `SIGTERM`/`SIGINT` shutdown and search
+  cancellation on client disconnect are implemented in both servers.
 
 ## Exact aggregations at scale
 
-- `cardinality` is an exact set; above `precision_threshold` OpenSearch uses HyperLogLog++
-  (Murmur3 x64_128, its own bias tables), so large-cardinality values differ. Port
-  OpenSearch's `HyperLogLogPlusPlus`.
-- `percentiles` match t-digest only for small inputs; port t-digest 3.x `MergingDigest`
-  and HDR `DoubleHistogram`.
+- `cardinality`: OpenSearch-compatible HyperLogLog++ (Murmur3 x64_128 + bias tables)
+  is implemented in both servers.
+- `percentiles`: match t-digest only for small inputs; port t-digest 3.x
+  `MergingDigest` and HDR `DoubleHistogram`.

@@ -561,15 +561,21 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 	}
 	postFilter, _ := body["post_filter"].(map[string]any)
 	minScore, hasMinScore := jsonv.ToFloat(body["min_score"])
-	collectTotal := size == 0 && scrollParam == "" && sliceMax == 0 && pitCtx == nil &&
+	plainWindow := scrollParam == "" && sliceMax == 0 && pitCtx == nil &&
 		body["sort"] == nil && r.URL.Query().Get("sort") == "" && body["search_after"] == nil &&
 		body["rescore"] == nil && body["collapse"] == nil && body["terminate_after"] == nil &&
-		r.URL.Query().Get("terminate_after") == "" && (len(postFilter) == 0 || hasAggs)
+		r.URL.Query().Get("terminate_after") == ""
+	collectTotal := plainWindow && size == 0 && (len(postFilter) == 0 || hasAggs)
 	var matched []search.MultiHit
 	var aggHits []aggs.Hit
 	var aggTerms []string
 	if hasAggs && len(indices) > 0 {
 		aggTerms = queryHighlightTerms(body["query"])
+	}
+	var topScores *search.TopScores
+	if plainWindow && size > 0 && !hasAggs && len(postFilter) == 0 && len(boostMap) == 0 &&
+		len(indices) == 1 && indices[0].Name == name && from+size <= len(indices[0].Docs)/4 && search.CanCollectTopScores(query) {
+		topScores = search.NewTopScores(from + size)
 	}
 	total := 0
 	collectHit := func(idx *model.Index, id string, doc map[string]any, score float64, ordinal int) {
@@ -579,11 +585,16 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		if collectTotal {
 			total++
 			if hasAggs {
-				aggHits = append(aggHits, aggs.Hit{Idx: idx, ID: id, Doc: doc, Score: score, Terms: aggTerms})
+				aggHits = append(aggHits, aggs.Hit{Idx: idx, ID: id, Doc: doc, Score: score, Terms: aggTerms, Ordinal: ordinal})
 			}
 			return
 		}
-		matched = append(matched, search.MultiHit{Idx: idx, Id: id, Doc: doc, Score: score, DocOrdinal: ordinal})
+		hit := search.MultiHit{Idx: idx, Id: id, Doc: doc, Score: score, DocOrdinal: ordinal}
+		if topScores != nil {
+			topScores.Add(hit)
+			return
+		}
+		matched = append(matched, hit)
 	}
 	var plan search.QueryPlan
 	shards := 0
@@ -593,9 +604,55 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		aggHits = make([]aggs.Hit, 0, len(indices[0].Docs))
 	}
 	dfsSearch := r.URL.Query().Get("search_type") == "dfs_query_then_fetch"
-	if pitCtx != nil {
+	matchAllPage := plainWindow && sf == nil && len(indices) == 1 && indices[0].Name == name &&
+		!hasAggs && !hasMinScore && len(postFilter) == 0 && len(query) == 1 && query["match_all"] != nil
+	matchAllScore := 0.0
+	ctx := r.Context()
+	if matchAllPage {
+		idx := indices[0]
+		if err := readBlockError(idx); err != nil {
+			writeError(w, err)
+			return
+		}
+		shards = idx.NumShards()
+		total = len(idx.Docs)
+		for id := range idx.Pending {
+			if _, live := idx.Docs[id]; live {
+				total--
+			}
+		}
+		_, matchAllScore, _ = plan.ForDoc(idx, "", nil).Eval(query)
+		if boost, ok := boostMap[idx]; ok {
+			matchAllScore *= boost
+		}
+		if size > 0 && from < total {
+			matched = make([]search.MultiHit, 0, min(size, total-from))
+			for pos, id := range idx.Order {
+				if pos&255 == 0 && ctx.Err() != nil {
+					return
+				}
+				doc, live := idx.Docs[id]
+				_, pending := idx.Pending[id]
+				if !live || pending {
+					continue
+				}
+				if from > 0 {
+					from--
+					continue
+				}
+				matched = append(matched, search.MultiHit{Idx: idx, Id: id, Doc: doc, Score: matchAllScore, DocOrdinal: pos + 1})
+				if len(matched) == size {
+					break
+				}
+			}
+		}
+		from = 0
+	} else if pitCtx != nil {
 		shards = pitCtx.shards
-		for _, h := range pitCtx.hits {
+		for i, h := range pitCtx.hits {
+			if i&255 == 0 && ctx.Err() != nil {
+				return
+			}
 			qc := plan.ForDoc(h.Idx, h.Id, h.Doc)
 			ok, score, err := qc.Eval(query)
 			if err != nil {
@@ -629,7 +686,13 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 				shards += idx.NumShards()
 			}
 			shardScore := prepareShardScore(idx, q, dfsSearch)
+			if sf == nil {
+				plan.PrepareFieldScoreColumn(idx, q)
+			}
 			for pos, id := range search.CandidateDocs(idx, q) {
+				if pos&255 == 0 && ctx.Err() != nil {
+					return
+				}
 				if !sf.allows(idx, id) {
 					continue
 				}
@@ -640,7 +703,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 				if _, pending := idx.Pending[id]; pending {
 					continue
 				}
-				qc := plan.ForDoc(idx, id, doc)
+				qc := plan.ForDocOrdinal(idx, id, doc, pos+1)
 				ok, score, err := qc.Eval(q)
 				if err != nil {
 					if isQueryShardCause(err) {
@@ -662,10 +725,16 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 			}
 		}
 	}
+	if ctx.Err() != nil {
+		return
+	}
+	if topScores != nil {
+		matched, total = topScores.Results()
+	}
 	if !collectTotal && hasAggs && len(indices) > 0 {
 		aggHits = make([]aggs.Hit, 0, len(matched))
 		for _, h := range matched {
-			aggHits = append(aggHits, aggs.Hit{Idx: h.Idx, ID: h.Id, Doc: h.Doc, Score: h.Score, Terms: aggTerms})
+			aggHits = append(aggHits, aggs.Hit{Idx: h.Idx, ID: h.Id, Doc: h.Doc, Score: h.Score, Terms: aggTerms, Ordinal: h.DocOrdinal})
 		}
 	}
 	if collectTotal && len(postFilter) > 0 {
@@ -860,7 +929,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		matched = matched[:terminateAfter]
 		terminatedEarly = true
 	}
-	if !collectTotal {
+	if !collectTotal && !matchAllPage && topScores == nil {
 		total = len(matched)
 	}
 	trackScores, _ := body["track_scores"].(bool)
@@ -868,6 +937,9 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 	maxScoreAllowed := len(searchSortSpecs) == 0 || trackScores ||
 		(searchSortSpecs[0].Field == "_score" && searchSortSpecs[0].Desc)
 	bestScore := math.Inf(-1)
+	if matchAllPage && size > 0 && total > 0 {
+		bestScore = matchAllScore
+	}
 	updateBestScore := func(hits []search.MultiHit) {
 		if maxScoreAllowed && size > 0 {
 			for _, h := range hits {
@@ -877,7 +949,11 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 			}
 		}
 	}
-	if after, ok := body["search_after"].([]any); ok && len(after) > 0 && len(searchSortSpecs) > 0 {
+	after, _ := body["search_after"].([]any)
+	if sortedByField && len(indices) == 1 && pitCtx == nil && scrollParam == "" {
+		search.PrepareNumericSortColumns(indices[0], searchSortSpecs, after, len(matched))
+	}
+	if len(after) > 0 && len(searchSortSpecs) > 0 {
 		updateBestScore(matched)
 		kept := matched[:0]
 		for _, h := range matched {
@@ -892,7 +968,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		return
 	}
 	updateBestScore(matched)
-	if !sortedByField {
+	if !sortedByField && !matchAllPage && topScores == nil {
 		sort.SliceStable(matched, func(i, j int) bool {
 			return matched[i].Score > matched[j].Score
 		})

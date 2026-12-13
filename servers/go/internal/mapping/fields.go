@@ -1406,10 +1406,10 @@ func ApplyRequestDerived(idx *model.Index, defs any) *apierr.Error {
 func ComputeDocValues(idx *model.Index, id string, doc map[string]any) *apierr.Error {
 	// the document is about to change: searches keep its refreshed version
 	idx.NoteWrite(id)
-	return computeDocValues(idx, id, doc)
+	return computeDocValues(idx, id, doc, true)
 }
 
-func computeDocValues(idx *model.Index, id string, doc map[string]any) *apierr.Error {
+func computeDocValues(idx *model.Index, id string, doc map[string]any, trackPostings bool) *apierr.Error {
 	if reason := invalidDocFieldName(doc); reason != "" {
 		return mapperErr("mapper_parsing_exception", reason, "illegal_argument_exception", reason)
 	}
@@ -1438,6 +1438,9 @@ func computeDocValues(idx *model.Index, id string, doc map[string]any) *apierr.E
 	if idx.DocValues == nil {
 		idx.DocValues = map[string]map[string][]any{}
 	}
+	if trackPostings {
+		idx.TrackPostingWrite(id)
+	}
 	idx.DocValues[id] = c.Values
 	idx.DVGen++
 	if len(c.ignored) > 0 {
@@ -1462,6 +1465,7 @@ func ignoredValues(fields []string) []any {
 }
 
 func RemoveDocValues(idx *model.Index, id string) {
+	idx.TrackPostingWrite(id)
 	delete(idx.DocValues, id)
 	delete(idx.DocIgnored, id)
 	idx.DVGen++
@@ -1470,6 +1474,7 @@ func RemoveDocValues(idx *model.Index, id string) {
 // RecomputeAllDocValues rebuilds doc values for every document (used when
 // mappings change).
 func RecomputeAllDocValues(idx *model.Index) {
+	idx.ResetPostings()
 	idx.DVGen++
 	idx.DocValues = map[string]map[string][]any{}
 	idx.DocIgnored = map[string][]string{}
@@ -1478,7 +1483,7 @@ func RecomputeAllDocValues(idx *model.Index) {
 		if !live {
 			continue
 		}
-		_ = computeDocValues(idx, id, doc)
+		_ = computeDocValues(idx, id, doc, false)
 	}
 }
 

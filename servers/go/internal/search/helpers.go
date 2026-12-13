@@ -32,6 +32,7 @@ type SortSpec struct {
 	GeoUnit      string
 	GeoMode      string
 	GeoIgnore    bool
+	numeric      *preparedNumericSort
 }
 
 func ParseSortSpecs(bodySort any, uriSort string) ([]SortSpec, *apierr.Error) {

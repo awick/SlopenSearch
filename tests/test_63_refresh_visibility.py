@@ -77,6 +77,45 @@ def test_deleted_documents_stay_searchable_until_refresh(client, idx):
     assert _count(client, idx) == 4
 
 
+def test_match_all_page_uses_refreshed_total_and_order(client, idx):
+    assert client.delete(f"/{idx}/_doc/3").status_code == 200
+    assert client.put(f"/{idx}/_doc/7", json={"quantity": 7}).status_code == 201
+
+    def page(offset):
+        r = client.post(f"/{idx}/_search", json={"from": offset, "size": 2, "track_total_hits": True})
+        assert r.status_code == 200, r.text
+        hits = r.json()["hits"]
+        assert hits["total"] == {"value": 6, "relation": "eq"}
+        assert hits["max_score"] == 1.0
+        return [hit["_id"] for hit in hits["hits"]]
+
+    assert page(1) == ["2", "3"]
+    assert client.post(f"/{idx}/_refresh").status_code == 200
+    assert page(1) == ["2", "4"]
+    assert page(6) == []
+
+
+@pytest.mark.parametrize("sort_doc", [False, True])
+def test_match_all_scroll_keeps_snapshot_after_refresh(client, idx, sort_doc):
+    body = {"query": {"match_all": {}}, "size": 2}
+    if sort_doc:
+        body["sort"] = ["_doc"]
+    first = client.post(f"/{idx}/_search", params={"scroll": "1m"}, json=body)
+    assert first.status_code == 200, first.text
+    scroll_id = first.json()["_scroll_id"]
+    assert client.delete(f"/{idx}/_doc/3").status_code == 200
+    assert client.put(f"/{idx}/_doc/7", params={"refresh": "true"}, json={"quantity": 7}).status_code == 201
+    second = client.post("/_search/scroll", json={"scroll_id": scroll_id, "scroll": "1m"})
+    assert second.status_code == 200, second.text
+    page = second.json()["hits"]
+    assert page["total"] == {"value": 6, "relation": "eq"}
+    assert page["max_score"] == (None if sort_doc else 1.0)
+    assert [(hit["_id"], hit["_source"]["quantity"]) for hit in page["hits"]] == [("3", 3), ("4", 4)]
+    if sort_doc:
+        assert [hit["sort"] for hit in page["hits"]] == [[2], [3]]
+    assert client.request("DELETE", "/_search/scroll", json={"scroll_id": [scroll_id]}).status_code == 200
+
+
 def test_deleted_documents_are_aggregated_until_refresh(client, idx):
     assert client.delete(f"/{idx}/_doc/2").status_code == 200
     assert client.delete(f"/{idx}/_doc/6").status_code == 200

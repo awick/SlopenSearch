@@ -2,6 +2,7 @@ package model
 
 import (
 	"math/bits"
+	"sync"
 
 	"slopensearch/internal/murmur3"
 	"slopensearch/internal/settings"
@@ -16,7 +17,10 @@ import (
 // RoutingNumShards is index.number_of_routing_shards, by default the largest
 // number_of_shards * 2^x <= 1024 (at least one split).
 func (idx *Index) RoutingNumShards() int {
-	n := idx.NumShards()
+	return idx.routingNumShards(idx.NumShards())
+}
+
+func (idx *Index) routingNumShards(n int) int {
 	if v, ok := settings.Int(idx.Settings, "number_of_routing_shards"); ok && v >= n && v > 0 {
 		return v
 	}
@@ -45,32 +49,44 @@ func floorMod(a, n int64) int64 {
 	return ((a % n) + n) % n
 }
 
-// shardForRouting is calculateScaledShardId.
-func (idx *Index) shardForRouting(routing string, partitionOffset int) int {
+type shardRouting struct{ shards, routingShards, partitionSize int }
+
+func (idx *Index) shardRouting() shardRouting {
 	n := idx.NumShards()
 	if n <= 1 {
+		return shardRouting{n, n, 1}
+	}
+	return shardRouting{n, idx.routingNumShards(n), idx.RoutingPartitionSize()}
+}
+
+// shardForRouting is calculateScaledShardId.
+func (r shardRouting) shardForRouting(routing string, partitionOffset int) int {
+	if r.shards <= 1 {
 		return 0
 	}
-	rns := idx.RoutingNumShards()
-	factor := rns / n
+	factor := r.routingShards / r.shards
 	h := int64(murmur3.HashRouting(routing)) + int64(partitionOffset)
 	// Java adds in int arithmetic
 	h = int64(int32(h))
-	return int(floorMod(h, int64(rns))) / factor
+	return int(floorMod(h, int64(r.routingShards))) / factor
 }
 
 // ShardFor is the shard of a document with the given _id and routing value
 // (generateShardId).
 func (idx *Index) ShardFor(id, routing string) int {
+	return idx.shardRouting().shardFor(id, routing)
+}
+
+func (r shardRouting) shardFor(id, routing string) int {
 	effective := routing
 	if effective == "" {
 		effective = id
 	}
 	offset := 0
-	if p := idx.RoutingPartitionSize(); p > 1 {
+	if p := r.partitionSize; p > 1 {
 		offset = int(floorMod(int64(murmur3.HashRouting(id)), int64(p)))
 	}
-	return idx.shardForRouting(effective, offset)
+	return r.shardForRouting(effective, offset)
 }
 
 // DocShard is the shard that holds document id.
@@ -78,16 +94,55 @@ func (idx *Index) DocShard(id string) int {
 	return idx.ShardFor(id, idx.Routing[id])
 }
 
+// PrepareDocShard binds the routing settings for repeated lookups in one view.
+func (idx *Index) PrepareDocShard() func(string) int {
+	routing := idx.shardRouting()
+	return func(id string) int { return routing.shardFor(id, idx.Routing[id]) }
+}
+
 // RoutingShards lists the shards a search with this routing value reaches:
 // one per partition offset.
 func (idx *Index) RoutingShards(routing string) []int {
+	plan := idx.shardRouting()
 	var out []int
 	seen := map[int]bool{}
-	for off := 0; off < idx.RoutingPartitionSize(); off++ {
-		if s := idx.shardForRouting(routing, off); !seen[s] {
+	for off := 0; off < plan.partitionSize; off++ {
+		if s := plan.shardForRouting(routing, off); !seen[s] {
 			seen[s] = true
 			out = append(out, s)
 		}
 	}
 	return out
+}
+
+type shardCountsCache struct {
+	mu         sync.Mutex
+	generation searchCacheGeneration
+	routing    shardRouting
+	counts     []int
+}
+
+// SearchShardCounts returns immutable live document counts for the current
+// search view. The caller holds the index state lock and has entered the view.
+func (idx *Index) SearchShardCounts() []int {
+	routing := idx.shardRouting()
+	cache := &idx.shardCounts
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	gen := idx.searchCacheGeneration()
+	if cache.counts != nil && cache.generation == gen && cache.routing == routing {
+		return cache.counts
+	}
+	counts := make([]int, max(1, routing.shards))
+	for _, id := range idx.Order {
+		if _, live := idx.Docs[id]; live {
+			shard := routing.shardFor(id, idx.Routing[id])
+			if shard >= len(counts) {
+				counts = append(counts, make([]int, shard+1-len(counts))...)
+			}
+			counts[shard]++
+		}
+	}
+	cache.generation, cache.routing, cache.counts = gen, routing, counts
+	return counts
 }

@@ -107,6 +107,8 @@ struct Persister {
     global_scalars: [i64; 4],
     global_rest: String,
     indices: HashMap<String, Persisted>,
+    /// True when async-durability frames have been written without sync_data yet.
+    dirty_unsynced: bool,
     /// Held (locked) for the lifetime of the process.
     _lock: File,
 }
@@ -223,12 +225,18 @@ fn recover(dir: &Path) -> Result<Store, String> {
         global_scalars: [0; 4],
         global_rest: String::new(),
         indices: HashMap::new(),
+        dirty_unsynced: false,
         _lock: lock,
     };
     p.write_snapshot(&mut store)?;
     crate::model::tracked::enable_write_log();
     remove_stale_journals(dir, p.gen);
     let _ = PERSISTER.set(Mutex::new(p));
+    // Background syncer for indices configured with index.translog.durability: async.
+    std::thread::spawn(|| loop {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        flush();
+    });
     Ok(store)
 }
 
@@ -266,6 +274,36 @@ fn sync_dir(dir: &Path) {
     }
 }
 
+fn global_async_durability() -> bool {
+    std::env::var("SLOP_TRANSLOG_DURABILITY")
+        .map(|v| v.trim().eq_ignore_ascii_case("async"))
+        .unwrap_or(false)
+}
+
+fn index_async_durability(idx: &Index) -> bool {
+    idx.settings
+        .get("index.translog.durability")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().eq_ignore_ascii_case("async"))
+        .unwrap_or(false)
+}
+
+/// Syncs any buffered async-durability journal writes to disk.
+pub fn flush() {
+    let cell = match PERSISTER.get() {
+        Some(c) => c,
+        None => return,
+    };
+    let mut p = cell.lock().unwrap_or_else(|e| e.into_inner());
+    if p.dirty_unsynced {
+        if let Err(e) = p.journal.sync_data() {
+            eprintln!("slopensearch (rust): journal flush failed: {}", e);
+        } else {
+            p.dirty_unsynced = false;
+        }
+    }
+}
+
 /// Records what the request changed. Called with the store lock held, before the
 /// response is sent.
 pub fn after_request(store: &mut Store, method: &str, path: &str) {
@@ -277,7 +315,7 @@ pub fn after_request(store: &mut Store, method: &str, path: &str) {
         None => return,
     };
     let mut p = cell.lock().unwrap_or_else(|e| e.into_inner());
-    let recs = p.diff(store);
+    let (recs, sync_needed) = p.diff(store);
     if recs.is_empty() {
         return;
     }
@@ -290,15 +328,23 @@ pub fn after_request(store: &mut Store, method: &str, path: &str) {
         line.extend_from_slice(r.as_bytes());
     }
     line.extend_from_slice(b"]}\n");
-    let res = p.journal.write_all(&line).and_then(|_| p.journal.sync_data());
+    let do_sync = sync_needed && !global_async_durability();
+    let res = if do_sync {
+        p.journal.write_all(&line).and_then(|_| p.journal.sync_data())
+    } else {
+        p.journal.write_all(&line)
+    };
     if let Err(e) = res {
         eprintln!("slopensearch (rust): journal write failed: {}", e);
         return;
     }
+    p.dirty_unsynced = !do_sync;
     p.journal_bytes += line.len() as u64;
     if p.journal_bytes > COMPACT_BYTES {
         if let Err(e) = p.compact(store) {
             eprintln!("slopensearch (rust): journal compaction failed: {}", e);
+        } else {
+            p.dirty_unsynced = false;
         }
     }
 }
@@ -318,9 +364,12 @@ fn read_only_post(path: &str) -> bool {
 }
 
 impl Persister {
-    /// The journal records (serialized) of everything that changed since the last call.
-    fn diff(&mut self, store: &mut Store) -> Vec<String> {
+    /// The journal records (serialized) of everything that changed since the last call,
+    /// plus whether a synchronous fsync is required (false if only async-durability
+    /// indices changed).
+    fn diff(&mut self, store: &mut Store) -> (Vec<String>, bool) {
         let mut recs = Vec::new();
+        let mut sync_needed = false;
         let scalars = global_scalars(store);
         let maps_dirty = take_global_dirty(store);
         let mut global_changed = scalars != self.global_scalars;
@@ -334,6 +383,7 @@ impl Persister {
         if global_changed {
             self.global_scalars = scalars;
             recs.push(format!("{{\"t\":\"global\",\"v\":{}}}", global_string(scalars, &self.global_rest)));
+            sync_needed = true;
         }
         let gone: Vec<String> = self
             .indices
@@ -344,17 +394,23 @@ impl Persister {
         for name in gone {
             self.indices.remove(&name);
             recs.push(json!({"t": "drop", "name": name}).to_string());
+            sync_needed = true;
         }
         let mut names: Vec<String> = store.indices.keys().cloned().collect();
         names.sort();
         for name in names {
             let idx = store.indices.get_mut(&name).unwrap();
+            let before_recs = recs.len();
+            let is_async = index_async_durability(idx);
             let t = match self.indices.get_mut(&name) {
                 Some(t) if t.uuid == idx.uuid => t,
                 _ => {
                     let record = IndexRecord { idx, tagged: true };
                     recs.push(serde_json::to_string(&record).expect("index record serializes to JSON"));
                     self.indices.insert(name, persisted(idx));
+                    if !is_async {
+                        sync_needed = true;
+                    }
                     continue;
                 }
             };
@@ -413,8 +469,11 @@ impl Persister {
                 recs.push(json!({"t": "counters", "name": name, "v": counters.to_vec()}).to_string());
                 t.counters = counters;
             }
+            if recs.len() > before_recs && !is_async {
+                sync_needed = true;
+            }
         }
-        recs
+        (recs, sync_needed)
     }
 
     fn write_snapshot(&mut self, store: &mut Store) -> Result<(), String> {
@@ -578,9 +637,9 @@ impl Serialize for DocRecord<'_> {
         if let Some(doc) = self.idx.docs.get(self.id) {
             record.serialize_entry("src", doc)?;
             if let Some(raw) = self.idx.raw_sources.get(self.id) {
-                match std::str::from_utf8(raw.as_slice()) {
+                match std::str::from_utf8(raw.as_ref()) {
                     Ok(source) => record.serialize_entry("raw", source)?,
-                    Err(_) => record.serialize_entry("raw64", &base64::prelude::BASE64_STANDARD.encode(raw.as_slice()))?,
+                    Err(_) => record.serialize_entry("raw64", &base64::prelude::BASE64_STANDARD.encode(raw.as_ref()))?,
                 }
             }
             if let Some(routing) = self.idx.routing.get(self.id) {
@@ -778,14 +837,34 @@ fn apply_doc(store: &mut Store, index: &str, d: &mut Value, track_order: bool) {
     let source = d.get_mut("src").map(Value::take).unwrap_or_else(|| Value::Object(Map::new()));
     idx.docs.insert(id.clone(), source);
     if let Some(Value::String(raw)) = d.get_mut("raw").map(Value::take) {
-        idx.raw_sources.insert(id.clone(), raw.into_bytes().into());
+        idx.retain_raw_source(&id, raw.as_bytes());
     } else if let Some(raw) = d.get("raw64").and_then(|v| v.as_str()).and_then(|s| base64::prelude::BASE64_STANDARD.decode(s).ok()) {
-        idx.raw_sources.insert(id.clone(), raw.into());
+        idx.retain_raw_source(&id, &raw);
     } else {
-        idx.raw_sources.remove(&id);
+        idx.clear_raw_source(&id);
     }
     match d.get("r").and_then(|v| v.as_str()) {
         Some(r) => idx.routing.insert(id, r.to_string()),
         None => idx.routing.remove(&id),
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn async_durability_setting_detection() {
+        let mut idx = Index::skeleton("logs");
+        assert!(!index_async_durability(&idx));
+        idx.settings
+            .insert("index.translog.durability".to_string(), Value::String("REQUEST".to_string()));
+        assert!(!index_async_durability(&idx));
+        idx.settings
+            .insert("index.translog.durability".to_string(), Value::String("async".to_string()));
+        assert!(index_async_durability(&idx));
+        idx.settings
+            .insert("index.translog.durability".to_string(), Value::String("ASYNC".to_string()));
+        assert!(index_async_durability(&idx));
+    }
 }

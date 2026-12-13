@@ -49,8 +49,8 @@ pub struct Index {
     pub doc_ignored: shared::Shared<HashMap<String, Vec<String>>>,
     pub versions: shared::Shared<HashMap<String, i64>>,
     pub seq_nos: SeqNos,
-    /// Exact source bytes shared by the live index and its point-in-time views.
-    pub raw_sources: shared::Shared<HashMap<String, Arc<Vec<u8>>>>,
+    /// Original bytes when serializing `docs` would not reproduce them.
+    pub raw_sources: shared::Shared<HashMap<String, Arc<[u8]>>>,
     /// Last refreshed versions of updated documents, request cache.
     pub searcher: visibility::SearcherState,
     /// Inverted index over `doc_values` (derived, never persisted).
@@ -58,6 +58,21 @@ pub struct Index {
 }
 
 impl Index {
+    pub fn clear_raw_source(&mut self, id: &str) {
+        if self.raw_sources.contains_key(id) {
+            self.raw_sources.remove(id);
+        }
+    }
+
+    pub fn retain_raw_source(&mut self, id: &str, raw: &[u8]) {
+        let Some(doc) = self.docs.get(id) else { return };
+        if serde_json::to_vec(doc).is_ok_and(|encoded| encoded == raw) {
+            self.clear_raw_source(id);
+        } else {
+            self.raw_sources.insert(id.to_owned(), Arc::from(raw));
+        }
+    }
+
     /// Whether `other` is a copy of this index with no change since (the
     /// copy-on-write tables are still shared, the generations equal): a
     /// search of either gives the same answer.

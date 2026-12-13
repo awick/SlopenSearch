@@ -70,11 +70,12 @@ func injectAliasValues(mappings map[string]any, prefix string, doc map[string]an
 
 // Hit is a matched document as seen by aggregations.
 type Hit struct {
-	Idx   *model.Index
-	ID    string
-	Doc   map[string]any
-	Score float64
-	Terms []string
+	Idx     *model.Index
+	ID      string
+	Doc     map[string]any
+	Score   float64
+	Terms   []string
+	Ordinal int // one-based position in the current search view
 }
 
 type aggField struct {
@@ -896,7 +897,7 @@ func termsAgg(name string, spec map[string]any, docs []map[string]any, idx *mode
 		return tb
 	}
 	if metrics != nil {
-		metrics.collect(idx, ignoreAbove, hasIgnoreAbove, missingRaw, hasMissing, addVal)
+		metrics.collect(idx, ignoreAbove, hasIgnoreAbove, missingRaw, hasMissing, !hasInc && !hasExc, addVal)
 	}
 	scriptSpec, hasScript := spec["script"]
 	var termsScript *search.CompiledScript

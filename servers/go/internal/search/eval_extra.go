@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math"
 	"regexp"
-	"slopensearch/internal/javafmt"
 	"sort"
 	"strconv"
 	"strings"
@@ -4035,64 +4034,7 @@ func (c *QueryCtx) evalFunctionScore(body any) (bool, float64, *apierr.Error) {
 
 func (c *QueryCtx) applyScoreFunction(fn map[string]any, baseScore float64) (float64, *apierr.Error) {
 	if fvf, ok := fn["field_value_factor"].(map[string]any); ok {
-		field, _ := fvf["field"].(string)
-		factor := 1.0
-		if v, ok := jsonv.ToFloat(fvf["factor"]); ok {
-			factor = v
-		}
-		modifier, _ := fvf["modifier"].(string)
-		missingRaw, hasMissing := fvf["missing"]
-		var value float64
-		vals, present := c.Values(field)
-		if present && len(vals) > 0 {
-			n, ok := jsonv.ToFloat(vals[0])
-			if !ok {
-				return 0, functionScoreFailure("fvf_unmapped",
-					"Unable to find a field mapper for field ["+field+"]. No 'missing' value defined.")
-			}
-			value = n
-		} else if hasMissing {
-			n, ok := jsonv.ToFloat(missingRaw)
-			if !ok {
-				return 0, functionScoreFailure("fvf_missing",
-					"Missing value for field ["+field+"]")
-			}
-			value = n
-		} else if _, mapped := mapping.FieldDef(c.Idx, field); !mapped {
-			return 0, functionScoreFailure("fvf_unmapped",
-				"Unable to find a field mapper for field ["+field+"]. No 'missing' value defined.")
-		} else {
-			return 0, functionScoreFailure("fvf_missing",
-				"Missing value for field ["+field+"]")
-		}
-		result := value * factor
-		switch modifier {
-		case "log":
-			result = math.Log10(result)
-		case "log1p":
-			result = math.Log10(1 + result)
-		case "log2p":
-			result = math.Log10(2 + result)
-		case "ln":
-			result = math.Log(result)
-		case "ln1p":
-			result = math.Log(1 + result)
-		case "ln2p":
-			result = math.Log(2 + result)
-		case "square":
-			result = result * result
-		case "sqrt":
-			result = math.Sqrt(result)
-		case "reciprocal":
-			result = 1 / result
-		}
-		if result < 0 || math.IsNaN(result) {
-			reason := "field value function must not produce negative scores, but got: [" +
-				javafmt.Double(result) + "] for field value: [" + javafmt.Double(value) +
-				"]; consider using log1p or log2p instead of log to avoid negative scores"
-			return 0, functionScoreFailure("fvf_log", reason)
-		}
-		return result, nil
+		return c.plan.fieldFactor(c.Idx, fvf).score(c)
 	}
 	if rs, ok := fn["random_score"].(map[string]any); ok {
 		seed := int64(0)

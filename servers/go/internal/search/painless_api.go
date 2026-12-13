@@ -145,6 +145,10 @@ func CompileScript(src, ctxName, name string) (*Script, *ScriptError) {
 // Exec runs a compiled script and applies the context's return conversion.
 func (s *Script) Exec(b painless.Bindings, name string) (any, *ScriptError) {
 	v, rerr := s.s.Run(b)
+	return s.result(v, rerr, name)
+}
+
+func (s *Script) result(v any, rerr *painless.RuntimeError, name string) (any, *ScriptError) {
 	if rerr != nil {
 		if name == "" {
 			name = s.s.Source()

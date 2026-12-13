@@ -18,6 +18,8 @@ type QueryPlan struct {
 	phrases      map[phraseKey]phraseQuery
 	scripts      map[queryScriptKey]*CompiledScript
 	geoDecay     map[geoDecayKey]*geoFunctionDecay
+	fieldFactors map[fieldFactorKey]*preparedFieldFactor
+	knnResults   map[knnPlanKey]knnPlanResult
 }
 
 type phraseKey struct {
@@ -88,6 +90,12 @@ type termsListKey struct {
 func (p *QueryPlan) ForDoc(idx *model.Index, id string, doc map[string]any) *QueryCtx {
 	c := NewQueryCtxForDoc(idx, id, doc)
 	c.plan = p
+	return c
+}
+
+func (p *QueryPlan) ForDocOrdinal(idx *model.Index, id string, doc map[string]any, ordinal int) *QueryCtx {
+	c := p.ForDoc(idx, id, doc)
+	c.docOrdinal = ordinal
 	return c
 }
 

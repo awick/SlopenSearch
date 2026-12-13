@@ -659,6 +659,17 @@ def test_knn_efficient_filter(client, l2idx):
         ("1", 0.33333334), ("3", 0.33333334)]
 
 
+def test_knn_filter_ranks_only_refreshed_vectors(client, l2idx):
+    r = client.put(f"/{l2idx}/_settings", json={"index.refresh_interval": "-1"})
+    assert r.status_code == 200, r.text
+    r = client.put(f"/{l2idx}/_doc/pending", json={"v": Q, "n": 7, "t": "odd"})
+    assert r.status_code == 201, r.text
+    search = {"size": 2, "query": _knn(k=2, filter={"term": {"t": "odd"}})}
+    assert _hits(client, l2idx, search) == [("1", 0.33333334), ("3", 0.33333334)]
+    assert client.post(f"/{l2idx}/_refresh").status_code == 200
+    assert _hits(client, l2idx, search) == [("pending", 1.0), ("1", 0.33333334)]
+
+
 def test_knn_filter_bool_must_not(client, l2idx):
     f = {"bool": {"must_not": {"term": {"n": 2}}}}
     assert _hits(client, l2idx, {"query": _knn(k=2, filter=f)}) == [("1", 0.33333334), ("3", 0.33333334)]

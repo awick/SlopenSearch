@@ -871,6 +871,14 @@ def test_pretty_does_not_reformat_source(client, doc):
     assert r.text.endswith('  "found" : true,\n  "_source":{"a":"x","n":1}\n}\n')
 
 
+def test_get_keeps_original_source_bytes_after_overwrite(client, doc):
+    source = b'{ "a" : "x\\u0020y", "n" : 1 }'
+    r = client.put(f"/{doc}/_doc/1", content=source, headers={"Content-Type": "application/json"})
+    assert r.status_code == 200, r.text
+    assert client.get(f"/{doc}/_source/1").content == source
+    assert source in client.get(f"/{doc}/_doc/1", params={"pretty": "true"}).content
+
+
 def test_pretty_with_filter_path_reformats_source(client, doc):
     r = client.get(f"/{doc}/_doc/1", params={"pretty": "true", "filter_path": "_source.a"})
     assert r.text == '{\n  "_source" : {\n    "a" : "x"\n  }\n}\n'

@@ -4,7 +4,7 @@
 use base64::Engine as _;
 use crate::errors::ApiError;
 use crate::search::eval::QueryCtx;
-use crate::mapping::knn::{f32r, field_def, raw, score, source_vector};
+use crate::mapping::knn::{f32r, field_def, raw, score, source_vector, source_vector_into};
 use crate::jsonv::to_f64;
 use crate::model::Index;
 use serde_json::{json, Map, Value};
@@ -332,6 +332,98 @@ fn children(doc: &Value, path: &str) -> Vec<Value> {
         cur = next;
     }
     cur
+}
+
+/// Rank a root `knn` query once for its index view. The general evaluator
+/// still handles nested vectors, radial searches and composition with queries.
+pub fn root_top_k(
+    idx: &Index,
+    query: &Map<String, Value>,
+) -> Result<Option<Vec<(usize, f64)>>, ApiError> {
+    use super::{index, topk::Worse};
+    use std::collections::BinaryHeap;
+
+    let Some(fields) = query.get("knn").and_then(Value::as_object) else { return Ok(None) };
+    if fields.len() != 1 || query.len() != 1 || index::disabled() || index::verify()
+        || idx.delete_total != 0 || idx.order.len() != idx.docs.len()
+        || !crate::mapping::knn_index::index_knn(idx)
+    {
+        return Ok(None);
+    }
+    let Some((field, spec)) = fields.iter().next().and_then(|(f, s)| s.as_object().map(|s| (f, s))) else {
+        return Ok(None);
+    };
+    let Some(k) = spec.get("k").and_then(to_f64).map(|k| k as usize) else { return Ok(None) };
+    if !(1..=10_000).contains(&k) || spec.contains_key("min_score") || spec.contains_key("max_distance")
+        || spec.get("expand_nested_docs").and_then(Value::as_bool) == Some(true)
+        || nested_parent(&idx.mappings, field).is_some()
+    {
+        return Ok(None);
+    }
+    let Some(def) = field_def(&idx.mappings, field).filter(|def| def["type"] == "knn_vector") else {
+        return Ok(None);
+    };
+    let kf = knn_field(def);
+    let q = query_vector(spec);
+    let dim = if kf.data_type == "binary" { q.len() * 8 } else { q.len() };
+    if def.get("dimension").and_then(Value::as_u64) != Some(dim as u64)
+        || check_byte_vector(&kf.data_type, &q).is_err()
+        || (kf.space == "cosinesimil" && q.iter().all(|x| *x == 0.0))
+    {
+        return Ok(None);
+    }
+    let boost = spec.get("boost").and_then(to_f64).unwrap_or(1.0);
+    let filter = spec.get("filter").and_then(Value::as_object);
+    let postings = filter
+        .filter(|_| idx.docs.len() == idx.doc_values.len())
+        .and_then(|f| index::candidates(idx, f, false))
+        .filter(|c| !c.dup_ids && c.results.is_some());
+    let mut best = BinaryHeap::<Worse>::with_capacity(k);
+    let mut vector = Vec::with_capacity(q.len());
+    let mut collect = |position: usize, check_filter: bool| -> Result<(), ApiError> {
+        let id = &idx.order[position];
+        if idx.pending.contains(id) {
+            return Ok(());
+        }
+        let Some(doc) = idx.docs.get(id) else { return Ok(()) };
+        if source_vector_into(doc, field, &mut vector).is_none() || vector.len() != q.len() {
+            return Ok(());
+        }
+        let distance = raw(&kf.space, &q, &vector);
+        if !distance.is_finite() {
+            return Ok(());
+        }
+        if check_filter {
+            if let Some(f) = filter {
+                if !QueryCtx::new(idx, id, doc).eval(f)?.0 {
+                    return Ok(());
+                }
+            }
+        }
+        let hit = Worse(score(&kf.space, distance), position);
+        if best.len() < k {
+            best.push(hit);
+        } else if let Some(mut worst) = best.peek_mut() {
+            if hit < *worst {
+                *worst = hit;
+            }
+        }
+        Ok(())
+    };
+    if let Some(postings) = postings {
+        for (position, (matched, _)) in postings.positions.into_iter().zip(postings.results.unwrap()) {
+            if matched {
+                collect(position, false)?;
+            }
+        }
+    } else {
+        for position in 0..idx.order.len() {
+            collect(position, true)?;
+        }
+    }
+    let mut hits: Vec<_> = best.into_iter().map(|Worse(s, p)| (p, f32r(s * boost))).collect();
+    hits.sort_unstable_by_key(|&(p, _)| p);
+    Ok(Some(hits))
 }
 
 impl<'a> QueryCtx<'a> {

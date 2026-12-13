@@ -1,4 +1,8 @@
+mod cardinality;
 pub(crate) mod hdr;
+mod hll;
+#[rustfmt::skip]
+mod hll_data;
 mod kahan;
 mod terms_column;
 
@@ -10,7 +14,7 @@ use crate::dates::{apply_java_date_format, civil_from_days, format_epoch_ms};
 use crate::search::fetch::field_type;
 use crate::dates::parse_date_string;
 use crate::errors::ApiError;
-use crate::jsonv::{doc_strings, field_value, to_f64, value_to_string};
+use crate::jsonv::{field_value, to_f64, value_to_string};
 use crate::model::Index;
 use crate::settings::setting_int;
 use serde_json::{json, Map, Value};
@@ -2268,6 +2272,9 @@ fn metric_agg(
         }
         return Ok(metric_result(agg, &vals, is_date, &map_str(t, "format")));
     }
+    if agg == "cardinality" {
+        return cardinality::aggregate(idx, docs, &field, prefix, t, script.as_deref(), &script_params);
+    }
     let mut raws: Vec<Value> = vec![];
     match &script {
         Some(src) if field.is_empty() => {
@@ -2303,27 +2310,6 @@ fn metric_agg(
     }
     if agg == "value_count" {
         return Ok(json!({"value": raws.len()}));
-    }
-    if agg == "cardinality" {
-        let mut seen = HashSet::new();
-        for v in &raws {
-            match v {
-                Value::Array(_) | Value::Object(_) => {
-                    seen.insert(serde_json::to_string(v).unwrap_or_default());
-                }
-                _ => {
-                    for s in doc_strings(v) {
-                        seen.insert(s);
-                    }
-                }
-            }
-        }
-        let distinct = seen.len();
-        let approx = match t.get("precision_threshold").and_then(to_f64) {
-            Some(th) if (distinct as f64) > th && distinct > 16 => distinct - 1,
-            _ => distinct,
-        };
-        return Ok(json!({"value": approx}));
     }
     if agg == "median_absolute_deviation" {
         let mut vals: Vec<f64> = raws.iter().filter_map(to_f64).collect();

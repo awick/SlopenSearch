@@ -3,9 +3,11 @@ package search
 import (
 	"math"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"unsafe"
 
 	"slopensearch/internal/apierr"
 	"slopensearch/internal/jsonv"
@@ -88,6 +90,16 @@ func knnDistanceScore(space string, q, d []float64) (float64, float64) {
 	}
 }
 
+type knnPlanKey struct {
+	index  *model.Index
+	clause unsafe.Pointer
+}
+
+type knnPlanResult struct {
+	scores map[string]float64
+	boost  float64
+}
+
 type knnCacheEntry struct {
 	body   map[string]any
 	idx    *model.Index
@@ -117,24 +129,28 @@ func floatList(v any) ([]float64, bool) {
 }
 
 func (c *QueryCtx) docVector(field string) ([]float64, bool) {
+	return c.docVectorInto(field, nil)
+}
+
+func (c *QueryCtx) docVectorInto(field string, dst []float64) ([]float64, bool) {
 	vals, present := c.Values(field)
 	if !present || len(vals) == 0 {
 		return nil, false
 	}
 	if len(vals) == 1 {
-		if arr, ok := floatList(vals[0]); ok {
-			return arr, true
+		if arr, ok := vals[0].([]any); ok {
+			vals = arr
 		}
 	}
-	var dv []float64
-	for _, e := range vals {
-		f, ok := jsonv.ToFloat(e)
+	dst = dst[:0]
+	for _, value := range vals {
+		f, ok := jsonv.ToFloat(value)
 		if !ok {
 			return nil, false
 		}
-		dv = append(dv, f)
+		dst = append(dst, f)
 	}
-	return dv, true
+	return dst, true
 }
 
 func knnParseErr(reason string) *apierr.Error {
@@ -142,6 +158,14 @@ func knnParseErr(reason string) *apierr.Error {
 }
 
 func (c *QueryCtx) evalKnnField(field string, p map[string]any) (bool, float64, *apierr.Error) {
+	var planKey knnPlanKey
+	if c.plan != nil && c.NestedRoot == nil {
+		planKey = knnPlanKey{c.Idx, reflect.ValueOf(p).UnsafePointer()}
+		if result, cached := c.plan.knnResults[planKey]; cached {
+			score, match := result.scores[c.ID]
+			return match, score * result.boost, nil
+		}
+	}
 	vec, ok := floatList(p["vector"])
 	if !ok {
 		return false, 0, knnParseErr("[knn] failed to parse field [vector]")
@@ -164,8 +188,12 @@ func (c *QueryCtx) evalKnnField(field string, p map[string]any) (bool, float64, 
 	}
 	def, _ := knnFieldDef(c.Idx, field)
 	fi := mapping.KnnInfo(def)
+	scratch := make([]float64, 0, len(vec))
 	score := func(qc *QueryCtx) (bool, float64, float64) {
-		dv, ok := qc.docVector(field)
+		dv, ok := qc.docVectorInto(field, scratch)
+		if ok {
+			scratch = dv
+		}
 		if !ok || len(dv) != len(vec) {
 			return false, 0, 0
 		}
@@ -182,9 +210,18 @@ func (c *QueryCtx) evalKnnField(field string, p map[string]any) (bool, float64, 
 		if c.NestedRoot != nil {
 			return c.knnNestedTopK(p, k, filter, score, boost)
 		}
-		scores, err := c.knnTopK(p, field, k, filter, score)
+		bounded := !slices.ContainsFunc(vec, func(f float64) bool {
+			return !(math.Abs(f) <= math.MaxFloat32)
+		})
+		scores, err := c.knnTopK(p, k, filter, score, bounded)
 		if err != nil {
 			return false, 0, err
+		}
+		if c.plan != nil {
+			if c.plan.knnResults == nil {
+				c.plan.knnResults = make(map[knnPlanKey]knnPlanResult)
+			}
+			c.plan.knnResults[planKey] = knnPlanResult{scores, boost}
 		}
 		s, ok := scores[c.ID]
 		if !ok {
@@ -217,29 +254,38 @@ func (c *QueryCtx) evalKnnField(field string, p map[string]any) (bool, float64, 
 	return d <= md, s * boost, nil
 }
 
-func (c *QueryCtx) knnTopK(p map[string]any, field string, k int, filter map[string]any,
-	score func(*QueryCtx) (bool, float64, float64)) (map[string]float64, *apierr.Error) {
-	key := reflect.ValueOf(p).Pointer()
-	knnCacheMu.Lock()
-	for _, e := range knnCache[key] {
-		if e.idx == c.Idx {
-			knnCacheMu.Unlock()
-			return e.scores, nil
+func (c *QueryCtx) knnTopK(p map[string]any, k int, filter map[string]any,
+	score func(*QueryCtx) (bool, float64, float64), bounded bool) (map[string]float64, *apierr.Error) {
+	var key uintptr
+	if c.plan == nil {
+		key = reflect.ValueOf(p).Pointer()
+		knnCacheMu.Lock()
+		for _, entry := range knnCache[key] {
+			if entry.idx == c.Idx {
+				knnCacheMu.Unlock()
+				return entry.scores, nil
+			}
 		}
+		knnCacheMu.Unlock()
 	}
-	knnCacheMu.Unlock()
-	type cand struct {
-		id    string
-		score float64
-		ord   int
+	var top *TopScores
+	if bounded {
+		top = NewTopScores(k)
 	}
-	var cands []cand
-	for ord, id := range c.Idx.Order {
+	var hits []MultiHit
+	candidates := slices.All(c.Idx.Order)
+	if filter != nil && c.Idx.DeleteTotal == 0 {
+		candidates = CandidateDocs(c.Idx, filter)
+	}
+	for position, id := range candidates {
 		doc, ok := c.Idx.Docs[id]
 		if !ok {
 			continue
 		}
-		qc := &QueryCtx{Idx: c.Idx, ID: id, Doc: doc}
+		if _, pending := c.Idx.Pending[id]; pending {
+			continue
+		}
+		qc := QueryCtx{Idx: c.Idx, ID: id, Doc: doc, plan: c.plan, docOrdinal: position + 1}
 		if filter != nil {
 			m, _, err := qc.Eval(filter)
 			if err != nil {
@@ -249,25 +295,34 @@ func (c *QueryCtx) knnTopK(p map[string]any, field string, k int, filter map[str
 				continue
 			}
 		}
-		if ok, _, s := score(qc); ok {
-			cands = append(cands, cand{id, s, ord})
+		if ok, _, s := score(&qc); ok {
+			hit := MultiHit{Id: id, Score: s}
+			if top != nil {
+				top.Add(hit)
+			} else {
+				hits = append(hits, hit)
+			}
 		}
 	}
-	sort.SliceStable(cands, func(i, j int) bool { return cands[i].score > cands[j].score })
-	if len(cands) > k {
-		cands = cands[:k]
+	if top != nil {
+		hits, _ = top.Results()
+	} else {
+		sort.SliceStable(hits, func(i, j int) bool { return hits[i].Score > hits[j].Score })
+		hits = hits[:min(k, len(hits))]
 	}
-	out := map[string]float64{}
-	for _, cd := range cands {
-		out[cd.id] = cd.score
+	out := make(map[string]float64, len(hits))
+	for _, hit := range hits {
+		out[hit.Id] = hit.Score
 	}
-	knnCacheMu.Lock()
-	if knnCacheN > 512 {
-		knnCache = map[uintptr][]*knnCacheEntry{}
-		knnCacheN = 0
+	if c.plan == nil {
+		knnCacheMu.Lock()
+		if knnCacheN > 512 {
+			knnCache = map[uintptr][]*knnCacheEntry{}
+			knnCacheN = 0
+		}
+		knnCache[key] = append(knnCache[key], &knnCacheEntry{body: p, idx: c.Idx, scores: out})
+		knnCacheN++
+		knnCacheMu.Unlock()
 	}
-	knnCache[key] = append(knnCache[key], &knnCacheEntry{body: p, idx: c.Idx, scores: out})
-	knnCacheN++
-	knnCacheMu.Unlock()
 	return out, nil
 }

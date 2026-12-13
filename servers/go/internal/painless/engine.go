@@ -54,6 +54,7 @@ type Script struct {
 	ctx       *plCheckCtx
 	bindings  []plBinding
 	returnPos int
+	fastScore scoreExpr
 }
 
 type plBinding struct{ name, typ string }
@@ -84,8 +85,24 @@ func Compile(src, ctxName string) (*Script, *CompileError) {
 	if n := s.retNode(); n != nil {
 		s.returnPos = n.nodePos()
 	}
+	if ctxName == "score" {
+		s.fastScore = s.compileScoreExpr()
+	}
 	plCache.Store(key, s)
 	return s, nil
+}
+
+func (s *Script) HasScoreExpression() bool { return s.fastScore != nil }
+
+// RunScoreExpression executes a supported read-only score expression with its
+// usual per-document bindings. Callers check HasScoreExpression first.
+func (s *Script) RunScoreExpression(doc *DocMap, params *Map, score float64) (any, *RuntimeError) {
+	in := &plInterp{prog: s.prog, info: s.info}
+	v, err := s.fastScore(in, scoreBindings{doc, params, score})
+	if err != nil {
+		return nil, err
+	}
+	return s.convertReturn(v)
 }
 
 type Bindings struct {

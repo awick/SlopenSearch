@@ -16,7 +16,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
 use crate::jsonv::{to_f64, value_to_string};
 use crate::mapping::fields::value_scalar_string;
@@ -34,8 +34,10 @@ pub enum Kind {
     Text,
     Exact,
     Numeric,
-    /// geo_point latitudes (in `nums`), for distance prefilters.
+    /// Geo-point latitudes (in `nums`), for spatial prefilters.
     Geo,
+    /// Geo-point longitudes, built on first use.
+    GeoLon,
     /// Numeric aggregation values per document (`fwd`), from the stored source.
     Metric,
     /// First value read by a numeric scoring function, per document.
@@ -50,6 +52,7 @@ fn field_key(kind: Kind, field: &str) -> String {
         Kind::Exact => format!("k\u{1}{}", field),
         Kind::Numeric => format!("n\u{1}{}", field),
         Kind::Geo => format!("g\u{1}{}", field),
+        Kind::GeoLon => format!("gl\u{1}{}", field),
         Kind::Metric => format!("a\u{1}{}", field),
         Kind::ScoreNumber => format!("s\u{1}{}", field),
         Kind::ScoreGeo => format!("sg\u{1}{}", field),
@@ -61,6 +64,7 @@ fn parse_key(key: &str) -> (Kind, &str) {
         Some(("t", f)) => (Kind::Text, f),
         Some(("n", f)) => (Kind::Numeric, f),
         Some(("g", f)) => (Kind::Geo, f),
+        Some(("gl", f)) => (Kind::GeoLon, f),
         Some(("a", f)) => (Kind::Metric, f),
         Some(("s", f)) => (Kind::ScoreNumber, f),
         Some(("sg", f)) => (Kind::ScoreGeo, f),
@@ -83,7 +87,7 @@ fn signature(idx: &Index, key: &str) -> String {
             let def = mapping_field_def(idx, field).map(|d| Value::Object(d.clone())).unwrap_or(Value::Null);
             format!("{}\u{1}{}\u{1}{}", idx.settings.generation(), resolve_alias_field(idx, field), def)
         }
-        Kind::Exact | Kind::Numeric | Kind::Geo | Kind::ScoreNumber | Kind::ScoreGeo => resolve_alias_field(idx, field),
+        Kind::Exact | Kind::Numeric | Kind::Geo | Kind::GeoLon | Kind::ScoreNumber | Kind::ScoreGeo => resolve_alias_field(idx, field),
         Kind::Metric => {
             // the aggregation reading of the source depends on the mapping
             let def = mapping_field_def(idx, field).map(|d| Value::Object(d.clone())).unwrap_or(Value::Null);
@@ -121,7 +125,7 @@ impl<'a> Indexer<'a> {
         let ctx = QueryCtx::new(idx, "", &NULL);
         let analyzer = match kind {
             Kind::Text => Some(ctx.field_analyzer(field, None, Side::Index)),
-            Kind::Exact | Kind::Numeric | Kind::Geo | Kind::Metric | Kind::ScoreNumber | Kind::ScoreGeo => None,
+            Kind::Exact | Kind::Numeric | Kind::Geo | Kind::GeoLon | Kind::Metric | Kind::ScoreNumber | Kind::ScoreGeo => None,
         };
         Indexer { kind, path: resolve_alias_field(idx, field), analyzer, ctx }
     }
@@ -136,15 +140,20 @@ impl<'a> Indexer<'a> {
             }
             return;
         }
-        if self.kind == Kind::Geo {
-            // the latitudes of the values `eval_geo_distance` reads
+        if matches!(self.kind, Kind::Geo | Kind::GeoLon) {
+            // The same doc values used by the spatial query evaluator.
             if let Some(raw) = dv.get(&self.path) {
-                let lats: Vec<Value> = crate::search::eval::array_values(raw)
+                let values: Vec<Value> = crate::search::eval::array_values(raw)
                     .iter()
                     .filter_map(crate::mapping::geo::geo_point_of)
-                    .filter_map(|(lat, _)| serde_json::Number::from_f64(lat).map(Value::Number))
+                    .map(|(lat, lon)| {
+                        if !crate::mapping::geo::valid_latlon(lat, lon) {
+                            f.non_numeric = true;
+                        }
+                        json!(if self.kind == Kind::Geo { lat } else { lon })
+                    })
                     .collect();
-                f.add_numbers(doc, &lats);
+                f.add_numbers(doc, &values);
             }
             return;
         }
@@ -160,7 +169,7 @@ impl<'a> Indexer<'a> {
         };
         for v in vals {
             match self.kind {
-                Kind::Numeric | Kind::Geo | Kind::Metric | Kind::ScoreNumber | Kind::ScoreGeo => {}
+                Kind::Numeric | Kind::Geo | Kind::GeoLon | Kind::Metric | Kind::ScoreNumber | Kind::ScoreGeo => {}
                 Kind::Text => {
                     let s = match v {
                         Value::String(s) => std::borrow::Cow::Borrowed(s.as_str()),
@@ -511,6 +520,9 @@ enum Plan {
     Ids(Vec<String>),
     /// Documents with a numeric value in [lo, hi].
     Range(String, f64, f64),
+    /// Choose the more selective of two spatial axis ranges. The evaluator
+    /// applies both bounds to each point in the candidate document.
+    GeoBox(String, String, [f64; 4]),
     And(Vec<Plan>),
     Or(Vec<Plan>),
 }
@@ -521,6 +533,13 @@ impl Plan {
             Plan::Any(k, _) | Plan::All(k, _) | Plan::Prefix(k, _) | Plan::Exists(k) | Plan::Range(k, _, _) => {
                 if !out.contains(k) {
                     out.push(k.clone());
+                }
+            }
+            Plan::GeoBox(lat, lon, _) => {
+                for key in [lat, lon] {
+                    if !out.contains(key) {
+                        out.push(key.clone());
+                    }
                 }
             }
             Plan::And(ps) | Plan::Or(ps) => ps.iter().for_each(|p| p.keys(out)),
@@ -686,31 +705,58 @@ fn plan_range(ctx: &QueryCtx, field: &str, cond: &Map<String, Value>) -> Option<
     Some(Plan::Range(field_key(Kind::Numeric, field), lo, hi))
 }
 
-/// The plan of a `geo_distance` on a geo_point field: the documents with a
-/// point whose latitude is within the distance (a great-circle distance is
-/// never shorter than the latitude difference), widened for rounding. Only
-/// for queries `eval_geo_distance` accepts without error.
+/// Conservative bounds for the spherical distance used by the evaluator.
 fn plan_geo_distance(ctx: &QueryCtx, bm: &Map<String, Value>) -> Option<Plan> {
-    let mut field = None;
-    for (k, v) in bm {
-        match k.as_str() {
-            "distance" | "distance_type" | "boost" | "_name" | "validation_method" | "ignore_unmapped" => {}
-            _ if field.is_none() => field = Some((k, v)),
-            _ => return None,
-        }
-    }
-    let (field, point) = field?;
+    use crate::mapping::geo::{geo_point_of, parse_distance_meters, valid_latlon};
+    let (field, point) = geo_query_field(bm, &["distance", "distance_type"])?;
     if !plain_field(ctx.idx, field) || ftype_of(ctx.idx, field) != "geo_point" {
         return None;
     }
-    let distance = crate::mapping::geo::parse_distance_meters(bm.get("distance")?)?;
-    let (plat, plon) = crate::mapping::geo::geo_point_of(point)?;
-    if !crate::mapping::geo::valid_latlon(plat, plon) || !distance.is_finite() || distance < 0.0 {
+    let distance = parse_distance_meters(bm.get("distance")?)?;
+    let (lat, lon) = geo_point_of(point)?;
+    if !valid_latlon(lat, lon) || !distance.is_finite() || distance < 0.0 {
         return None;
     }
-    let deg = distance / (6371008.8 * std::f64::consts::PI / 180.0);
-    let slack = deg * 0.01 + 0.001;
-    Some(Plan::Range(field_key(Kind::Geo, field), plat - deg - slack, plat + deg + slack))
+    let degrees = (distance / 6371008.8).to_degrees();
+    let angular_bound = degrees * 1.01 + 0.001;
+    let south = lat - angular_bound;
+    let north = lat + angular_bound;
+    if south <= -90.0 || north >= 90.0 {
+        return Some(Plan::Range(field_key(Kind::Geo, field), south, north));
+    }
+    let longitude_span = (angular_bound.to_radians().sin() / lat.to_radians().cos())
+        .clamp(0.0, 1.0).asin().to_degrees();
+    let west = lon - longitude_span;
+    let east = lon + longitude_span;
+    let west = if west < -180.0 { west + 360.0 } else { west };
+    let east = if east > 180.0 { east - 360.0 } else { east };
+    Some(geo_box_plan(field, south, north, west, east))
+}
+
+fn plan_geo_box(ctx: &QueryCtx, bm: &Map<String, Value>) -> Option<Plan> {
+    let (field, spec) = geo_query_field(bm, &["type"])?;
+    if !plain_field(ctx.idx, field) || ftype_of(ctx.idx, field) != "geo_point" {
+        return None;
+    }
+    let (north, west, south, east) = super::eval_extra::geo_box_bounds(spec.as_object()?)?;
+    if north < south || !crate::mapping::geo::valid_latlon(north, west)
+        || !crate::mapping::geo::valid_latlon(south, east)
+    {
+        return None;
+    }
+    Some(geo_box_plan(field, south, north, west, east))
+}
+
+fn geo_box_plan(field: &str, south: f64, north: f64, west: f64, east: f64) -> Plan {
+    Plan::GeoBox(field_key(Kind::Geo, field), field_key(Kind::GeoLon, field), [south, north, west, east])
+}
+
+fn geo_query_field<'a>(bm: &'a Map<String, Value>, specific: &[&str]) -> Option<(&'a str, &'a Value)> {
+    let mut fields = bm.iter().filter(|(k, _)| {
+        !(matches!(k.as_str(), "boost" | "_name" | "validation_method" | "ignore_unmapped") || specific.contains(&k.as_str()))
+    });
+    let (field, value) = fields.next()?;
+    fields.next().is_none().then_some((field.as_str(), value))
 }
 
 fn single(m: &Map<String, Value>) -> Option<(&String, &Value)> {
@@ -947,6 +993,7 @@ fn plan_node(ctx: &QueryCtx, q: &Map<String, Value>) -> Option<Plan> {
             plan_range(ctx, field, cond.as_object()?)
         }
         "geo_distance" => plan_geo_distance(ctx, bm?),
+        "geo_bounding_box" => plan_geo_box(ctx, bm?),
         "ids" => {
             let bm = bm?;
             let list: Vec<String> = match bm.get("values")? {
@@ -1065,6 +1112,19 @@ fn live_docs(inv: &InvertedIndex, p: &[(u32, u32)]) -> Vec<u32> {
     p.iter().map(|e| e.0).filter(|d| inv.live(*d)).collect()
 }
 
+fn numeric_range(nums: &[(f64, u32)], lo: f64, hi: f64) -> &[(f64, u32)] {
+    let start = nums.partition_point(|&(v, _)| v < lo);
+    let end = nums.partition_point(|&(v, _)| v <= hi);
+    &nums[start..end.max(start)]
+}
+
+fn range_docs<'a>(inv: &InvertedIndex, entries: impl Iterator<Item = &'a (f64, u32)>) -> Vec<u32> {
+    let mut out: Vec<_> = entries.map(|&(_, doc)| doc).filter(|d| inv.live(*d)).collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// Live doc numbers of a plan, ascending.
 fn run(inv: &InvertedIndex, p: &Plan) -> Vec<u32> {
     match p {
@@ -1126,18 +1186,20 @@ fn run(inv: &InvertedIndex, p: &Plan) -> Vec<u32> {
             let f = &inv.fields[k];
             (0..f.lens.len() as u32).filter(|d| f.lens[*d as usize] > 0 && inv.live(*d)).collect()
         }
-        Plan::Range(k, lo, hi) => {
-            let f = &inv.fields[k];
-            let start = f.nums.partition_point(|e| e.0 < *lo);
-            let mut out: Vec<u32> = f.nums[start..]
-                .iter()
-                .take_while(|e| e.0 <= *hi)
-                .map(|e| e.1)
-                .filter(|d| inv.live(*d))
-                .collect();
-            out.sort_unstable();
-            out.dedup();
-            out
+        Plan::Range(k, lo, hi) => range_docs(inv, numeric_range(&inv.fields[k].nums, *lo, *hi).iter()),
+        Plan::GeoBox(lat, lon, [south, north, west, east]) => {
+            let lats = numeric_range(&inv.fields[lat].nums, *south, *north);
+            let lons = &inv.fields[lon].nums;
+            let (west_values, east_values) = if west <= east {
+                (numeric_range(lons, *west, *east), &lons[..0])
+            } else {
+                (numeric_range(lons, *west, 180.0), numeric_range(lons, -180.0, *east))
+            };
+            if lats.len() <= west_values.len() + east_values.len() {
+                range_docs(inv, lats.iter())
+            } else {
+                range_docs(inv, west_values.iter().chain(east_values))
+            }
         }
         Plan::Ids(ids) => {
             let mut out: Vec<u32> = ids.iter().filter_map(|id| inv.doc_of(id)).collect();

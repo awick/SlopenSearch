@@ -41,6 +41,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::Router;
 use serde_json::{json, Map, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use crate::errors::{self, ApiError};
 use crate::model::Store;
@@ -59,9 +60,37 @@ pub struct Req {
     pub query: Vec<(String, String)>,
     pub headers: HeaderMap,
     pub body: Vec<u8>,
+    pub cancel: Arc<AtomicBool>,
+}
+
+/// Marks `cancel` true if the request future is dropped before completion
+/// (e.g. client disconnected while a blocking search is running).
+struct CancelOnDrop {
+    flag: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl CancelOnDrop {
+    fn new(flag: Arc<AtomicBool>) -> Self {
+        Self { flag, armed: true }
+    }
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Req {
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
     pub fn param(&self, k: &str) -> Option<&str> {
         // a repeated parameter: the last value wins
         self.query
@@ -224,12 +253,14 @@ async fn handle_plain(store: Shared, request: axum::extract::Request) -> axum::r
         }
         return resp;
     }
+    let cancel = Arc::new(AtomicBool::new(false));
     let mut req = Req {
         method: method.as_str().to_string(),
         path: uri.path().to_string(),
         query: parse_query(&uri),
         headers,
         body: body.to_vec(),
+        cancel: cancel.clone(),
     };
     if req.path.starts_with("/_slop/profile") {
         return crate::profiler::handle(&req);
@@ -307,6 +338,7 @@ async fn handle_plain(store: Shared, request: axum::extract::Request) -> axum::r
     // The handlers are synchronous and can be CPU-heavy (searches over many docs) and
     // wait on the store lock: run them on the blocking pool so the async runtime keeps
     // accepting and answering connections.
+    let mut cancel_guard = CancelOnDrop::new(cancel);
     let (mut resp, req) = match tokio::task::spawn_blocking(move || {
         if let Some(resp) = tasks_async::route(&store, &req) {
             return (resp, req);
@@ -344,7 +376,10 @@ async fn handle_plain(store: Shared, request: axum::extract::Request) -> axum::r
     })
     .await
     {
-        Ok(r) => r,
+        Ok(r) => {
+            cancel_guard.disarm();
+            r
+        }
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
 
@@ -494,6 +529,7 @@ pub fn dispatch(store: &mut Store, req: &Req) -> axum::response::Response {
             query: vec![],
             headers: HeaderMap::new(),
             body: vec![],
+            cancel: Arc::new(AtomicBool::new(false)),
         };
         let r = dispatch(store, &probe);
         if let Some(allow) = r.headers().get("allow").and_then(|v| v.to_str().ok()) {
@@ -785,10 +821,36 @@ pub(crate) async fn listen(addr: &str) -> std::io::Result<net_io::OsListener> {
     tokio::net::TcpListener::bind(addr).await.map(net_io::OsListener)
 }
 
-/// Serves requests on `listener` until the server fails.
+/// Serves requests on `listener` until SIGINT/SIGTERM or a listener error.
 pub(crate) async fn serve(listener: net_io::OsListener, store: Shared) -> std::io::Result<()> {
     let app = Router::new().fallback(any(handle)).with_state(store);
-    axum::serve(listener, app).await
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+    eprintln!("slopensearch (rust): shutdown signal received, draining connections");
 }
 
 pub fn method_not_allowed(req: &Req, allowed: &[&str]) -> Response {
@@ -816,4 +878,25 @@ pub fn method_not_allowed(req: &Req, allowed: &[&str]) -> Response {
         allow.parse().unwrap(),
     );
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_on_drop_sets_flag_only_when_armed() {
+        let flag = Arc::new(AtomicBool::new(false));
+        {
+            let _guard = CancelOnDrop::new(flag.clone());
+        }
+        assert!(flag.load(Ordering::Relaxed));
+
+        let flag2 = Arc::new(AtomicBool::new(false));
+        {
+            let mut guard = CancelOnDrop::new(flag2.clone());
+            guard.disarm();
+        }
+        assert!(!flag2.load(Ordering::Relaxed));
+    }
 }

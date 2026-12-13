@@ -60,7 +60,7 @@ LOG_TASK_RE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),(\d+) .*Choosing \[
 
 
 def osb_env() -> dict:
-    return dict(os.environ, BENCHMARK_HOME=str(OSB_HOME), SLOP_OSB_COMPAT="1")
+    return dict(os.environ, BENCHMARK_HOME=str(OSB_HOME))
 
 
 def schedule(workload: str, procedure: str | None) -> list[str]:
@@ -155,10 +155,8 @@ class OsbRun:
         stdout.close()
         t1 = time.time()
         starts = self.task_starts(log_off, set(tasks))
-        compat = self.log_lines(log_off, "slop_osb_compat:")
         res = {"label": label, "tasks": tasks, "returncode": p.returncode, "seconds": round(t1 - t0, 1),
-               "killed_in_task": killed, "test_run_id": run_id, "metrics": {}, "windows": {},
-               "compat_warnings": sorted(set(compat))}
+               "killed_in_task": killed, "test_run_id": run_id, "metrics": {}, "windows": {}}
         for i, (name, ts) in enumerate(starts):
             end = starts[i + 1][1] if i + 1 < len(starts) else t1
             res["windows"][name] = [ts, end]
@@ -175,20 +173,6 @@ class OsbRun:
             res["output_tail"] = (self.out / f"osb-{self.t.name}-{label}.log").read_text()[-3000:]
             print(f"    OSB exited {p.returncode}: {res['output_tail'][-500:]}", flush=True)
         return res
-
-    def log_lines(self, offset: int, needle: str) -> list[str]:
-        """OSB log lines after offset that contain needle (text after the needle)."""
-        out = []
-        try:
-            with self.log_path.open("rb") as f:
-                f.seek(offset)
-                for raw in f:
-                    line = raw.decode(errors="replace")
-                    if needle in line:
-                        out.append(line.split(needle, 1)[1].strip()[:300])
-        except OSError:
-            pass
-        return out
 
     def task_starts(self, offset: int, names: set[str]) -> list[tuple[str, float]]:
         """(task, start epoch) from OSB's log (UTC timestamps) after offset, in order."""

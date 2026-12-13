@@ -143,13 +143,6 @@ How a run survives a server that is slow or rejects calls:
   gets `--drain-timeout` s to finish the abandoned requests (the SlopenSearch servers do
   not cancel them) or its container is restarted, and the other tasks of the chunk are
   re-run.
-- **Client-side compat shim.** OSB aborts the whole run (not a task) when
-  `_nodes/stats` lacks `jvm.gc.collectors.*.collection_time_in_millis` or
-  `jvm.mem.pools` — which both SlopenSearch servers omit. `bench/slop_osb_compat.py`
-  (loaded into the OSB venv through a `.pth` file when `SLOP_OSB_COMPAT=1`, which osb.py
-  sets for every target) makes OSB's telemetry treat missing statistics as zero and logs
-  `slop_osb_compat:` lines, which osb.py stores as `compat_warnings` per invocation. It
-  does not change requests or timings and is a no-op for the reference.
 - `--proxy` routes OSB through `bench/proxy.py`, a recording HTTP proxy that stores every
   endpoint (method + path pattern), its query parameters, status codes, and error
   type/reason with an example request — the list of APIs a workload needs and which of
@@ -160,20 +153,12 @@ Results: `osb-<workload>-<target>.json` (tasks with OSB's op metrics, windows, r
 invocations, calls), `osb-run-<workload>.json` (run metadata), and OSB's own Markdown
 results and console log per invocation (`osb-<target>-<label>.md/.log`).
 
-### OSB calls the SlopenSearch servers reject
+### Historical OSB compatibility gaps (resolved)
 
-From geonames (test mode through the proxy, and the `sample` run; 2026-11-15, servers at `53539b0`);
-everything else OSB calls (`GET /`, `_cluster/health` with `wait_for_status` /
-`wait_for_no_relocating_shards`, `_nodes/_all`, `_nodes/stats/_all`, `PUT` index with the
-workload's settings and mappings, `_bulk`, `_forcemerge`, `_cat/indices`, search with
-`scroll` / `sort` / `request_cache`, `_search/scroll`, `DELETE _search/scroll`) is accepted.
-
-| # | call | Go | Rust | effect in OSB |
-|---|---|---|---|---|
-| 1 | `GET /_nodes/stats/_all`: `jvm.gc.collectors.{young,old}.collection_time_in_millis` and `jvm.mem.pools.*.peak_used_in_bytes` missing (only `collection_count` is there, `pools` is absent) | missing | missing | **OSB aborts the whole run** at benchmark start (`KeyError: 'collection_time_in_millis'`, then `'pools'`); worked around client-side by `bench/slop_osb_compat.py` |
-| 2 | `POST /_all/_refresh` | 400 `invalid_index_name_exception: Invalid index name [_all], must not start with '_'` | ok | tasks `refresh-after-index`, `refresh-after-force-merge` 100 % errors (Go's scheduled refresh still makes the docs visible) |
-| 3 | `GET /_all/_stats/_all` (also with `?level=shards`) | 400, same error | ok | `index-stats` 100 % errors, `wait-until-merges-finish` fails, OSB's end-of-run index stats (store size, segment counts, …) are missing |
-| 4 | `script_score` with the Painless function `decayGeoGauss(params.origin, params.scale, params.offset, params.decay, doc['location'].value)` | 400 `search_phase_execution_exception: runtime error` | same | `decay_geo_gauss_script_score` 100 % errors |
+The initial 2026-11-15 geonames run (`53539b0`) uncovered four server gaps (`_nodes/stats`
+JVM fields, `_all` index expressions in Go for `_refresh` and `_stats`, and `decayGeoGauss`
+in Painless). All four are now implemented in both servers and pinned by
+`tests/test_64_osb_compat.py`, so OSB runs unmodified without client-side patches.
 
 Not a server gap: the http_logs workload does not start in `--test-mode` with OSB 2.5.0 for
 any target, the reference included ("Cannot download data because no base URL is

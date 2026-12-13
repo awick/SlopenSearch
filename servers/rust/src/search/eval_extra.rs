@@ -866,46 +866,8 @@ impl<'a> QueryCtx<'a> {
                 &format!("failed to find geo field [{}]", field),
             ));
         }
-        let mut top = None;
-        let mut left = None;
-        let mut bottom = None;
-        let mut right = None;
-        if let Some(wkt) = spec.get("wkt").and_then(|v| v.as_str()) {
-            if let Some(gs) = parse_wkt_shape(wkt) {
-                top = Some(gs.top);
-                left = Some(gs.left);
-                bottom = Some(gs.bot);
-                right = Some(gs.right);
-            }
-        }
-        if top.is_none() {
-            if let Some(tl) = spec.get("top_left").and_then(geo_point_of) {
-                top = Some(tl.0);
-                left = Some(tl.1);
-            }
-            if let Some(br) = spec.get("bottom_right").and_then(geo_point_of) {
-                bottom = Some(br.0);
-                right = Some(br.1);
-            }
-            if let Some(tr) = spec.get("top_right").and_then(geo_point_of) {
-                top = Some(tr.0);
-                right = Some(tr.1);
-            }
-            if let Some(bl) = spec.get("bottom_left").and_then(geo_point_of) {
-                bottom = Some(bl.0);
-                left = Some(bl.1);
-            }
-        }
-        if top.is_none() {
-            top = spec.get("top").and_then(to_f64);
-            left = spec.get("left").and_then(to_f64);
-            bottom = spec.get("bottom").and_then(to_f64);
-            right = spec.get("right").and_then(to_f64);
-        }
-        let (top, left, bottom, right) = match (top, left, bottom, right) {
-            (Some(t), Some(l), Some(b), Some(r)) => (t, l, b, r),
-            _ => return Err(err_parsing("[geo_bounding_box] requires bounds")),
-        };
+        let (top, left, bottom, right) = geo_box_bounds(spec)
+            .ok_or_else(|| err_parsing("[geo_bounding_box] requires bounds"))?;
         if top < bottom {
             return Err(ApiError::new(
                 "search_phase_execution_exception",
@@ -3169,6 +3131,46 @@ pub(crate) fn join_parts(v: Option<&Value>) -> (String, String) {
         ),
         _ => (String::new(), String::new()),
     }
+}
+
+pub(crate) fn geo_box_bounds(spec: &Map<String, Value>) -> Option<(f64, f64, f64, f64)> {
+    let mut top = None;
+    let mut left = None;
+    let mut bottom = None;
+    let mut right = None;
+    if let Some(wkt) = spec.get("wkt").and_then(|v| v.as_str()) {
+        if let Some(gs) = parse_wkt_shape(wkt) {
+            top = Some(gs.top);
+            left = Some(gs.left);
+            bottom = Some(gs.bot);
+            right = Some(gs.right);
+        }
+    }
+    if top.is_none() {
+        if let Some(tl) = spec.get("top_left").and_then(geo_point_of) {
+            top = Some(tl.0);
+            left = Some(tl.1);
+        }
+        if let Some(br) = spec.get("bottom_right").and_then(geo_point_of) {
+            bottom = Some(br.0);
+            right = Some(br.1);
+        }
+        if let Some(tr) = spec.get("top_right").and_then(geo_point_of) {
+            top = Some(tr.0);
+            right = Some(tr.1);
+        }
+        if let Some(bl) = spec.get("bottom_left").and_then(geo_point_of) {
+            bottom = Some(bl.0);
+            left = Some(bl.1);
+        }
+    }
+    if top.is_none() {
+        top = spec.get("top").and_then(to_f64);
+        left = spec.get("left").and_then(to_f64);
+        bottom = spec.get("bottom").and_then(to_f64);
+        right = spec.get("right").and_then(to_f64);
+    }
+    Some((top?, left?, bottom?, right?))
 }
 
 fn haversine_meters(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {

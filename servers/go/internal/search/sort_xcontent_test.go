@@ -1,8 +1,12 @@
 package search
 
 import (
+	"reflect"
 	"slices"
+	"strconv"
 	"testing"
+
+	"slopensearch/internal/model"
 )
 
 func TestBoundedSortMatchesStablePrefix(t *testing.T) {
@@ -20,6 +24,76 @@ func TestBoundedSortMatchesStablePrefix(t *testing.T) {
 		if err != nil || !slices.EqualFunc(got, full[:limit], func(a, b MultiHit) bool { return a.Id == b.Id }) {
 			t.Fatalf("limit %d: sort returned a different prefix or error %v", limit, err)
 		}
+	}
+}
+
+func TestTopScoresMatchStablePrefixAndCountAllHits(t *testing.T) {
+	hits := make([]MultiHit, 64)
+	for i := range hits {
+		hits[i] = MultiHit{Id: strconv.Itoa(i), Score: float64((i * 127) % 13)}
+	}
+	want := slices.Clone(hits)
+	slices.SortStableFunc(want, func(a, b MultiHit) int {
+		return int(b.Score - a.Score)
+	})
+	for _, limit := range []int{1, 6, 19, 80} {
+		top := NewTopScores(limit)
+		for _, hit := range hits {
+			top.Add(hit)
+		}
+		got, total := top.Results()
+		if total != len(hits) || !slices.EqualFunc(got, want[:min(limit, len(hits))], func(a, b MultiHit) bool { return a.Id == b.Id }) {
+			t.Fatalf("limit %d: wrong total or unstable score order", limit)
+		}
+	}
+}
+
+func TestNumericSortColumnsMatchGeneralValues(t *testing.T) {
+	idx := model.NewIndex("numbers")
+	idx.Mappings["properties"] = map[string]any{
+		"value": map[string]any{"type": "double"}, "stamp": map[string]any{"type": "date"},
+	}
+	idx.DocValues = make(map[string]map[string][]any)
+	hits := make([]MultiHit, 600)
+	for i := range hits {
+		id := strconv.Itoa(i)
+		idx.Order = append(idx.Order, id)
+		vals := map[string][]any{"stamp": {int64(i % 7)}, "value": {float64(i%3) + 0.25}}
+		switch i % 5 {
+		case 0:
+			delete(vals, "stamp")
+		case 1:
+			vals["value"] = append(vals["value"], 6.5)
+		}
+		idx.DocValues[id] = vals
+		hits[i] = MultiHit{Idx: idx, Id: id, DocOrdinal: i + 1}
+	}
+	specs := []SortSpec{{Field: "stamp", Desc: true}, {Field: "value"}}
+	prepared := slices.Clone(specs)
+	after := []any{"1970-01-01T00:00:00.003Z", 1.25}
+	PrepareNumericSortColumns(idx, prepared, after, len(hits))
+	for _, sp := range prepared {
+		if sp.numeric == nil {
+			t.Fatalf("column for %s wasn't prepared", sp.Field)
+		}
+	}
+	for _, hit := range hits {
+		if IsAfter(hit, specs, after) != IsAfter(hit, prepared, after) {
+			t.Fatalf("search_after differs for document %s", hit.Id)
+		}
+		for i, sp := range specs {
+			if a, b := SortOutputValue(hit, sp), SortOutputValue(hit, prepared[i]); !reflect.DeepEqual(a, b) {
+				t.Fatalf("%s for %s: got %v, want %v", sp.Field, hit.Id, b, a)
+			}
+		}
+	}
+	got, err := SortHits(slices.Clone(hits), prepared, []*model.Index{idx}, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := SortHits(slices.Clone(hits), specs, []*model.Index{idx}, 30)
+	if err != nil || !slices.EqualFunc(got, want, func(a, b MultiHit) bool { return a.Id == b.Id }) {
+		t.Fatalf("bounded sort with columns returned a different page or error %v", err)
 	}
 }
 

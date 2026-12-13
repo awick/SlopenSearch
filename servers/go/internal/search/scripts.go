@@ -225,6 +225,7 @@ type CompiledScript struct {
 	Ex              *expressions.Script
 	linked          map[*model.Index]*expressions.Linked
 	usesRandomScore bool
+	scoreParams     *painless.Map
 }
 
 // PrepareScript parses, resolves and compiles a script for a context.
@@ -259,6 +260,9 @@ func prepareSpec(spec *ScriptSpec, ctxName string) (*CompiledScript, *ScriptErro
 		return nil, se, nil
 	}
 	cs.pl = pl
+	if pl.s.HasScoreExpression() {
+		cs.scoreParams = ScriptParams(spec.Params)
+	}
 	cs.usesRandomScore = strings.Contains(spec.Src, "randomScore")
 	return cs, nil, nil
 }
@@ -321,6 +325,10 @@ func (cs *CompiledScript) Run(qc *QueryCtx, o RunOpts) (any, *ScriptError) {
 			return v != 0, nil
 		}
 		return v, nil
+	}
+	if cs.scoreParams != nil && qc != nil && len(o.Vars) == 0 && len(o.Params) == 0 && o.Source == nil && o.PlParams == nil {
+		value, err := cs.pl.s.RunScoreExpression(DocLookup(qc), cs.scoreParams, o.Score)
+		return cs.pl.result(value, err, cs.spec.ErrName())
 	}
 	params := o.PlParams
 	if params == nil {

@@ -347,18 +347,28 @@ pub fn field_def<'a>(mappings: &'a Value, path: &str) -> Option<&'a Value> {
 
 /// Vector stored in a document source under a dotted path.
 pub fn source_vector(doc: &Value, path: &str) -> Option<Vec<f64>> {
+    let mut vector = Vec::new();
+    source_vector_into(doc, path, &mut vector)?;
+    Some(vector)
+}
+
+pub fn source_vector_into(doc: &Value, path: &str, vector: &mut Vec<f64>) -> Option<()> {
     let mut cur = doc;
     for part in path.split('.') {
         cur = cur.get(part)?;
     }
-    cur.as_array()?
-        .iter()
-        .map(|v| match v {
+    let values = cur.as_array()?;
+    vector.clear();
+    vector.reserve(values.len());
+    for value in values {
+        let component = match value {
             Value::Number(n) => n.as_f64(),
             Value::String(s) => s.parse().ok(),
             _ => None,
-        })
-        .collect()
+        }?;
+        vector.push(component);
+    }
+    Some(())
 }
 
 /// Rounds a score to the float precision Lucene scores have, as the shortest

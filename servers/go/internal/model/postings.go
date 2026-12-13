@@ -8,7 +8,7 @@ type Posting struct {
 	Ordinal int
 }
 
-type postingsGeneration struct {
+type searchCacheGeneration struct {
 	values  uint64
 	refresh uint64
 	mapping int64
@@ -16,12 +16,66 @@ type postingsGeneration struct {
 }
 
 type fieldPostingsCache struct {
-	mu         sync.Mutex
-	generation postingsGeneration
-	fields     map[postingsKey]map[string][]Posting
+	mu      sync.Mutex
+	clean   postingsView
+	pending postingsView
+	changes map[string]map[string][]any
+	writes  uint64
 }
 
 type postingsKey struct{ field, variant string }
+
+type postingsView struct {
+	generation searchCacheGeneration
+	fields     map[postingsKey]postingsField
+}
+
+type postingsVisitor func([]any, func(string)) bool
+
+type postingsField struct {
+	terms map[string][]Posting
+	count int
+	visit postingsVisitor
+}
+
+const maxPostings = 4 << 20
+
+func (idx *Index) searchCacheGeneration() searchCacheGeneration {
+	return searchCacheGeneration{idx.DVGen, idx.refreshGen, idx.MappingVersion, idx.NextSeq}
+}
+
+// TrackPostingWrite records the previous values before changing doc values.
+// The caller holds the exclusive index state lock.
+func (idx *Index) TrackPostingWrite(id string) {
+	cache := &idx.postings
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if len(cache.clean.fields) == 0 {
+		return
+	}
+	if cache.changes == nil {
+		cache.changes = make(map[string]map[string][]any)
+	}
+	cache.writes++
+	if _, known := cache.changes[id]; !known {
+		if len(cache.changes) == 16_384 {
+			cache.clean = postingsView{}
+			cache.changes, cache.writes = nil, 0
+			return
+		}
+		cache.changes[id] = idx.DocValues[id]
+	}
+}
+
+// ResetPostings discards the baseline when doc values are rebuilt or existing
+// document positions change. The caller holds the exclusive state lock.
+func (idx *Index) ResetPostings() {
+	cache := &idx.postings
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	cache.clean, cache.pending = postingsView{}, postingsView{}
+	cache.changes, cache.writes = nil, 0
+}
 
 // FieldPostings returns immutable postings for one field of the current view.
 // The caller holds the index state lock and has entered the search view.
@@ -34,26 +88,41 @@ func (idx *Index) FieldPostings(field, variant string, visit func([]any, func(st
 	cache := &idx.postings
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
-	gen := postingsGeneration{idx.DVGen, idx.refreshGen, idx.MappingVersion, idx.NextSeq}
-	if cache.generation != gen || cache.fields == nil {
-		cache.generation = gen
-		cache.fields = make(map[postingsKey]map[string][]Posting)
+	gen := idx.searchCacheGeneration()
+	view := &cache.clean
+	if idx.HasStale() || len(idx.Pending) != 0 {
+		view = &cache.pending
+		if view.generation != gen {
+			view.fields = nil
+		}
+	} else {
+		cache.pending = postingsView{}
+		if view.generation != gen {
+			if view.generation.mapping != gen.mapping || gen.values-view.generation.values != cache.writes ||
+				!idx.updatePostings(view, cache.changes) {
+				view.fields = nil
+			}
+			cache.changes, cache.writes = nil, 0
+		}
+	}
+	view.generation = gen
+	if view.fields == nil {
+		view.fields = make(map[postingsKey]postingsField)
 	}
 	key := postingsKey{field, variant}
-	if fieldMap, cached := cache.fields[key]; cached {
-		return fieldMap
+	if entry, cached := view.fields[key]; cached {
+		return entry.terms
 	}
 	// Keep the working set bounded when searches move between many fields.
-	if len(cache.fields) >= 8 {
-		clear(cache.fields)
+	if len(view.fields) >= 8 {
+		clear(view.fields)
 	}
-	fieldMap := idx.buildPostings(field, visit)
-	cache.fields[key] = fieldMap
-	return fieldMap
+	entry := idx.buildPostings(field, visit)
+	view.fields[key] = entry
+	return entry.terms
 }
 
-func (idx *Index) buildPostings(field string, visit func([]any, func(string)) bool) map[string][]Posting {
-	const maxPostings = 4 << 20
+func (idx *Index) buildPostings(field string, visit postingsVisitor) postingsField {
 	fieldMap := make(map[string][]Posting)
 	count := 0
 	for ordinal, id := range idx.Order {
@@ -62,7 +131,7 @@ func (idx *Index) buildPostings(field string, visit func([]any, func(string)) bo
 		}
 		values, indexed := idx.DocValues[id]
 		if !indexed {
-			return nil
+			return postingsField{}
 		}
 		tooLarge := false
 		if !visit(values[field], func(term string) {
@@ -76,8 +145,84 @@ func (idx *Index) buildPostings(field string, visit func([]any, func(string)) bo
 				count++
 			}
 		}) || tooLarge {
-			return nil
+			return postingsField{}
 		}
 	}
-	return fieldMap
+	return postingsField{terms: fieldMap, count: count, visit: visit}
+}
+
+func (idx *Index) updatePostings(view *postingsView, changes map[string]map[string][]any) bool {
+	if len(changes) == 0 || len(view.fields) == 0 {
+		return true
+	}
+	positions := make([]Posting, 0, len(changes))
+	seen := make(map[string]bool, len(changes))
+	for ordinal, id := range idx.Order {
+		if _, changed := changes[id]; changed {
+			if seen[id] {
+				return false
+			}
+			seen[id] = true
+			positions = append(positions, Posting{id, ordinal})
+		}
+	}
+	for key, entry := range view.fields {
+		if entry.terms == nil || !idx.updatePostingField(key.field, &entry, positions, changes) {
+			delete(view.fields, key)
+			continue
+		}
+		view.fields[key] = entry
+	}
+	return true
+}
+
+func (idx *Index) updatePostingField(field string, entry *postingsField, positions []Posting, changes map[string]map[string][]any) bool {
+	affected := make(map[string][]Posting)
+	for id, old := range changes {
+		if _, live := idx.Docs[id]; !live && old == nil {
+			continue
+		}
+		if !entry.visit(old[field], func(term string) { affected[term] = nil }) {
+			return false
+		}
+	}
+	for _, posting := range positions {
+		if _, live := idx.Docs[posting.ID]; !live {
+			continue
+		}
+		dv, found := idx.DocValues[posting.ID]
+		if !found || !entry.visit(dv[field], func(term string) {
+			list := affected[term]
+			if len(list) == 0 || list[len(list)-1].Ordinal != posting.Ordinal {
+				affected[term] = append(list, posting)
+			}
+		}) {
+			return false
+		}
+	}
+	for term, added := range affected {
+		old := entry.terms[term]
+		if len(old) == 0 && len(added) == 0 {
+			continue
+		}
+		updated := make([]Posting, 0, len(old)+len(added))
+		for _, p := range old {
+			if _, changed := changes[p.ID]; changed {
+				continue
+			}
+			for len(added) > 0 && added[0].Ordinal < p.Ordinal {
+				updated = append(updated, added[0])
+				added = added[1:]
+			}
+			updated = append(updated, p)
+		}
+		updated = append(updated, added...)
+		entry.count += len(updated) - len(old)
+		if len(updated) == 0 {
+			delete(entry.terms, term)
+		} else {
+			entry.terms[term] = updated
+		}
+	}
+	return entry.count <= maxPostings
 }

@@ -33,6 +33,11 @@ func convertSortNumeric(v any, numericType string) any {
 }
 
 func searchSortSpecValueRaw(h MultiHit, sp SortSpec) (any, bool, bool) {
+	if sp.numeric != nil {
+		if value, present, handled := sp.numeric.column.Value(h.DocOrdinal - 1); handled {
+			return value, present, !present
+		}
+	}
 	switch sp.Field {
 	case "_score":
 		return h.Score, true, false
@@ -454,6 +459,21 @@ func IsAfter(h MultiHit, specs []SortSpec, after []any) bool {
 }
 
 func compareSearchAfterValue(h MultiHit, sp SortSpec, av, bv any) int {
+	if sp.numeric != nil {
+		if !sp.numeric.date {
+			return compareSortValues(av, bv)
+		}
+		if av, ok := av.(int64); ok && sp.numeric.hasDateAfter {
+			switch {
+			case av < sp.numeric.dateAfter:
+				return -1
+			case av > sp.numeric.dateAfter:
+				return 1
+			default:
+				return 0
+			}
+		}
+	}
 	def, _ := mapping.FieldDef(h.Idx, sp.Field)
 	ft, _ := def["type"].(string)
 	if ft == "date" || ft == "date_nanos" {

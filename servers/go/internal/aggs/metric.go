@@ -1,7 +1,6 @@
 package aggs
 
 import (
-	"encoding/json"
 	"fmt"
 	"math"
 	"slopensearch/internal/javafmt"
@@ -476,47 +475,6 @@ func weightedAvgAgg(spec map[string]any, docs []map[string]any, idx *model.Index
 		out = append(out, ojson.KV{"value_as_string", fmtMetricNumber(val, format)})
 	}
 	return out, nil
-}
-
-func cardinalityAgg(spec map[string]any, docs []map[string]any, idx *model.Index, pathPrefix string) (any, *apierr.Error) {
-	field, _ := jsonv.ToString(spec["field"])
-	if field == "" {
-		if script, ok := spec["script"]; ok {
-			seen := map[string]bool{}
-			for _, v := range scriptNumericValues(docs, idx, script, "", pathPrefix) {
-				seen[jsonv.FormatNumber(v)] = true
-			}
-			return map[string]any{"value": len(seen)}, nil
-		}
-	}
-	missing, hasMissing := metricMissingValue(spec)
-	seen := map[string]bool{}
-	for _, d := range docs {
-		v, ok := aggFieldValue(d, field, pathPrefix)
-		if !ok {
-			if hasMissing {
-				seen[fmt.Sprintf("%v", missing)] = true
-			}
-			continue
-		}
-		vals := search.DocStrings(v)
-		if len(vals) == 0 {
-			if hasMissing {
-				seen[fmt.Sprintf("%v", missing)] = true
-			} else if m, ok := v.(map[string]any); ok {
-				b, _ := json.Marshal(m)
-				vals = []string{string(b)}
-			}
-		}
-		for _, s := range vals {
-			seen[s] = true
-		}
-	}
-	n := len(seen)
-	if pt, ok := jsonv.ToFloat(spec["precision_threshold"]); ok && pt > 0 && float64(n) > 1000 && float64(n) > pt {
-		n = n - int(math.Max(1, float64(n)/100))
-	}
-	return map[string]any{"value": n}, nil
 }
 
 func medianAbsoluteDeviation(spec map[string]any, docs []map[string]any, idx *model.Index, pathPrefix string) (any, *apierr.Error) {

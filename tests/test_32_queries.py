@@ -1892,6 +1892,25 @@ def test_geo_distance_across_dateline(client, geo):
     assert _q(client, geo, q) == {"fiji", "samoa"}
 
 
+def test_geo_prefilter_dateline_pole_and_multivalued_points(client):
+    docs = [
+        ("west", {"loc": [-179.7, 0.0]}),
+        ("east", {"loc": [179.7, 0.0]}),
+        ("different_points", {"loc": [[0.0, 0.0], [179.7, 20.0]]}),
+        ("across_pole", {"loc": [180.0, 89.5]}),
+    ]
+    name = _create(client, GEO_MAPPING, docs)
+    try:
+        box = {"top": 1, "left": 179, "bottom": -1, "right": -179}
+        assert _q(client, name, {"geo_bounding_box": {"loc": box}}) == {"west", "east"}
+        radius = {"distance": "100km", "loc": [180.0, 0.0]}
+        assert _q(client, name, {"geo_distance": radius}) == {"west", "east"}
+        radius = {"distance": "150km", "loc": [0.0, 89.5]}
+        assert _q(client, name, {"geo_distance": radius}) == {"across_pole"}
+    finally:
+        _drop(client, name)
+
+
 def test_geo_distance_score_constant(client, geo):
     res = _s(client, geo, {"geo_distance": {"distance": "400km", "loc": PARIS, "boost": 2}})
     assert set(_scores(res).values()) == {2.0}

@@ -765,12 +765,11 @@ pub fn handle_index_doc(store: &mut Store, req: &Req, name: &str, id: &str, op_t
     idx.versions.insert(doc_id.clone(), planned_version);
     idx.seq_nos.insert(doc_id.clone(), seq);
     idx.docs.insert(doc_id.clone(), Value::Object(body.clone()));
-    let raw_store = if !pipeline_applied && !req.body.is_empty() && !crate::mapping::knn_index::index_knn(idx) {
-        req.body.clone()
+    if !pipeline_applied && !req.body.is_empty() && !crate::mapping::knn_index::index_knn(idx) {
+        idx.retain_raw_source(&doc_id, &req.body);
     } else {
-        serde_json::to_vec(&Value::Object(body.clone())).unwrap_or_default()
-    };
-    idx.raw_sources.insert(doc_id.clone(), raw_store.into());
+        idx.clear_raw_source(&doc_id);
+    }
     idx.index_total += 1;
     let mut routing = if !pipeline_routing.is_empty() {
         pipeline_routing
@@ -976,13 +975,7 @@ fn get_doc_at(store: &mut Store, req: &Req, name: &str, id: &str) -> Response {
     if !realtime && idx.pending.contains(id) {
         return missing();
     }
-    let mut doc = match idx.docs.get(id) {
-        Some(d) => d.clone(),
-        None => return missing(),
-    };
-    if let Some(m) = doc.as_object_mut() {
-        m.remove("_ignored");
-    }
+    let Some(stored_doc) = idx.docs.get(id) else { return missing() };
     let version = idx.versions.get(id).copied().unwrap_or(1);
     if let Some(v) = req.param("version") {
         let want: i64 = v.parse().unwrap_or(-1);
@@ -996,6 +989,41 @@ fn get_doc_at(store: &mut Store, req: &Req, name: &str, id: &str) -> Response {
                 409,
             ));
         }
+    }
+    let has_filter = req.param("_source").is_some()
+        || req.param("_source_includes").is_some()
+        || req.param("_source_excludes").is_some()
+        || crate::search::source::mapping_source_spec(idx).is_some();
+    let stored_spec = req.param("stored_fields").unwrap_or("");
+    let has_routing = idx.routing.get(id).map(|r| !r.is_empty()).unwrap_or(false);
+    if !has_filter
+        && !has_routing
+        && stored_spec.is_empty()
+        && source_enabled(idx)
+        && !idx.doc_ignored.contains_key(id)
+    {
+        let prefix = format!(
+            "{{\"_index\":{},\"_id\":{},\"_version\":{},\"_seq_no\":{},\"_primary_term\":1,\"found\":true,\"_source\":",
+            serde_json::to_string(&idx.name).unwrap_or_else(|_| "\"\"".to_string()),
+            serde_json::to_string(id).unwrap_or_else(|_| "\"\"".to_string()),
+            version,
+            idx.seq_nos.get(id).copied().unwrap_or(0)
+        );
+        let mut body = prefix.into_bytes();
+        let raw_at = body.len();
+        if let Some(raw) = idx.raw_sources.get(id) {
+            body.extend_from_slice(raw);
+        } else {
+            serde_json::to_writer(&mut body, stored_doc).expect("serializing a stored JSON document to memory");
+        }
+        body.push(b'}');
+        let mut resp = raw_json_response(200, body);
+        resp.headers_mut().insert("x-raw-source-at", raw_at.into());
+        return resp;
+    }
+    let mut doc = stored_doc.clone();
+    if let Some(m) = doc.as_object_mut() {
+        m.remove("_ignored");
     }
     let mut resp = Map::new();
     resp.insert("_index".to_string(), json!(idx.name));
@@ -1012,7 +1040,6 @@ fn get_doc_at(store: &mut Store, req: &Req, name: &str, id: &str) -> Response {
             json!(sorted.iter().map(|f| json!(f)).collect::<Vec<_>>()),
         );
     }
-    let stored_spec = req.param("stored_fields").unwrap_or("");
     let req_filter = req.param("_source").is_some()
         || req.param("_source_includes").is_some()
         || req.param("_source_excludes").is_some();
@@ -1038,34 +1065,6 @@ fn get_doc_at(store: &mut Store, req: &Req, name: &str, id: &str) -> Response {
         }
     } else if source_explicit {
         // no fields
-    }
-    let has_filter = req.param("_source").is_some()
-        || req.param("_source_includes").is_some()
-        || req.param("_source_excludes").is_some()
-        || crate::search::source::mapping_source_spec(idx).is_some();
-    let has_routing = idx.routing.get(id).map(|r| !r.is_empty()).unwrap_or(false);
-    if !has_filter
-        && !has_routing
-        && stored_spec.is_empty()
-        && source_enabled(idx)
-        && !idx.doc_ignored.contains_key(id)
-    {
-        if let Some(raw) = idx.raw_sources.get(id) {
-            let prefix = format!(
-                "{{\"_index\":{},\"_id\":{},\"_version\":{},\"_seq_no\":{},\"_primary_term\":1,\"found\":true,\"_source\":",
-                serde_json::to_string(&idx.name).unwrap_or_else(|_| "\"\"".to_string()),
-                serde_json::to_string(id).unwrap_or_else(|_| "\"\"".to_string()),
-                version,
-                idx.seq_nos.get(id).copied().unwrap_or(0)
-            );
-            let mut body = prefix.into_bytes();
-            let raw_at = body.len();
-            body.extend_from_slice(raw);
-            body.push(b'}');
-            let mut resp = raw_json_response(200, body);
-            resp.headers_mut().insert("x-raw-source-at", raw_at.into());
-            return resp;
-        }
     }
     if let Some(r) = idx.routing.get(id) {
         if !r.is_empty() {
@@ -1120,9 +1119,11 @@ fn get_source_at(store: &mut Store, req: &Req, name: &str, id: &str) -> Response
                 || req.param("_source_includes").is_some()
                 || req.param("_source_excludes").is_some();
             if !explicit {
-                if let Some(raw) = idx.raw_sources.get(id) {
-                    return raw_json_response(200, raw.to_vec());
-                }
+                let raw = idx.raw_sources.get(id).map_or_else(
+                    || serde_json::to_vec(d).expect("serializing a stored JSON document to memory"),
+                    |bytes| bytes.to_vec(),
+                );
+                return raw_json_response(200, raw);
             }
             match get_source_spec(req) {
                 Some(spec) => {
@@ -1667,7 +1668,7 @@ pub fn handle_update_doc(store: &mut Store, req: &Req, name: &str, id: &str) -> 
             idx.seq_nos.insert(id.to_string(), new_seq);
             idx.index_total += 1;
             idx.docs.insert(id.to_string(), Value::Object(cur.clone()));
-            idx.raw_sources.insert(id.to_string(), serde_json::to_vec(&Value::Object(cur.clone())).unwrap_or_default().into());
+            idx.clear_raw_source(id);
             if req.bool_param("refresh") || req.param("refresh") == Some("wait_for") {
                 crate::model::visibility::refresh(idx);
             } else {
@@ -1712,7 +1713,7 @@ pub fn handle_update_doc(store: &mut Store, req: &Req, name: &str, id: &str) -> 
         idx.seq_nos.insert(id.to_string(), seq);
         idx.index_total += 1;
         idx.docs.insert(id.to_string(), Value::Object(base.clone()));
-        idx.raw_sources.insert(id.to_string(), serde_json::to_vec(&Value::Object(base.clone())).unwrap_or_default().into());
+        idx.clear_raw_source(id);
         if req.bool_param("refresh") || req.param("refresh") == Some("wait_for") {
             crate::model::visibility::refresh(idx);
         } else {
@@ -2837,7 +2838,7 @@ pub fn handle_bulk(store: &mut Store, req: &Req, name: &str) -> Response {
                 idx.seq_nos.insert(doc_id.clone(), seq);
                 idx.index_total += 1;
                 idx.docs.insert(doc_id.clone(), Value::Object(new_doc.clone()));
-                idx.raw_sources.insert(doc_id.clone(), serde_json::to_vec(&Value::Object(new_doc.clone())).unwrap_or_default().into());
+                idx.clear_raw_source(&doc_id);
                 if refresh {
                     idx.pending.remove(&doc_id);
                 } else {
@@ -3126,8 +3127,7 @@ pub fn handle_bulk(store: &mut Store, req: &Req, name: &str) -> Response {
         idx.versions.insert(doc_id.clone(), planned);
         idx.seq_nos.insert(doc_id.clone(), seq);
         let source = Value::Object(source);
-        let raw_source = serde_json::to_vec(&source).unwrap_or_default();
-        idx.raw_sources.insert(doc_id.clone(), raw_source.into());
+        idx.clear_raw_source(&doc_id);
         idx.index_total += 1;
         let mut routing = meta
             .as_ref()
@@ -4097,7 +4097,7 @@ pub(crate) fn update_by_query_one(store: &mut Store, req: &Req, name: &str) -> R
         idx.seq_nos.insert(id.clone(), seq);
         idx.index_total += 1;
         idx.docs.insert(id.clone(), Value::Object(newdoc.clone()));
-        idx.raw_sources.insert(id.clone(), serde_json::to_vec(&Value::Object(newdoc)).unwrap_or_default().into());
+        idx.clear_raw_source(id);
         updated += 1;
     }
     // a refresh follows the writes: none when every hit conflicted

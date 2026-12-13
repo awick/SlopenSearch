@@ -199,6 +199,24 @@ def test_field_sort_page(client, places, body, expected):
     assert h["max_score"] is None
 
 
+def test_field_sort_page_across_indices_with_fetched_fields(client, index_factory):
+    settings = {"number_of_shards": 1, "number_of_replicas": 0}
+    mappings = {"properties": {"n": {"type": "long"}}}
+    names = [index_factory(settings=settings, mappings=mappings) for _ in range(2)]
+    for name, values in zip(names, ((40, 12, 22, 0, 50), (30, 9, 18, 34, 60))):
+        _bulk(client, name, [(v, {"n": v}) for v in values])
+
+    for pagination, want in (({"from": 2}, [12, 18, 22]), ({"search_after": [12]}, [18, 22, 30])):
+        body = {"sort": ["n"], "size": 3, "version": True, "docvalue_fields": ["n"], **pagination}
+        hits, block = _sorted(client, ",".join(names), body)
+        assert hits == [(str(value), [value]) for value in want]
+        assert block["total"] == {"value": 10, "relation": "eq"}
+        assert block["max_score"] is None
+        for hit, value in zip(block["hits"], want):
+            assert hit["_version"] == 1
+            assert hit["fields"] == {"n": [value]}
+
+
 def test_field_sort_follows_writes(client, places):
     body = {"sort": [{"pop": "desc"}], "size": 2}
     assert _sorted(client, places, body)[0] == [("6", [13000000]), ("5", [3600000])]

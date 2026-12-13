@@ -2,6 +2,7 @@ package aggs
 
 import (
 	"reflect"
+	"strconv"
 	"testing"
 
 	"slopensearch/internal/model"
@@ -56,5 +57,52 @@ func TestTermsMetricsMatchGeneralAggregation(t *testing.T) {
 		if err != nil || !reflect.DeepEqual(got[key], want) {
 			t.Fatalf("typed %t: got %v, want %v, %v", typed, got[key], want, err)
 		}
+	}
+}
+
+func TestTermsMetricsWithOrdinalBuckets(t *testing.T) {
+	idx := model.NewIndex("regions")
+	idx.Mappings["properties"] = map[string]any{
+		"region": map[string]any{"type": "keyword", "ignore_above": 3},
+		"value":  map[string]any{"type": "long"},
+	}
+	idx.FieldTypes["region"], idx.FieldTypes["value"] = "keyword", "long"
+	idx.DocValues = make(map[string]map[string][]any)
+	hits := make([]Hit, 600)
+	for i := range hits {
+		id := strconv.Itoa(i)
+		idx.Order = append(idx.Order, id)
+		doc := map[string]any{}
+		idx.Docs[id] = doc
+		values := map[string][]any{"value": {int64(i % 10)}}
+		switch i % 4 {
+		case 0:
+			values["region"] = []any{"AT"}
+		case 1:
+			values["region"] = []any{"AT", "DE"}
+		case 2:
+			values["region"] = []any{"LONG"}
+		}
+		idx.DocValues[id] = values
+		hits[i] = Hit{Idx: idx, ID: id, Doc: doc, Ordinal: i + 1}
+	}
+	agg := map[string]any{"country": map[string]any{
+		"terms": map[string]any{"field": "region", "missing": "AT", "order": map[string]any{"total": "desc"}},
+		"aggs":  map[string]any{"total": map[string]any{"sum": map[string]any{"field": "value"}}},
+	}}
+	plan := prepareTermsMetrics(agg, hits, idx, "", false)
+	if plan == nil || plan.ordinalTerms(idx, 3, true) == nil {
+		t.Fatal("expected keyword ordinals")
+	}
+	got, err := Evaluate(agg, hits, idx, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range hits {
+		hits[i].Ordinal = 0
+	}
+	want, err := Evaluate(agg, hits, idx, "", false)
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("ordinal buckets = %v, want %v, %v", got, want, err)
 	}
 }

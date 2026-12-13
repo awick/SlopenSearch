@@ -3,6 +3,7 @@ package search
 import (
 	"encoding/json"
 	"iter"
+	"math/bits"
 	"slices"
 	"strings"
 
@@ -20,6 +21,9 @@ func CandidateDocs(idx *model.Index, query map[string]any) iter.Seq2[int, string
 		postings, ok = phraseCandidates(idx, query)
 	}
 	if !ok {
+		postings, ok = boolCandidates(idx, query)
+	}
+	if !ok {
 		return slices.All(idx.Order)
 	}
 	return func(yield func(int, string) bool) {
@@ -32,21 +36,48 @@ func CandidateDocs(idx *model.Index, query map[string]any) iter.Seq2[int, string
 }
 
 func keywordCandidates(idx *model.Index, query map[string]any) ([]model.Posting, bool) {
-	if len(query) != 1 {
+	clause, ok := parseKeywordClause(idx, query, false)
+	if !ok {
 		return nil, false
 	}
+	return clause.candidates(idx)
+}
+
+type keywordClause struct {
+	field string
+	terms []string
+}
+
+func parseKeywordClause(idx *model.Index, query map[string]any, allowMatch bool) (keywordClause, bool) {
+	if len(query) != 1 {
+		return keywordClause{}, false
+	}
 	field, terms, ok := inlineKeywordTerms(idx, query)
+	match := false
+	if body := asMap(query["match"]); !ok && allowMatch && len(body) == 1 {
+		f, raw, _ := singleEntry(body)
+		if value, simple := raw.(string); simple {
+			field, terms, ok, match = f, []string{value}, true, true
+		}
+	}
 	if !ok || field == "" || strings.HasPrefix(field, "_") || strings.Contains(field, "#") {
-		return nil, false
+		return keywordClause{}, false
 	}
 	def, _ := mapping.FieldDef(idx, field)
 	if def["type"] != "keyword" || (def["index"] == false && def["doc_values"] == false) {
-		return nil, false
+		return keywordClause{}, false
+	}
+	if match && def["split_queries_on_whitespace"] == true {
+		return keywordClause{}, false
 	}
 	if _, nested := nestedAncestorPath(idx, field); nested {
-		return nil, false
+		return keywordClause{}, false
 	}
-	postings := idx.FieldPostings(field, "keyword", func(values []any, add func(string)) bool {
+	return keywordClause{field, terms}, true
+}
+
+func (clause keywordClause) candidates(idx *model.Index) ([]model.Posting, bool) {
+	postings := idx.FieldPostings(clause.field, "keyword", func(values []any, add func(string)) bool {
 		for _, value := range values {
 			s, ok := value.(string)
 			if !ok {
@@ -59,25 +90,89 @@ func keywordCandidates(idx *model.Index, query map[string]any) ([]model.Posting,
 	if postings == nil {
 		return nil, false
 	}
-	for i, term := range terms {
-		terms[i] = mapping.NormalizeQueryValue(idx, field, term)
+	for i, term := range clause.terms {
+		clause.terms[i] = mapping.NormalizeQueryValue(idx, clause.field, term)
 	}
-	return unionPostings(postings, terms), true
+	return unionPostings(postings, clause.terms, idx.Order), true
 }
 
-func unionPostings(postings map[string][]model.Posting, terms []string) []model.Posting {
+func boolCandidates(idx *model.Index, query map[string]any) ([]model.Posting, bool) {
+	body, _ := query["bool"].(map[string]any)
+	if len(query) != 1 || len(body) == 0 {
+		return nil, false
+	}
+	for key := range body {
+		switch key {
+		case "must", "filter", "should", "must_not", "minimum_should_match", "boost", "adjust_pure_negative", "_name":
+		default:
+			return nil, false
+		}
+	}
+	var required []keywordClause
+	for _, key := range []string{"must", "filter", "should", "must_not"} {
+		for _, raw := range AsQueryList(body[key]) {
+			q, _ := raw.(map[string]any)
+			if all, ok := q["match_all"].(map[string]any); len(q) == 1 && ok && all != nil {
+				continue
+			}
+			clause, safe := parseKeywordClause(idx, q, true)
+			if !safe {
+				// Keep evaluator errors visible for clauses that may fail during
+				// evaluation, including clauses that aren't used for selection.
+				return nil, false
+			}
+			if key == "must" || key == "filter" {
+				required = append(required, clause)
+			}
+		}
+	}
+	var best []model.Posting
+	indexed := false
+	for _, clause := range required {
+		if candidates, ok := clause.candidates(idx); ok && (!indexed || len(candidates) < len(best)) {
+			best, indexed = candidates, true
+			if len(best) == 0 {
+				break
+			}
+		}
+	}
+	return best, indexed
+}
+
+func unionPostings(postings map[string][]model.Posting, terms, order []string) []model.Posting {
 	if len(terms) == 1 {
 		return postings[terms[0]]
 	}
-	seen := make(map[int]bool)
-	seenTerms := make(map[string]bool, len(terms))
-	var candidates []model.Posting
+	seenTerms := make(map[string]struct{}, len(terms))
+	lists := make([][]model.Posting, 0, len(terms))
+	first, last, entries := len(order), 0, 0
 	for _, term := range terms {
-		if seenTerms[term] {
+		list := postings[term]
+		_, seen := seenTerms[term]
+		if seen || len(list) == 0 {
 			continue
 		}
-		seenTerms[term] = true
-		for _, posting := range postings[term] {
+		seenTerms[term] = struct{}{}
+		lists = append(lists, list)
+		first = min(first, list[0].Ordinal)
+		last = max(last, list[len(list)-1].Ordinal)
+		entries += len(list)
+	}
+	switch len(lists) {
+	case 0:
+		return nil
+	case 1:
+		return lists[0]
+	}
+	// A bitmap emits dense unions in document order without a hash table
+	// of ordinals or a sort. Sparse unions avoid scanning a large empty span.
+	if (last-first)/32 <= entries {
+		return densePostingUnion(lists, first, last, order)
+	}
+	seen := make(map[int]bool, entries)
+	candidates := make([]model.Posting, 0, entries)
+	for _, list := range lists {
+		for _, posting := range list {
 			if !seen[posting.Ordinal] {
 				seen[posting.Ordinal] = true
 				candidates = append(candidates, posting)
@@ -85,6 +180,29 @@ func unionPostings(postings map[string][]model.Posting, terms []string) []model.
 		}
 	}
 	slices.SortFunc(candidates, func(a, b model.Posting) int { return a.Ordinal - b.Ordinal })
+	return candidates
+}
+
+func densePostingUnion(lists [][]model.Posting, first, last int, order []string) []model.Posting {
+	words := make([]uint64, (last-first)/64+1)
+	for _, list := range lists {
+		for _, posting := range list {
+			offset := posting.Ordinal - first
+			words[offset/64] |= 1 << (offset % 64)
+		}
+	}
+	count := 0
+	for _, word := range words {
+		count += bits.OnesCount64(word)
+	}
+	candidates := make([]model.Posting, 0, count)
+	for i, word := range words {
+		for word != 0 {
+			ordinal := first + 64*i + bits.TrailingZeros64(word)
+			candidates = append(candidates, model.Posting{ID: order[ordinal], Ordinal: ordinal})
+			word &= word - 1
+		}
+	}
 	return candidates
 }
 
@@ -135,7 +253,7 @@ func TextTermCandidates(idx *model.Index, field string, terms []string) ([]model
 	if postings == nil {
 		return nil, false
 	}
-	return unionPostings(postings, terms), true
+	return unionPostings(postings, terms, idx.Order), true
 }
 
 func textPostings(idx *model.Index, field string) map[string][]model.Posting {

@@ -212,6 +212,10 @@ analyzer results within the request. In a paired warm run on 120,000 documents,
 one `terms` aggregation with all four metrics and buckets ordered by `max`
 went from 1,172.41 to 178.03 ms with identical results after removing `took`.
 
+Dense keyword aggregations with numeric metrics can reuse per-view bucket
+ordinals for single-valued rows. On 1,000,000 documents, median
+`country_agg_uncached` went from 1,886 to 1,434 ms in paired warm requests.
+
 The `country_agg_uncached` reruns used four pinned CPUs and 24 GiB per
 container at both sizes. Each run used two warmups and either ten measured
 requests at 120,000 documents or five at 1,000,000. Peak memory is the sampled
@@ -257,6 +261,29 @@ container working set during query tasks went from 8.58 to 7.05 GiB. Median
 bulk throughput was 14,651 and 13,619 documents/s, respectively. Each build was
 run once, and the first eligible search builds the postings after indexing.
 
+After a small batch of writes, the next refreshed search can update affected
+postings from the previous values. In six paired runs on 1,000,000 documents,
+the first `term` after a bulk request with 34 mixed operations and a refresh
+went from 1,281 to 53.93 ms, with matching responses.
+
+On 1,000,000 documents and five shards, Go now reuses live-document counts
+from the current search view and counts matching term postings by shard.
+In 20 alternating warm requests per build on four pinned CPUs, the scored
+`Pic de Font Blanca` phrase went from 627 to 8.12 ms (p50) and from 662 to
+9.64 ms (p95). With `dfs_query_then_fetch`, p95 went from 148 to 4.93 ms.
+Both modes returned the same hit and score across builds. The single cold
+`query_then_fetch` sample was 3.57 s before and 4.86 s after.
+
+For eligible keyword clauses in a `bool` query, Go uses the smallest postings
+list from `must` or `filter` to select candidates. In a paired run with six
+alternating warm requests per build on 1,000,000 documents, median
+`large_filtered_terms` went from 2,432 to 210 ms with matching responses.
+
+For dense lists, Go combines postings with a bitmap and emits results in
+document order. In a synthetic union over 1,000,000 document ordinals,
+allocated bytes fell from 60.2 MB to 6.9 MB per union. In a separate paired
+Geonames run at the same size, median `large_terms` went from 206 to 200 ms.
+
 ### Go field sorting and aggregation-only searches, 2026-12-12
 
 In paired warm runs on 120,000 documents, bounded stable sorting reduced
@@ -265,6 +292,76 @@ In paired warm runs on 120,000 documents, bounded stable sorting reduced
 collection for `size: 0`, `country_agg_uncached` went from 216.33 to 193.89 ms
 and `numeric-term-cardinality-agg-high` from 320.66 to 296.68 ms. The compared
 responses matched after removing `took`.
+
+For a simple `match_all` on one index, Go counts the refreshed documents and
+collects only the requested page. A paired warm run on 120,000 documents
+measured 67.80 to 0.66 ms for the first page and 65.60 to 1.73 ms with
+`from: 9000` and exact total tracking. Responses matched after removing `took`.
+
+Single-valued numeric and date sort keys can be read from a column for the
+current view. A paired warm run on 120,000 documents measured 161.89 to
+67.90 ms for `desc_sort_geonameid` and 157.65 to 63.41 ms for
+`asc_sort_with_after_population` with matching responses.
+
+Eligible score-sorted searches retain a bounded prefix and count every match.
+In a paired warm run at 120,000 documents, a common `term` with
+`from: 100` took 87.14 and 77.42 ms. The same builds took 315.11 and 325.54 ms
+for `field_value_script_score`. Both compared responses matched.
+
+Go now prepares field-value scoring options once per request and reads a
+numeric column for dense `field_value_factor` searches. Numeric expressions
+avoid temporary slices for single-value reads and small math calls. In a
+paired warm run on 120,000 documents, `field_value_function_score` went from
+177.22 to 93.69 ms and `expression` went from 353.71 to 344.90 ms.
+
+For a read-only Painless scoring expression with supported math calls, Go
+prepares the operands once and reuses the immutable parameters. On 120,000
+documents, `painless_dynamic` went from 596.29 to 411.98 ms and
+`field_value_script_score` went from 292.27 to 215.04 ms in paired warm runs.
+
+### Rust scroll, 2026-12-13
+
+Eligible single-index `match_all` scrolls read the saved view in document
+order. In paired runs on 120,000 documents, 25 pages of 1,000 hits took 292
+and 225 ms respectively. With `_source` disabled the same runs took 87.31
+and 56.96 ms. All compared pages matched after removing `took` and the
+scroll ID.
+
+Eligible Rust field sorts now retain a bounded page when fetching stored or
+mapped fields, and merge bounded pages across indices with the same sort
+types. In paired warm runs with 120,000 documents per index, the median
+went from 128.86 to 5.31 ms for one index with fetched fields and from
+596.43 to 6.96 ms for two indices with `search_after`. Both responses
+matched their baseline apart from `took`.
+
+### Cardinality, 2026-12-13
+
+Rust and Go stream `cardinality` values into a sparse HyperLogLog++ sketch.
+The sketch switches to byte registers as it fills. Dense sketches use 16 KiB
+of register storage by default and at most 256 KiB per aggregation bucket.
+Integer, floating-point and keyword estimates matched OpenSearch 3.9 at eight
+precision thresholds on the same fixture with one and five shards.
+
+### Rust source memory, 2026-12-13
+
+Rust stores one parsed copy of `_source` for bulk writes and serializes it
+when a document read needs the original byte representation. Single-document
+writes retain input bytes when they differ from serialization. On one
+million GeoNames documents in memory, steady RSS after refresh went from
+13.12 to 12.66 GiB (467 MiB lower). Median bulk time went from 285.74 to
+265.20 ms per 5,000 documents. Median `GET _source` stayed at 0.084 ms.
+
+### Exact kNN, 2026-12-13
+
+Rust ranks root kNN queries once per searched index and uses a bounded heap.
+Go reuses prepared rankings for the request. Both reuse a vector buffer and
+use postings for eligible filters. Median latencies below are paired runs
+on the same synthetic 16-dimensional vectors with `k=10`.
+
+| Engine | Documents | Unfiltered before → after | Filtered before → after |
+|---|---:|---:|---:|
+| Rust | 4,500 | 302.55 → 6.05 ms | 224.05 → 1.09 ms |
+| Go | 50,000 | 115.49 → 43.61 ms | 96.54 → 24.36 ms |
 
 ### Native Rust comparison, 2026-12-11
 

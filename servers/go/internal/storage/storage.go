@@ -142,9 +142,18 @@ func Open(dir string, st *model.State, locks Locks, recovered func(*model.Index)
 		return nil, err
 	}
 	go func() {
-		// catches changes made outside a request (background tasks)
+		// catches changes made outside a request (background tasks) and
+		// flushes async-durability translog frames every 5 seconds.
+		ticks := 0
 		for range time.Tick(time.Second) {
 			p.Persist()
+			ticks++
+			if ticks >= 5 {
+				ticks = 0
+				if err := p.Flush(); err != nil {
+					fmt.Fprintln(os.Stderr, "persistence: background flush failed:", err)
+				}
+			}
 		}
 	}()
 	return p, nil
@@ -153,12 +162,34 @@ func Open(dir string, st *model.State, locks Locks, recovered func(*model.Index)
 // Dir is the data directory.
 func (p *Store) Dir() string { return p.dir }
 
+// Flush ensures every frame written to the journal so far is synced to disk.
+func (p *Store) Flush() error {
+	return p.syncTo(p.written.Load())
+}
+
+func globalAsyncDurability() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("SLOP_TRANSLOG_DURABILITY")), "async")
+}
+
+func indexAsyncDurability(idx *model.Index) bool {
+	if idx == nil || idx.Settings == nil {
+		return false
+	}
+	v, ok := idx.Settings["index.translog.durability"]
+	if !ok {
+		return false
+	}
+	s, ok := v.(string)
+	return ok && strings.EqualFold(strings.TrimSpace(s), "async")
+}
+
 // Persist appends the changes since the last call to the journal and returns
 // once they are durable. It takes the state locks itself.
 func (p *Store) Persist() {
 	s := p.st
 	p.mu.Lock()
 	var buf pbuf
+	syncNeeded := false
 	// pipelines and scripts have their own locks
 	p.locks.Ingest.RLock()
 	pipes := encodeNamedMaps(s.IngestPipelines)
@@ -167,6 +198,7 @@ func (p *Store) Persist() {
 		buf.byte(recPipelines)
 		buf.bytes(pipes)
 		p.pipelines = pipes
+		syncNeeded = true
 	}
 	p.locks.Scripts.RLock()
 	scripts := encodeNamedMaps(s.Scripts)
@@ -175,9 +207,12 @@ func (p *Store) Persist() {
 		buf.byte(recScripts)
 		buf.bytes(scripts)
 		p.scripts = scripts
+		syncNeeded = true
 	}
 	p.locks.State.Lock()
-	p.diffLocked(&buf)
+	if p.diffLocked(&buf) {
+		syncNeeded = true
+	}
 	if len(buf.b) > 0 {
 		if err := p.appendFrame(buf.b); err != nil {
 			fmt.Fprintln(os.Stderr, "persistence: journal write failed:", err)
@@ -192,8 +227,10 @@ func (p *Store) Persist() {
 	p.locks.State.Unlock()
 	p.mu.Unlock()
 	// other requests proceed while this one waits for its frame to be durable
-	if err := p.syncTo(target); err != nil {
-		fmt.Fprintln(os.Stderr, "persistence: journal sync failed:", err)
+	if syncNeeded && !globalAsyncDurability() {
+		if err := p.syncTo(target); err != nil {
+			fmt.Fprintln(os.Stderr, "persistence: journal sync failed:", err)
+		}
 	}
 }
 
@@ -219,20 +256,25 @@ func (p *Store) syncTo(target int64) error {
 }
 
 // diffLocked appends the records that bring the stored state up to date with
-// the in-memory state. Caller holds the state lock and p.mu.
-func (p *Store) diffLocked(buf *pbuf) {
+// the in-memory state. Returns true if any synchronous-durability change was
+// recorded (false if only async-durability indices changed). Caller holds the
+// state lock and p.mu.
+func (p *Store) diffLocked(buf *pbuf) bool {
+	syncNeeded := false
 	s := p.st
 	g := encodeGlobal(s)
 	if !bytes.Equal(g, p.global) {
 		buf.byte(recGlobal)
 		buf.bytes(g)
 		p.global = g
+		syncNeeded = true
 	}
 	for name := range p.indices {
 		if _, ok := s.Indices[name]; !ok {
 			buf.byte(recIndexDrop)
 			buf.str(name)
 			delete(p.indices, name)
+			syncNeeded = true
 		}
 	}
 	names := make([]string, 0, len(s.Indices))
@@ -243,6 +285,7 @@ func (p *Store) diffLocked(buf *pbuf) {
 	for _, name := range names {
 		idx := s.Indices[name]
 		st := p.indices[name]
+		beforeLen := len(buf.b)
 		if st == nil || st.ptr != idx {
 			st = &idxPersistState{ptr: idx, docs: map[string]docFP{}}
 			p.indices[name] = st
@@ -258,6 +301,9 @@ func (p *Store) diffLocked(buf *pbuf) {
 		}
 		sum := summarize(idx)
 		if sum == st.sum && st.meta != nil && len(st.docs) == len(idx.Docs) {
+			if len(buf.b) > beforeLen && !indexAsyncDurability(idx) {
+				syncNeeded = true
+			}
 			continue
 		}
 		st.sum = sum
@@ -283,7 +329,11 @@ func (p *Store) diffLocked(buf *pbuf) {
 			}
 		}
 		p.diffOrder(buf, name, st, idx.Order)
+		if len(buf.b) > beforeLen && !indexAsyncDurability(idx) {
+			syncNeeded = true
+		}
 	}
+	return syncNeeded
 }
 
 func (p *Store) diffOrder(buf *pbuf, name string, st *idxPersistState, order []string) {

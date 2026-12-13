@@ -820,10 +820,13 @@ def test_cardinality_high_precision_threshold_exact(client, big_idx):
     assert _one(client, big_idx, {"cardinality": {"field": "s", "precision_threshold": 40000}}) == {"value": 1500}
 
 
-def test_cardinality_low_precision_threshold_is_approximate(client, big_idx):
-    v = _one(client, big_idx, {"cardinality": {"field": "n", "precision_threshold": 100}})["value"]
-    assert v != 2000
-    assert abs(v - 2000) < 100
+@pytest.mark.parametrize(
+    "precision,expected", [(0, (3065, 1322)), (20, (2163, 1289)), (100, (2011, 1473)), (3000, (2000, 1500))]
+)
+def test_cardinality_sketch_agrees_with_opensearch(client, big_idx, precision, expected):
+    aggs = {field: {"cardinality": {"field": field, "precision_threshold": precision}} for field in ("n", "s")}
+    res = _aggs(client, big_idx, aggs)
+    assert (res["n"]["value"], res["s"]["value"]) == expected
 
 
 # ===========================================================================

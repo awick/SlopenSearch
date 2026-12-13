@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"math/rand/v2"
 	"os"
 	"strconv"
 	"strings"
@@ -48,13 +49,8 @@ func NewServer() *Server {
 
 func (s *Server) bumpState() { s.StateVersion++ }
 
-var randState uint64 = 88172645463325252
-
 func simpleRand() uint64 {
-	randState ^= randState << 13
-	randState ^= randState >> 7
-	randState ^= randState << 17
-	return randState
+	return rand.Uint64()
 }
 
 func stringifyScalar(v any) any {

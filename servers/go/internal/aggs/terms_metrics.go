@@ -1,6 +1,8 @@
 package aggs
 
 import (
+	"encoding/json"
+	"strconv"
 	"strings"
 
 	"slopensearch/internal/analysis"
@@ -241,14 +243,51 @@ func addProjectedValues(result *projectedMetricValue, kind string, raw any) bool
 	}
 }
 
-func (p *termsMetricsPlan) collect(idx *model.Index, ignoreAbove int, limited bool, missingTerm any, hasMissingTerm bool,
+func (p *termsMetricsPlan) ordinalTerms(idx *model.Index, ignoreAbove int, limited bool) *model.TermOrdinalColumn {
+	if len(p.hits) < max(512, len(idx.Order)/4) || p.hits[0].Ordinal == 0 {
+		return nil
+	}
+	settings, err := json.Marshal(idx.Settings)
+	if err != nil {
+		return nil
+	}
+	variant := strconv.FormatBool(limited) + "\x00" + strconv.Itoa(ignoreAbove) + "\x00" + string(settings)
+	analysisIndex := mapping.AnalysisIndex(idx)
+	values := make(map[string][]any)
+	return idx.TermOrdinals(p.termRoot+"\x00"+p.termChild, variant, func(doc map[string]any, dv map[string][]any) (string, bool, bool) {
+		raw, present := p.termValue(doc, dv, analysisIndex, values)
+		if !present {
+			return "", false, true
+		}
+		var value string
+		count, allStrings := 0, true
+		visitProjectedTerms(raw, ignoreAbove, limited, func(item any) {
+			if text, ok := item.(string); ok {
+				value = text
+			} else {
+				allStrings = false
+			}
+			count++
+		})
+		return value, count > 0, allStrings && count <= 1
+	})
+}
+
+func (p *termsMetricsPlan) collect(idx *model.Index, ignoreAbove int, limited bool, missingTerm any, hasMissingTerm, useOrdinals bool,
 	add func(any, map[string]any, bool) *termBucket) {
 	analysisIndex := mapping.AnalysisIndex(idx)
 	cache := make(map[string][]any)
 	rawMetrics := make([]any, len(p.metrics))
+	var column *model.TermOrdinalColumn
+	var ordinalBuckets []*termBucket
+	if useOrdinals {
+		column = p.ordinalTerms(idx, ignoreAbove, limited)
+		if column != nil {
+			ordinalBuckets = make([]*termBucket, column.NumTerms())
+		}
+	}
 	for _, hit := range p.hits {
 		dv := idx.DocValues[hit.ID]
-		rawTerm, present := p.termValue(hit.Doc, dv, analysisIndex, cache)
 		for i, metric := range p.metrics {
 			rawMetrics[i], _ = rootAggValue(hit.Doc, dv, metric.field)
 		}
@@ -266,6 +305,26 @@ func (p *termsMetricsPlan) collect(idx *model.Index, ignoreAbove int, limited bo
 				}
 			}
 		}
+		if column != nil {
+			if ordinal, ok := column.Ordinal(hit.Ordinal - 1); ok {
+				if ordinal == 0 {
+					if hasMissingTerm {
+						accumulate(add(missingTerm, nil, true))
+					}
+				} else {
+					bucket := ordinalBuckets[ordinal]
+					if bucket == nil {
+						bucket = add(column.Term(ordinal), nil, false)
+						ordinalBuckets[ordinal] = bucket
+					} else {
+						bucket.count++
+					}
+					accumulate(bucket)
+				}
+				continue
+			}
+		}
+		rawTerm, present := p.termValue(hit.Doc, dv, analysisIndex, cache)
 		if present && visitProjectedTerms(rawTerm, ignoreAbove, limited, func(v any) {
 			accumulate(add(v, nil, false))
 		}) {

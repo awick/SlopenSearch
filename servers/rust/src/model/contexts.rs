@@ -28,4 +28,6 @@ pub struct ScrollState {
     pub raw_body: Vec<u8>,
     /// The hits of the following pages, searched together (see `http::scroll_pages`).
     pub window: Option<crate::http::scroll_pages::Window>,
+    /// Direct continuation for a match-all search in snapshot order.
+    pub linear: Option<crate::http::scroll_pages::LinearScroll>,
 }

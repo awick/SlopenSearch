@@ -694,6 +694,7 @@ fn start(shared: &Shared, req: &Req, segs: &[String], kind: Kind) -> Response {
                 .collect(),
             headers: req.headers.clone(),
             body: req.body.clone(),
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         },
         body,
         batch_size,
@@ -730,6 +731,7 @@ fn sub_req(base: &Req, path: String, body: &Map<String, Value>, drop_slices: boo
             .collect(),
         headers: base.headers.clone(),
         body: serde_json::to_vec(&Value::Object(body.clone())).unwrap_or_default(),
+        cancel: base.cancel.clone(),
     }
 }
 

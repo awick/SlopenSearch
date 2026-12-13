@@ -28,7 +28,7 @@ struct Stale {
     doc: Option<Arc<Value>>,
     dv: Option<Arc<Map<String, Value>>>,
     ignored: Option<Vec<String>>,
-    raw: Option<Arc<Vec<u8>>>,
+    raw: Option<Arc<[u8]>>,
     version: Option<i64>,
     seq: Option<i64>,
     routing: Option<String>,
@@ -52,6 +52,12 @@ pub struct SearcherState {
     cache: RequestCache,
     /// When the oldest unrefreshed write was first seen (see [`scheduled_refresh`]).
     pending_since: Option<std::time::Instant>,
+}
+
+impl SearcherState {
+    pub fn has_stale_documents(&self) -> bool {
+        !self.stale.is_empty()
+    }
 }
 
 /// `index.refresh_interval` in milliseconds; `None` when periodic refreshes are off.
@@ -162,7 +168,9 @@ fn swap_doc(idx: &mut Index, id: &str, st: &mut Stale) {
     idx.docs.swap(id, &mut st.doc);
     idx.doc_values.swap(id, &mut st.dv);
     swap_slot(&mut idx.doc_ignored, id, &mut st.ignored);
-    swap_slot(&mut idx.raw_sources, id, &mut st.raw);
+    if st.raw.is_some() || idx.raw_sources.contains_key(id) {
+        swap_slot(&mut idx.raw_sources, id, &mut st.raw);
+    }
     swap_slot(&mut idx.versions, id, &mut st.version);
     swap_slot(&mut idx.seq_nos, id, &mut st.seq);
     swap_slot(&mut idx.routing, id, &mut st.routing);

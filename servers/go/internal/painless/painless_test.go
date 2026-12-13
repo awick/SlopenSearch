@@ -1,6 +1,43 @@
 package painless
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+)
+
+func TestPreparedScoreExpressionMatchesInterpreter(t *testing.T) {
+	doc := &DocMap{Get: func(field string, off int) (any, *RuntimeError) {
+		value := &DocValues{Kind: "Longs", Field: field}
+		if field == "n" {
+			value.Values = []any{int64(9)}
+		}
+		return value, nil
+	}}
+	params := NewMap(Hash)
+	params.Put("scale", 2.5)
+	params.Put("zero", int32(0))
+	bindings := Bindings{Vars: map[string]any{"doc": doc, "params": params, "_score": 1.25}}
+	for _, source := range []string{
+		"Math.log10(doc['n'].value * params.scale + 2)",
+		"return (int)doc['n'].value / 2 - _score;",
+		"Math.sqrt(doc['missing'].value)",
+		"1 / params.zero",
+	} {
+		script, err := Compile(source, "score")
+		if err != nil || !script.HasScoreExpression() {
+			t.Fatalf("expected a prepared score for %q: %v", source, err)
+		}
+		want, wantErr := script.Run(bindings)
+		got, gotErr := script.RunScoreExpression(doc, params, 1.25)
+		if !reflect.DeepEqual(got, want) || !reflect.DeepEqual(gotErr, wantErr) {
+			t.Fatalf("%q: got %v, %v, want %v, %v", source, got, gotErr, want, wantErr)
+		}
+	}
+	script, err := Compile("params.scale = 3; return params.scale", "score")
+	if err != nil || script.HasScoreExpression() {
+		t.Fatalf("mutating script must keep separate params per execution: %v", err)
+	}
+}
 
 // Expected values are the "result" strings OpenSearch 3.9 returns from
 // _scripts/painless/_execute (painless_test context) for the same sources, taken
