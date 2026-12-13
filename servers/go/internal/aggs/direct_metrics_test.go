@@ -58,6 +58,8 @@ func TestDirectMetricsMatchGeneral(t *testing.T) {
 		"pct":   map[string]any{"percentiles": map[string]any{"field": "pop", "percents": []any{50, 95}, "missing": 1}},
 		"pcth":  map[string]any{"percentiles": map[string]any{"field": "pop", "hdr": map[string]any{"number_of_significant_value_digits": 3}, "keyed": false}},
 		"ranks": map[string]any{"percentile_ranks": map[string]any{"field": "rate", "values": []any{1.0, 5.0}, "missing": 0.0}},
+		"hist":  map[string]any{"histogram": map[string]any{"field": "pop", "interval": 100, "missing": 0}},
+		"rng":   map[string]any{"range": map[string]any{"field": "pop", "ranges": []any{map[string]any{"to": 50}, map[string]any{"from": 50, "to": 500}, map[string]any{"from": 500}}}},
 	}
 	if !canDirectMetrics(aggsSpec, hits, idx, "") {
 		t.Fatal("expected canDirectMetrics to be true")

@@ -288,3 +288,49 @@ func BenchmarkSearchAfterPopulationGeonames(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkGeonamesQueries(b *testing.B) {
+	s := NewServer()
+	s.SetMemoryLimit(0, true)
+	setupGeonamesIndex(b, s)
+	for i := 0; i < 20; i++ {
+		payload := buildGeonamesBulkPayload(500, i*500+1)
+		req := httptest.NewRequest(http.MethodPost, "/_bulk", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/x-ndjson")
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			b.Fatalf("bulk failed: %d", rec.Code)
+		}
+	}
+	s.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/geonames/_refresh", nil))
+
+	cases := []struct {
+		name  string
+		query string
+	}{
+		{"term_keyword", `{"size":10,"query":{"term":{"country_code":"US"}}}`},
+		{"phrase", `{"size":10,"query":{"match_phrase":{"name":"City 5000"}}}`},
+		{"range_pop", `{"size":10,"query":{"range":{"population":{"gte":500000,"lte":600000}}}}`},
+		{"geo_dist", `{"size":10,"query":{"geo_distance":{"distance":"50km","location":{"lat":36.0,"lon":-109.0}}}}`},
+		{"field_value_func", `{"size":10,"query":{"function_score":{"query":{"match_all":{}},"field_value_factor":{"field":"population","modifier":"log1p","missing":1}}}}`},
+		{"histogram_agg", `{"size":0,"aggs":{"pop_hist":{"histogram":{"field":"population","interval":100000}}}}`},
+		{"range_agg", `{"size":0,"aggs":{"pop_ranges":{"range":{"field":"population","ranges":[{"to":100000},{"from":100000,"to":500000},{"from":500000}]}}}}`},
+	}
+	for _, tc := range cases {
+		q := []byte(tc.query)
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				req := httptest.NewRequest(http.MethodPost, "/geonames/_search?request_cache=false", bytes.NewReader(q))
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				s.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					b.Fatalf("%s failed: %d %s", tc.name, rec.Code, rec.Body.String())
+				}
+			}
+		})
+	}
+}

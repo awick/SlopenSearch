@@ -280,7 +280,7 @@ func evalAggsMode(aggs map[string]any, hits []Hit, idx *model.Index, pathPrefix 
 		if metrics != nil {
 			res, err = termsAgg(name, def["terms"].(map[string]any), nil, idx, pathPrefix, subAggsOf(def), typed, metrics)
 		} else if directMetrics {
-			res, err = evalDirectMetricAgg(def, hits, idx)
+			res, err = evalDirectMetricAgg(name, def, hits, idx)
 		} else {
 			res, err = evalOneAgg(name, def, docs, idx, pathPrefix, typed)
 		}
