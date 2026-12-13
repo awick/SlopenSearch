@@ -681,6 +681,19 @@ func parsePercents(raw any, def []float64) ([]float64, *apierr.Error) {
 }
 
 func percentilesAgg(spec map[string]any, docs []map[string]any, idx *model.Index, pathPrefix string) (any, *apierr.Error) {
+	return percentilesAggStream(spec, idx, pathPrefix, func(visit func(float64)) *apierr.Error {
+		vals, err := metricValues(spec, docs, idx, pathPrefix)
+		if err != nil {
+			return err
+		}
+		for _, v := range vals {
+			visit(v)
+		}
+		return nil
+	})
+}
+
+func percentilesAggStream(spec map[string]any, idx *model.Index, pathPrefix string, stream func(visit func(float64)) *apierr.Error) (any, *apierr.Error) {
 	allowed := map[string]bool{"field": true, "missing": true, "script": true, "percents": true,
 		"keyed": true, "format": true, "tdigest": true, "hdr": true}
 	if err := validateMetricParams("percentiles", spec, allowed); err != nil {
@@ -720,9 +733,25 @@ func percentilesAgg(spec map[string]any, docs []map[string]any, idx *model.Index
 	if err != nil {
 		return nil, err
 	}
-	vals, err := metricValues(spec, docs, idx, pathPrefix)
-	if err != nil {
-		return nil, err
+	var digest *TDigest
+	var hdr *HdrHistogram
+	count := 0
+	if hasHD {
+		hdr = NewHdrHistogram(hdrSigDigits(spec))
+		if err := stream(func(v float64) {
+			hdr.RecordValue(v)
+			count++
+		}); err != nil {
+			return nil, err
+		}
+	} else {
+		digest = NewTDigest(tdigestCompression(spec))
+		if err := stream(func(v float64) {
+			digest.Add(v)
+			count++
+		}); err != nil {
+			return nil, err
+		}
 	}
 	keyed := true
 	if k, ok := spec["keyed"].(bool); ok {
@@ -732,26 +761,11 @@ func percentilesAgg(spec map[string]any, docs []map[string]any, idx *model.Index
 	resolved := resolveField(field, pathPrefix)
 	def, _ := mapping.FieldDef(idx, resolved)
 	ft, _ := def["type"].(string)
-	var digest *TDigest
-	var hdr *HdrHistogram
-	if len(vals) > 0 {
-		if hasHD {
-			hdr = NewHdrHistogram(hdrSigDigits(spec))
-			for _, v := range vals {
-				hdr.RecordValue(v)
-			}
-		} else {
-			digest = NewTDigest(tdigestCompression(spec))
-			for _, v := range vals {
-				digest.Add(v)
-			}
-		}
-	}
 	if keyed {
 		values := ojson.Object{}
 		for _, p := range percents {
 			var v any
-			if len(vals) > 0 {
+			if count > 0 {
 				var q float64
 				if hdr != nil {
 					q = hdr.ValueAtPercentile(p)
@@ -784,7 +798,7 @@ func percentilesAgg(spec map[string]any, docs []map[string]any, idx *model.Index
 	items := []any{}
 	for _, p := range percents {
 		var v any
-		if len(vals) > 0 {
+		if count > 0 {
 			var q float64
 			if hdr != nil {
 				q = hdr.ValueAtPercentile(p)
@@ -799,6 +813,19 @@ func percentilesAgg(spec map[string]any, docs []map[string]any, idx *model.Index
 }
 
 func percentileRanksAgg(spec map[string]any, docs []map[string]any, idx *model.Index, pathPrefix string) (any, *apierr.Error) {
+	return percentileRanksAggStream(spec, idx, pathPrefix, func(visit func(float64)) *apierr.Error {
+		metrics, err := metricValues(spec, docs, idx, pathPrefix)
+		if err != nil {
+			return err
+		}
+		for _, m := range metrics {
+			visit(m)
+		}
+		return nil
+	})
+}
+
+func percentileRanksAggStream(spec map[string]any, idx *model.Index, pathPrefix string, stream func(visit func(float64)) *apierr.Error) (any, *apierr.Error) {
 	allowed := map[string]bool{"field": true, "missing": true, "script": true, "values": true,
 		"keyed": true, "format": true, "tdigest": true, "hdr": true}
 	if err := validateMetricParams("percentile_ranks", spec, allowed); err != nil {
@@ -833,24 +860,25 @@ func percentileRanksAgg(spec map[string]any, docs []map[string]any, idx *model.I
 		}
 	}
 	vals = dedup
-	metrics, err := metricValues(spec, docs, idx, pathPrefix)
-	if err != nil {
-		return nil, err
-	}
 	_, hasHD := spec["hdr"].(map[string]any)
 	var digest *TDigest
 	var hdr *HdrHistogram
-	if len(metrics) > 0 {
-		if hasHD {
-			hdr = NewHdrHistogram(hdrSigDigits(spec))
-			for _, m := range metrics {
-				hdr.RecordValue(m)
-			}
-		} else {
-			digest = NewTDigest(tdigestCompression(spec))
-			for _, m := range metrics {
-				digest.Add(m)
-			}
+	count := 0
+	if hasHD {
+		hdr = NewHdrHistogram(hdrSigDigits(spec))
+		if err := stream(func(m float64) {
+			hdr.RecordValue(m)
+			count++
+		}); err != nil {
+			return nil, err
+		}
+	} else {
+		digest = NewTDigest(tdigestCompression(spec))
+		if err := stream(func(m float64) {
+			digest.Add(m)
+			count++
+		}); err != nil {
+			return nil, err
 		}
 	}
 	keyed := true
@@ -861,7 +889,7 @@ func percentileRanksAgg(spec map[string]any, docs []map[string]any, idx *model.I
 		values := ojson.Object{}
 		for _, v := range vals {
 			var out any
-			if len(metrics) > 0 {
+			if count > 0 {
 				var pct float64
 				if hdr != nil {
 					pct = hdr.PercentileAtOrBelowValue(v)
@@ -877,7 +905,7 @@ func percentileRanksAgg(spec map[string]any, docs []map[string]any, idx *model.I
 	items := []any{}
 	for _, v := range vals {
 		var out any
-		if len(metrics) > 0 {
+		if count > 0 {
 			var pct float64
 			if hdr != nil {
 				pct = hdr.PercentileAtOrBelowValue(v)

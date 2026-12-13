@@ -52,9 +52,12 @@ func TestDirectMetricsMatchGeneral(t *testing.T) {
 		"av":   map[string]any{"avg": map[string]any{"field": "rate", "format": "0.00"}},
 		"st":   map[string]any{"stats": map[string]any{"field": "pop", "missing": 1}},
 		"es":   map[string]any{"extended_stats": map[string]any{"field": "rate", "sigma": 1.5}},
-		"vc1":  map[string]any{"value_count": map[string]any{"field": "pop", "missing": 0}},
-		"vc2":  map[string]any{"value_count": map[string]any{"field": "tag", "missing": "none"}},
-		"card": map[string]any{"cardinality": map[string]any{"field": "pop"}},
+		"vc1":   map[string]any{"value_count": map[string]any{"field": "pop", "missing": 0}},
+		"vc2":   map[string]any{"value_count": map[string]any{"field": "tag", "missing": "none"}},
+		"card":  map[string]any{"cardinality": map[string]any{"field": "pop"}},
+		"pct":   map[string]any{"percentiles": map[string]any{"field": "pop", "percents": []any{50, 95}, "missing": 1}},
+		"pcth":  map[string]any{"percentiles": map[string]any{"field": "pop", "hdr": map[string]any{"number_of_significant_value_digits": 3}, "keyed": false}},
+		"ranks": map[string]any{"percentile_ranks": map[string]any{"field": "rate", "values": []any{1.0, 5.0}, "missing": 0.0}},
 	}
 	if !canDirectMetrics(aggsSpec, hits, idx, "") {
 		t.Fatal("expected canDirectMetrics to be true")

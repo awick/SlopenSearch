@@ -15,7 +15,8 @@ import (
 
 func isDirectMetricKind(kind string) bool {
 	switch kind {
-	case "sum", "min", "max", "avg", "stats", "extended_stats", "value_count", "cardinality":
+	case "sum", "min", "max", "avg", "stats", "extended_stats", "value_count", "cardinality",
+		"percentiles", "percentile_ranks":
 		return true
 	}
 	return false
@@ -172,6 +173,18 @@ func evalDirectMetricAgg(def map[string]any, hits []Hit, idx *model.Index) (any,
 	switch kind {
 	case "cardinality":
 		return cardinalityAggDirect(spec, hits, idx)
+
+	case "percentiles":
+		return percentilesAggStream(spec, idx, "", func(visit func(float64)) *apierr.Error {
+			visitDirectNumericValues(hits, idx, field, spec, visit)
+			return nil
+		})
+
+	case "percentile_ranks":
+		return percentileRanksAggStream(spec, idx, "", func(visit func(float64)) *apierr.Error {
+			visitDirectNumericValues(hits, idx, field, spec, visit)
+			return nil
+		})
 
 	case "value_count":
 		if err := validateMetricParams("value_count", spec, commonMetricParams); err != nil {
