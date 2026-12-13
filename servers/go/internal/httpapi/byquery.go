@@ -256,9 +256,9 @@ func (s *Server) runByQuery(w http.ResponseWriter, r *http.Request, name string,
 			seq := idx.AllocSeqNo()
 			idx.Docs[id] = newDoc
 			s.markWalDoc(idx, id)
-			idx.Versions[id] = idx.CurrentVersion(id) + 1
+			idx.SetVersion(id, idx.CurrentVersion(id)+1, true)
 			idx.SeqNos[id] = seq
-			idx.PrimaryTerms[id] = 1
+			idx.SetPrimaryTerm(id, 1)
 			idx.IndexTotal++
 			if rv == "true" || rv == "wait_for" || !idx.RefreshDisabled() {
 				delete(idx.Pending, id)

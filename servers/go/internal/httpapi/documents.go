@@ -706,10 +706,10 @@ func (s *Server) handleIndexDoc(w http.ResponseWriter, r *http.Request, name, id
 		rawBody = nil
 	}
 	idx.RawDocs[id] = append([]byte(nil), rawBody...)
-	idx.Versions[id] = ver
+	idx.SetVersion(id, ver, true)
 	seq := idx.AllocSeqNo()
 	idx.SeqNos[id] = seq
-	idx.PrimaryTerms[id] = 1
+	idx.SetPrimaryTerm(id, 1)
 	idx.IndexTotal++
 	if routing != "" {
 		idx.Routing[id] = routing
@@ -978,9 +978,9 @@ func (s *Server) handleDeleteDoc(w http.ResponseWriter, r *http.Request, name, i
 	}
 	seq := idx.AllocSeqNo()
 	idx.SeqNos[id] = seq
-	idx.PrimaryTerms[id] = 1
+	idx.SetPrimaryTerm(id, 1)
 	if !exists {
-		idx.Versions[id] = ver
+		idx.SetVersion(id, ver, false)
 		resp := ojson.Object{
 			{"_index", idx.Name}, {"_id", id}, {"_version", ver}, {"result", "not_found"},
 			{"_shards", map[string]any{"total": idx.NumShards(), "successful": idx.NumShards(), "failed": 0}},

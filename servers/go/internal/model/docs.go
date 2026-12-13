@@ -23,6 +23,48 @@ func (idx *Index) CurrentVersion(id string) int64 {
 	return 0
 }
 
+// SetVersion records a document's _version, omitting the default version 1 for
+// live documents so idx.Versions stays empty during initial bulk loads.
+func (idx *Index) SetVersion(id string, ver int64, live bool) {
+	if ver == 1 && live {
+		if len(idx.Versions) > 0 {
+			delete(idx.Versions, id)
+		}
+		return
+	}
+	idx.EnsureDocState()
+	idx.Versions[id] = ver
+}
+
+// PrimaryTerm returns the document's _primary_term (1 by default when present).
+func (idx *Index) PrimaryTerm(id string) int64 {
+	if idx.PrimaryTerms != nil {
+		if t, ok := idx.PrimaryTerms[id]; ok {
+			return t
+		}
+	}
+	if _, ok := idx.Docs[id]; ok {
+		return 1
+	}
+	if _, ok := idx.SeqNos[id]; ok {
+		return 1
+	}
+	return 0
+}
+
+// SetPrimaryTerm records a document's _primary_term, omitting the default term
+// 1 so idx.PrimaryTerms stays empty on single-node indices.
+func (idx *Index) SetPrimaryTerm(id string, term int64) {
+	if term == 1 {
+		if len(idx.PrimaryTerms) > 0 {
+			delete(idx.PrimaryTerms, id)
+		}
+		return
+	}
+	idx.EnsureDocState()
+	idx.PrimaryTerms[id] = term
+}
+
 // RoutingRequired reports _routing.required in the mappings.
 func (idx *Index) RoutingRequired() bool {
 	m, _ := idx.Mappings["_routing"].(map[string]any)

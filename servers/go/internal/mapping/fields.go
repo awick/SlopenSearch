@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unique"
 
 	"slopensearch/internal/analysis"
 	"slopensearch/internal/apierr"
@@ -931,6 +932,7 @@ func (c *ParseContext) appendValues(path string, vals []any) {
 	if c.Values == nil {
 		c.Values = map[string][]any{}
 	}
+	path = unique.Make(path).Value()
 	if len(vals) == 0 {
 		if _, exists := c.Values[path]; !exists {
 			c.Values[path] = []any{}
@@ -995,6 +997,9 @@ func (c *ParseContext) coerce(path string, def map[string]any, typ string, v any
 		}
 		if norm, ok := def["normalizer"].(string); ok && norm != "" {
 			s = applyNormalizerWithIndex(c.Idx, norm, s)
+		}
+		if len(s) <= 64 {
+			s = unique.Make(s).Value()
 		}
 		return s, nil
 	case "integer", "long", "short", "byte", "unsigned_long":

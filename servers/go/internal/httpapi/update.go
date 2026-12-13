@@ -177,10 +177,10 @@ func (s *Server) handleUpdateDoc(w http.ResponseWriter, r *http.Request, name, i
 		idx.Docs[id] = src
 		s.markWalDoc(idx, id)
 		delete(idx.RawDocs, id)
-		idx.Versions[id] = 1
+		idx.SetVersion(id, 1, true)
 		seq := idx.AllocSeqNo()
 		idx.SeqNos[id] = seq
-		idx.PrimaryTerms[id] = 1
+		idx.SetPrimaryTerm(id, 1)
 		idx.IndexTotal++
 		if routing != "" {
 			idx.Routing[id] = routing
@@ -207,7 +207,7 @@ func (s *Server) handleUpdateDoc(w http.ResponseWriter, r *http.Request, name, i
 	newDoc := deepCopyMap(old)
 	op := "index"
 	if hasScript {
-		res, serr := runUpdateScript(scriptRaw, newDoc, idx.Name, id, idx.Versions[id])
+		res, serr := runUpdateScript(scriptRaw, newDoc, idx.Name, id, idx.CurrentVersion(id))
 		if serr != nil {
 			writeError(w, serr)
 			return
@@ -222,14 +222,14 @@ func (s *Server) handleUpdateDoc(w http.ResponseWriter, r *http.Request, name, i
 		if rv == "true" {
 			defer idx.Refresh()
 		}
-		ver := idx.Versions[id] + 1
+		ver := idx.CurrentVersion(id) + 1
 		seq := idx.AllocSeqNo()
 		delete(idx.Docs, id)
 		s.markWalDoc(idx, id)
 		delete(idx.Pending, id)
 		mapping.RemoveDocValues(idx, id)
 		idx.DeleteTotal++
-		idx.Versions[id] = ver
+		idx.SetVersion(id, ver, false)
 		idx.SeqNos[id] = seq
 		resp := ojson.Object{
 			{"_index", idx.Name}, {"_id", id}, {"_version", ver}, {"result", "deleted"},
@@ -250,7 +250,7 @@ func (s *Server) handleUpdateDoc(w http.ResponseWriter, r *http.Request, name, i
 	}
 	if op == "none" || op == "noop" || (detectNoop && reflect.DeepEqual(old, newDoc)) {
 		resp := ojson.Object{
-			{"_index", idx.Name}, {"_id", id}, {"_version", idx.Versions[id]}, {"result", "noop"},
+			{"_index", idx.Name}, {"_id", id}, {"_version", idx.CurrentVersion(id)}, {"result", "noop"},
 			{"_shards", map[string]any{"total": 0, "successful": 0, "failed": 0}},
 			{"_seq_no", idx.SeqNos[id]}, {"_primary_term", int64(1)},
 		}
@@ -277,14 +277,14 @@ func (s *Server) handleUpdateDoc(w http.ResponseWriter, r *http.Request, name, i
 		writeError(w, derr)
 		return
 	}
-	ver := idx.Versions[id] + 1
+	ver := idx.CurrentVersion(id) + 1
 	seq := idx.AllocSeqNo()
 	idx.Docs[id] = newDoc
 	s.markWalDoc(idx, id)
 	delete(idx.RawDocs, id)
-	idx.Versions[id] = ver
+	idx.SetVersion(id, ver, true)
 	idx.SeqNos[id] = seq
-	idx.PrimaryTerms[id] = 1
+	idx.SetPrimaryTerm(id, 1)
 	idx.IndexTotal++
 	if routing != "" {
 		idx.Routing[id] = routing

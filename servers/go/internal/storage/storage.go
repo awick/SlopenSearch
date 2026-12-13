@@ -317,7 +317,7 @@ func (p *Store) diffLocked(buf *pbuf) bool {
 			delIDs := make([]string, 0)
 			for id := range dirtyDocs {
 				if doc, ok := idx.Docs[id]; ok {
-					fp := docFP{seq: idx.SeqNos[id], ver: idx.Versions[id], term: idx.PrimaryTerms[id], ptr: mapPtr(doc)}
+					fp := docFP{seq: idx.SeqNos[id], ver: idx.CurrentVersion(id), term: idx.PrimaryTerm(id), ptr: mapPtr(doc)}
 					if old, had := st.docs[id]; !had || old != fp {
 						st.docs[id] = fp
 						putIDs = append(putIDs, id)
@@ -341,7 +341,7 @@ func (p *Store) diffLocked(buf *pbuf) bool {
 			// Full-index diff fallback (initial snapshot, compaction, or untracked mutation).
 			ids := make([]string, 0)
 			for id, doc := range idx.Docs {
-				fp := docFP{seq: idx.SeqNos[id], ver: idx.Versions[id], term: idx.PrimaryTerms[id], ptr: mapPtr(doc)}
+				fp := docFP{seq: idx.SeqNos[id], ver: idx.CurrentVersion(id), term: idx.PrimaryTerm(id), ptr: mapPtr(doc)}
 				if old, ok := st.docs[id]; ok && old == fp {
 					continue
 				}
@@ -436,9 +436,9 @@ func encodeDocPut(buf *pbuf, idx *model.Index, name, id string) {
 	buf.byte(recDocPut)
 	buf.str(name)
 	buf.str(id)
-	buf.varint(idx.Versions[id])
+	buf.varint(idx.CurrentVersion(id))
 	buf.varint(idx.SeqNos[id])
-	buf.varint(idx.PrimaryTerms[id])
+	buf.varint(idx.PrimaryTerm(id))
 	if r, ok := idx.Routing[id]; ok {
 		buf.byte(1)
 		buf.str(r)
@@ -629,9 +629,9 @@ func applyFrame(s *model.State, data []byte) error {
 		case recDocPut:
 			idx := get(r.str())
 			id := r.str()
-			idx.Versions[id] = r.varint()
+			ver := r.varint()
 			idx.SeqNos[id] = r.varint()
-			idx.PrimaryTerms[id] = r.varint()
+			idx.SetPrimaryTerm(id, r.varint())
 			if r.byte() == 1 {
 				idx.Routing[id] = r.str()
 			} else {
@@ -643,6 +643,7 @@ func applyFrame(s *model.State, data []byte) error {
 				delete(idx.RawDocs, id)
 			}
 			idx.Docs[id] = persistMap(r.val())
+			idx.SetVersion(id, ver, true)
 		case recDocDel:
 			idx := get(r.str())
 			id := r.str()

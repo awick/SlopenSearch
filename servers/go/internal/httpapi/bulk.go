@@ -447,8 +447,8 @@ func (s *Server) runBulkAction(a bulkAction, rv string, requireAliasURL bool, ur
 		}
 		seq := idx.AllocSeqNo()
 		idx.SeqNos[id] = seq
-		idx.PrimaryTerms[id] = 1
-		idx.Versions[id] = ver
+		idx.SetPrimaryTerm(id, 1)
+		idx.SetVersion(id, ver, false)
 		if !exists {
 			return bulkOKItem("delete", bulkItem("delete", idx.Name, id, ver, seq, 1, "not_found", 404, false)), false
 		}
@@ -533,10 +533,10 @@ func (s *Server) runBulkIndex(idx *model.Index, a bulkAction, id, routing, rv, u
 	idx.Docs[id] = src
 	s.markWalDoc(idx, id)
 	delete(idx.RawDocs, id)
-	idx.Versions[id] = ver
+	idx.SetVersion(id, ver, true)
 	seq := idx.AllocSeqNo()
 	idx.SeqNos[id] = seq
-	idx.PrimaryTerms[id] = 1
+	idx.SetPrimaryTerm(id, 1)
 	idx.IndexTotal++
 	if routing != "" {
 		idx.Routing[id] = routing
@@ -609,10 +609,10 @@ func (s *Server) runBulkUpdate(idx *model.Index, a bulkAction, id, routing, rv, 
 		idx.Docs[id] = src
 		s.markWalDoc(idx, id)
 		delete(idx.RawDocs, id)
-		idx.Versions[id] = 1
+		idx.SetVersion(id, 1, true)
 		seq := idx.AllocSeqNo()
 		idx.SeqNos[id] = seq
-		idx.PrimaryTerms[id] = 1
+		idx.SetPrimaryTerm(id, 1)
 		idx.IndexTotal++
 		if routing != "" {
 			idx.Routing[id] = routing
@@ -678,9 +678,9 @@ func (s *Server) runBulkUpdate(idx *model.Index, a bulkAction, id, routing, rv, 
 	idx.Docs[id] = newDoc
 	s.markWalDoc(idx, id)
 	delete(idx.RawDocs, id)
-	idx.Versions[id] = ver
+	idx.SetVersion(id, ver, true)
 	idx.SeqNos[id] = seq
-	idx.PrimaryTerms[id] = 1
+	idx.SetPrimaryTerm(id, 1)
 	idx.IndexTotal++
 	if rv == "true" || rv == "wait_for" {
 		idx.Refresh()
