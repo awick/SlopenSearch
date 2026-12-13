@@ -1815,8 +1815,20 @@ pub fn candidates(idx: &Index, query: &Map<String, Value>, extra_values: bool) -
             None
         } else {
             let mut bits = vec![false; inv.ids.len()];
-            for doc in run(inv, &p) {
-                bits[doc as usize] = true;
+            if let Plan::Any(key, terms) = &p {
+                // We only need membership here. Visit the postings directly
+                // instead of sorting and deduplicating their document numbers.
+                let postings = &inv.fields[key].postings;
+                let entries = terms.iter().filter_map(|term| postings.get(term)).flatten();
+                for &(doc, _) in entries {
+                    if inv.live(doc) {
+                        bits[doc as usize] = true;
+                    }
+                }
+            } else {
+                for doc in run(inv, &p) {
+                    bits[doc as usize] = true;
+                }
             }
             Some(bits)
         };
@@ -1829,7 +1841,13 @@ pub fn candidates(idx: &Index, query: &Map<String, Value>, extra_values: bool) -
             .unzip();
         let mut results = direct.as_ref().map(|dm| match_results(inv, dm, docs.iter().copied()));
         if let Some(g) = &general {
-            results = direct_results(idx, inv, g, &docs);
+            results = match (&p, g) {
+                // The top-level postings plan already established membership.
+                (Plan::Any(..), Direct::Term { boost, .. } | Direct::Terms { boost, .. }) => {
+                    Some(vec![(true, *boost); docs.len()])
+                }
+                _ => direct_results(idx, inv, g, &docs),
+            };
         }
         Some(Candidates { positions, results, dup_ids, docs, version: inv.version })
     })
