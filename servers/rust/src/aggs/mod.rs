@@ -6960,9 +6960,27 @@ fn date_histogram(
     };
     let doc_numbers = sub.as_ref().and_then(|_| docs_numbers(docs));
     let version = doc_numbers.as_ref().map(|(version, _)| *version);
+    let date_column = if ft == "date" && prefix.is_empty() {
+        root_column(idx, docs, &field)
+    } else {
+        None
+    };
     let mut counts: HashMap<i64, BucketMatches<'_>> = HashMap::new();
     for (i, &d) in docs.iter().enumerate() {
-        let mut vals: Vec<i64> = vec![];
+        let number = doc_numbers.as_ref().map(|(_, nums)| nums[i]);
+        let mut collect = |ms| counts.entry(bstart(ms)).or_default().push(d, number, sub.is_some());
+        if let Some(ms) = date_column
+            .as_ref()
+            .and_then(|(nums, dates)| dates.get(nums[i] as usize).copied().flatten())
+        {
+            // Only numeric and string scalars use the same date conversion
+            // for buckets and metrics. Other sources use the regular reader.
+            if matches!(field_value(d, &field), Some(Value::Number(_) | Value::String(_))) {
+                collect(ms as i64);
+                continue;
+            }
+        }
+        let mut has_value = false;
         for v in doc_field_values(idx, d, &field, prefix) {
             let ms = if numeric_mode {
                 to_f64(&v).map(|f| f as i64)
@@ -6970,18 +6988,14 @@ fn date_histogram(
                 date_ms_of(&v)
             };
             if let Some(ms) = ms {
-                vals.push(ms);
+                collect(ms);
+                has_value = true;
             }
         }
-        if vals.is_empty() {
+        if !has_value {
             if let Some(m) = missing_ms {
-                vals.push(m);
+                collect(m);
             }
-        }
-        let number = doc_numbers.as_ref().map(|(_, nums)| nums[i]);
-        for ms in vals {
-            let k = bstart(ms);
-            counts.entry(k).or_default().push(d, number, sub.is_some());
         }
     }
     let mut start = counts.keys().min().copied();
