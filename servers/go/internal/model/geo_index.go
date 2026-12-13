@@ -77,10 +77,80 @@ func (g *GeoPointIndex) QueryBox(south, north, west, east float64) []Posting {
 	return dst
 }
 
+// GeoPointColumn holds the primary geo_point coordinate for each document
+// indexed by 0-based document ordinal. Absent points store Lat = NaN.
+type GeoPointColumn struct {
+	points []GeoPoint
+}
+
+// Point returns the geo_point coordinates for a 0-based document ordinal.
+func (c *GeoPointColumn) Point(ordinal int) (float64, float64, bool) {
+	if c == nil || ordinal < 0 || ordinal >= len(c.points) {
+		return 0, 0, false
+	}
+	p := c.points[ordinal]
+	if math.IsNaN(p.Lat) {
+		return 0, 0, false
+	}
+	return p.Lat, p.Lon, true
+}
+
 type geoIndexCache struct {
 	mu         sync.Mutex
 	generation searchCacheGeneration
 	fields     map[string]*GeoPointIndex
+	columns    map[string]*GeoPointColumn
+}
+
+// GeoPointColumn builds or reuses an ordinal-indexed geo_point column for one
+// field in the current search view.
+func (idx *Index) GeoPointColumn(field string, extract func(any) (float64, float64, bool)) *GeoPointColumn {
+	if idx.DVGen&snapshotGenerationMask != 0 || (idx.HasStale() && idx.DVGen&searchViewGenerationMask == 0) {
+		return nil
+	}
+	cache := &idx.geoIndex
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	gen := idx.searchCacheGeneration()
+	if cache.generation != gen {
+		cache.generation = gen
+		cache.fields = nil
+		cache.columns = nil
+	}
+	if cache.columns == nil {
+		cache.columns = make(map[string]*GeoPointColumn)
+	}
+	if col, ok := cache.columns[field]; ok {
+		return col
+	}
+	if len(cache.columns) >= 4 {
+		clear(cache.columns)
+	}
+	nan := math.NaN()
+	points := make([]GeoPoint, len(idx.Order))
+	for i := range points {
+		points[i].Lat = nan
+	}
+	for pos, id := range idx.Order {
+		if _, live := idx.Docs[id]; !live {
+			continue
+		}
+		if _, pending := idx.Pending[id]; pending {
+			continue
+		}
+		vals := idx.DocValues[id][field]
+		if len(vals) == 0 {
+			continue
+		}
+		lat, lon, ok := extract(vals[0])
+		if !ok || math.IsNaN(lat) || math.IsNaN(lon) {
+			continue
+		}
+		points[pos] = GeoPoint{Lat: lat, Lon: lon}
+	}
+	col := &GeoPointColumn{points: points}
+	cache.columns[field] = col
+	return col
 }
 
 // FieldGeoIndex builds or reuses a sorted geo_point index for one field in the
@@ -93,8 +163,12 @@ func (idx *Index) FieldGeoIndex(field string, extract func(any) (float64, float6
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	gen := idx.searchCacheGeneration()
-	if cache.fields == nil || cache.generation != gen {
+	if cache.generation != gen {
 		cache.generation = gen
+		cache.fields = nil
+		cache.columns = nil
+	}
+	if cache.fields == nil {
 		cache.fields = make(map[string]*GeoPointIndex)
 	}
 	if g, ok := cache.fields[field]; ok {

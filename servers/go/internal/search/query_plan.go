@@ -19,8 +19,9 @@ type QueryPlan struct {
 	phrases      map[phraseKey]phraseQuery
 	scripts      map[queryScriptKey]*CompiledScript
 	geoDecay     map[geoDecayKey]*geoFunctionDecay
-	fieldFactors map[fieldFactorKey]*preparedFieldFactor
-	knnResults   map[knnPlanKey]knnPlanResult
+	fieldFactors   map[fieldFactorKey]*preparedFieldFactor
+	functionScores map[functionScoreKey]*preparedFunctionScore
+	knnResults     map[knnPlanKey]knnPlanResult
 	fieldInfos   map[fieldInfoKey]cachedFieldInfo
 	plLookup     *reusableDocLookup
 	docCtx       QueryCtx

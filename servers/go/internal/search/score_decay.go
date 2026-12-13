@@ -188,7 +188,45 @@ type geoDecayKey struct {
 type geoFunctionDecay struct {
 	lat, lon, cosLat  float64
 	scale, offset, by float64
+	logBy             float64
+	hasLogBy          bool
 	valid             bool
+}
+
+func newGeoFunctionDecay(idx *model.Index, field string, spec map[string]any) *geoFunctionDecay {
+	def, _ := mapping.FieldDef(idx, field)
+	ftype, _ := def["type"].(string)
+	geo := ftype == "geo_point" || ftype == "geo_shape"
+	switch spec["origin"].(type) {
+	case map[string]any, []any:
+		geo = true
+	}
+	if !geo {
+		return nil
+	}
+	lat, lon, valid := GeoPointOf(spec["origin"])
+	scale, _ := parseDistanceMeters(spec["scale"])
+	offset, _ := parseDistanceMeters(spec["offset"])
+	by, ok := jsonv.ToFloat(spec["decay"])
+	if !ok {
+		by = 0.5
+	}
+	var logBy float64
+	hasLogBy := by > 0
+	if hasLogBy {
+		logBy = math.Log(by)
+	}
+	return &geoFunctionDecay{
+		lat:      lat,
+		lon:      lon,
+		cosLat:   math.Cos(lat * (math.Pi / 180)),
+		scale:    scale,
+		offset:   offset,
+		by:       by,
+		logBy:    logBy,
+		hasLogBy: hasLogBy,
+		valid:    valid,
+	}
 }
 
 func (c *QueryCtx) prepareGeoDecay(field string, spec map[string]any) *geoFunctionDecay {
@@ -198,24 +236,7 @@ func (c *QueryCtx) prepareGeoDecay(field string, spec map[string]any) *geoFuncti
 			return decay
 		}
 	}
-	def, _ := mapping.FieldDef(c.Idx, field)
-	ftype, _ := def["type"].(string)
-	geo := ftype == "geo_point" || ftype == "geo_shape"
-	switch spec["origin"].(type) {
-	case map[string]any, []any:
-		geo = true
-	}
-	var p *geoFunctionDecay
-	if geo {
-		lat, lon, valid := GeoPointOf(spec["origin"])
-		scale, _ := parseDistanceMeters(spec["scale"])
-		offset, _ := parseDistanceMeters(spec["offset"])
-		by, ok := jsonv.ToFloat(spec["decay"])
-		if !ok {
-			by = 0.5
-		}
-		p = &geoFunctionDecay{lat, lon, math.Cos(lat * (math.Pi / 180)), scale, offset, by, valid}
-	}
+	p := newGeoFunctionDecay(c.Idx, field, spec)
 	if c.plan != nil {
 		if c.plan.geoDecay == nil {
 			c.plan.geoDecay = make(map[geoDecayKey]*geoFunctionDecay)
@@ -227,15 +248,22 @@ func (c *QueryCtx) prepareGeoDecay(field string, spec map[string]any) *geoFuncti
 
 func (p *geoFunctionDecay) score(curve string, value any) float64 {
 	lat, lon, ok := GeoPointOf(value)
-	if !ok || !p.valid || p.scale <= 0 {
+	if !ok {
 		return 1
 	}
-	rad := math.Pi / 180
-	sinLat := math.Sin((lat - p.lat) * rad / 2)
-	sinLon := math.Sin((lon - p.lon) * rad / 2)
+	return p.scoreLatLon(curve, lat, lon)
+}
+
+func (p *geoFunctionDecay) scoreLatLon(curve string, lat, lon float64) float64 {
+	if !p.valid || p.scale <= 0 {
+		return 1
+	}
+	const rad = math.Pi / 180
+	sinLat := math.Sin((lat - p.lat) * (rad / 2))
+	sinLon := math.Sin((lon - p.lon) * (rad / 2))
 	a := sinLat*sinLat + p.cosLat*math.Cos(lat*rad)*sinLon*sinLon
 	distance := 2 * 6371008.8 * math.Asin(math.Sqrt(a))
-	return functionDecayScore(curve, distance, p.scale, p.offset, p.by)
+	return functionDecayScoreLog(curve, distance, p.scale, p.offset, p.by, p.logBy, p.hasLogBy)
 }
 
 func functionDecayScore(curve string, dist, scale, offset, by float64) float64 {
@@ -247,6 +275,32 @@ func functionDecayScore(curve string, dist, scale, offset, by float64) float64 {
 	case "gauss":
 		return math.Pow(by, x*x)
 	case "exp":
+		return math.Pow(by, x)
+	case "linear":
+		v := 1 - (1-by)*x
+		if v < 0 {
+			return 0
+		}
+		return v
+	}
+	return 1
+}
+
+func functionDecayScoreLog(curve string, dist, scale, offset, by, logBy float64, hasLogBy bool) float64 {
+	if dist <= offset || scale <= 0 {
+		return 1
+	}
+	x := (dist - offset) / scale
+	switch curve {
+	case "gauss":
+		if hasLogBy {
+			return math.Exp(x * x * logBy)
+		}
+		return math.Pow(by, x*x)
+	case "exp":
+		if hasLogBy {
+			return math.Exp(x * logBy)
+		}
 		return math.Pow(by, x)
 	case "linear":
 		v := 1 - (1-by)*x
