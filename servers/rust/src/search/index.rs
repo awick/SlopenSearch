@@ -520,6 +520,8 @@ enum Plan {
     Ids(Vec<String>),
     /// Documents with a numeric value in [lo, hi].
     Range(String, f64, f64),
+    /// Exact bounds for an integer range query.
+    ExactRange(String, f64, f64),
     /// Choose the more selective of two spatial axis ranges. The evaluator
     /// applies both bounds to each point in the candidate document.
     GeoBox(String, String, [f64; 4]),
@@ -530,7 +532,8 @@ enum Plan {
 impl Plan {
     fn keys(&self, out: &mut Vec<String>) {
         match self {
-            Plan::Any(k, _) | Plan::All(k, _) | Plan::Prefix(k, _) | Plan::Exists(k) | Plan::Range(k, _, _) => {
+            Plan::Any(k, _) | Plan::All(k, _) | Plan::Prefix(k, _) | Plan::Exists(k)
+            | Plan::Range(k, _, _) | Plan::ExactRange(k, _, _) => {
                 if !out.contains(k) {
                     out.push(k.clone());
                 }
@@ -669,6 +672,11 @@ fn plan_range(ctx: &QueryCtx, field: &str, cond: &Map<String, Value>) -> Option<
         def.insert("format".to_string(), Value::String(f.to_string()));
     }
     let ftype = def.get("type").and_then(|t| t.as_str()).unwrap_or("").to_string();
+    if matches!(ftype.as_str(), "byte" | "short" | "integer") {
+        if let Some((lo, hi)) = ctx.range_prep(field, cond).exact_integer_bounds() {
+            return Some(Plan::ExactRange(field_key(Kind::Numeric, field), lo, hi));
+        }
+    }
     let is_date = ftype == "date";
     if !is_date && !matches!(ftype.as_str(), "integer" | "long" | "short" | "byte" | "float" | "double" | "half_float") {
         return None;
@@ -1186,7 +1194,9 @@ fn run(inv: &InvertedIndex, p: &Plan) -> Vec<u32> {
             let f = &inv.fields[k];
             (0..f.lens.len() as u32).filter(|d| f.lens[*d as usize] > 0 && inv.live(*d)).collect()
         }
-        Plan::Range(k, lo, hi) => range_docs(inv, numeric_range(&inv.fields[k].nums, *lo, *hi).iter()),
+        Plan::Range(k, lo, hi) | Plan::ExactRange(k, lo, hi) => {
+            range_docs(inv, numeric_range(&inv.fields[k].nums, *lo, *hi).iter())
+        }
         Plan::GeoBox(lat, lon, [south, north, west, east]) => {
             let lats = numeric_range(&inv.fields[lat].nums, *south, *north);
             let lons = &inv.fields[lon].nums;
@@ -1378,15 +1388,19 @@ fn match_results(inv: &InvertedIndex, dm: &DirectMatch, docs: impl Iterator<Item
 struct DirectRange {
     field: String,
     cond: Map<String, Value>,
+    candidate_boost: Option<f64>,
 }
 
 fn direct_range(q: &Map<String, Value>, p: &Plan) -> Option<DirectRange> {
     let (kind, body) = single(q)?;
-    if kind != "range" || !matches!(p, Plan::Range(..)) {
+    if kind != "range" || !matches!(p, Plan::Range(..) | Plan::ExactRange(..)) {
         return None;
     }
     let (field, cond) = single(body.as_object()?)?;
-    Some(DirectRange { field: field.clone(), cond: cond.as_object()?.clone() })
+    let cond = cond.as_object()?;
+    let candidate_boost = matches!(p, Plan::ExactRange(..))
+        .then(|| cond.get("boost").and_then(to_f64).unwrap_or(1.0));
+    Some(DirectRange { field: field.clone(), cond: cond.clone(), candidate_boost })
 }
 
 /// A query the index answers per document exactly as the evaluator would
@@ -1462,6 +1476,7 @@ impl Direct {
         match self {
             Self::All { boost } | Self::Term { boost, .. } | Self::Terms { boost, .. }
             | Self::Exists { boost, .. } => Some(*boost),
+            Self::Range(range) => range.candidate_boost,
             Self::ConstantScore { filter, boost } => filter.candidate_score().map(|_| *boost),
             _ => None,
         }
@@ -1873,6 +1888,12 @@ pub fn candidates(idx: &Index, query: &Map<String, Value>, extra_values: bool) -
                 let postings = &inv.fields[key].postings;
                 let entries = terms.iter().filter_map(|term| postings.get(term)).flatten();
                 for &(doc, _) in entries {
+                    if inv.live(doc) {
+                        bits[doc as usize] = true;
+                    }
+                }
+            } else if let Plan::Range(key, lo, hi) | Plan::ExactRange(key, lo, hi) = &p {
+                for &(_, doc) in numeric_range(&inv.fields[key].nums, *lo, *hi) {
                     if inv.live(doc) {
                         bits[doc as usize] = true;
                     }

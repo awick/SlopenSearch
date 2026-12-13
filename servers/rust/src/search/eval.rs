@@ -4463,6 +4463,32 @@ pub(crate) struct RangePrep {
     upper_parts: Option<Option<NumParts>>,
 }
 
+impl RangePrep {
+    /// Closed bounds for integer fields whose stored values fit in an i32
+    /// and are therefore represented exactly in the numeric index.
+    pub(crate) fn exact_integer_bounds(&self) -> Option<(f64, f64)> {
+        if !matches!(self.ftype.as_str(), "byte" | "short" | "integer") {
+            return None;
+        }
+        let (lo, hi) = self.bounds.as_ref().ok()?;
+        let lower = match lo {
+            Some(value) => {
+                let step = if self.lower.as_ref()?.1 { 0.0 } else { 1.0 };
+                value.as_i64()? as f64 + step
+            }
+            None => f64::NEG_INFINITY,
+        };
+        let upper = match hi {
+            Some(value) => {
+                let step = if self.upper.as_ref()?.1 { 0.0 } else { 1.0 };
+                value.as_i64()? as f64 - step
+            }
+            None => f64::INFINITY,
+        };
+        Some((lower, upper))
+    }
+}
+
 /// A JSON number as [`cmp_ord`] reads it (each form parsed once).
 #[derive(Clone, Copy)]
 pub(crate) struct NumParts {
