@@ -101,12 +101,6 @@ pub(crate) fn eligible(specs: &[SortSpec]) -> bool {
         })
 }
 
-/// A sort key part: a field cell, or the index-order position (`_doc`).
-enum Part<'a> {
-    Cell(&'a Cell),
-    Pos(usize),
-}
-
 /// The candidates of one index to keep: index-order positions of the first
 /// `want` hits in sort order after `after`, and the number of hits.
 pub(crate) struct Selected {
@@ -139,37 +133,30 @@ pub(crate) fn select(
             cols.push(None);
         }
     }
-    let parts = |pos: usize, doc: u32| -> Option<Vec<Part<'_>>> {
-        let mut out = Vec::with_capacity(specs.len());
-        for c in &cols {
-            match c {
-                Some(col) => out.push(Part::Cell(col.get(doc as usize)?.as_ref()?)),
-                None => out.push(Part::Pos(pos)),
-            }
-        }
-        Some(out)
-    };
     // `general sort` order: per spec, integer cells by value, others with
-    // `cmp_sort_cells`; descending reverses the order of present values
-    let cmp = |a: &(usize, Vec<Part>), b: &(usize, Vec<Part>)| -> Ordering {
-        for (i, sp) in specs.iter().enumerate() {
-            let (c, present) = match (&a.1[i], &b.1[i]) {
-                (Part::Pos(x), Part::Pos(y)) => (x.cmp(y), true),
-                (Part::Cell(x), Part::Cell(y)) => {
+    // `cmp_sort_cells`; descending reverses the order of present values.
+    // Each candidate's cells are checked before comparison, so keys can
+    // stay in the columns and the candidate only needs its two positions.
+    let cmp = |&(a_pos, a_doc): &(usize, usize), &(b_pos, b_doc): &(usize, usize)| {
+        for (sp, col) in specs.iter().zip(&cols) {
+            let (c, present) = match col {
+                None => (a_pos.cmp(&b_pos), true),
+                Some(col) => {
+                    let x = col[a_doc].as_ref().unwrap();
+                    let y = col[b_doc].as_ref().unwrap();
                     let c = match (x.int, y.int) {
                         (Some(p), Some(q)) if x.cell.0 == y.cell.0 => p.cmp(&q),
                         _ => cmp_sort_cells(&x.cell, &y.cell),
                     };
                     (c, !x.cell.0 && !y.cell.0)
                 }
-                _ => return Ordering::Equal,
             };
             let c = if sp.desc && present { c.reverse() } else { c };
             if c != Ordering::Equal {
                 return c;
             }
         }
-        a.0.cmp(&b.0)
+        a_pos.cmp(&b_pos)
     };
     // search_after: the hit's values compared with the after values as
     // `sort_after_gt` does (integers as i128, the rest compare_sort_values)
@@ -191,19 +178,21 @@ pub(crate) fn select(
         }
         None => None,
     };
-    let after_ok = |p: &[Part]| -> bool {
+    let after_ok = |pos: usize, doc: usize| -> bool {
         let Some(after) = &after else { return true };
-        for (i, sp) in specs.iter().enumerate() {
-            let (b, bi) = &after[i];
-            let c = match &p[i] {
-                Part::Pos(x) => match bi {
-                    Some(q) => (*x as i128).cmp(q),
-                    None => compare_sort_values(&serde_json::json!(*x as i64), b),
+        for ((sp, col), (b, bi)) in specs.iter().zip(&cols).zip(after) {
+            let c = match col {
+                None => match bi {
+                    Some(q) => (pos as i128).cmp(q),
+                    None => compare_sort_values(&serde_json::json!(pos as i64), b),
                 },
-                Part::Cell(x) => match (x.int, bi) {
-                    (Some(p), Some(q)) => p.cmp(q),
-                    _ => compare_sort_values(&x.cell.1, b),
-                },
+                Some(col) => {
+                    let x = col[doc].as_ref().unwrap();
+                    match (x.int, bi) {
+                        (Some(p), Some(q)) => p.cmp(q),
+                        _ => compare_sort_values(&x.cell.1, b),
+                    }
+                }
             };
             let c = if sp.desc { c.reverse() } else { c };
             match c {
@@ -214,17 +203,18 @@ pub(crate) fn select(
         }
         false
     };
-    let mut kept: Vec<(usize, Vec<Part>)> = Vec::new();
-    let mut count = 0usize;
+    let mut kept = Vec::new();
     // the worst kept key once `kept` was cut to `want`: later candidates must beat it
-    let mut bar: Option<(usize, Vec<Part>)> = None;
+    let mut bar = None;
     for &(pos, doc) in cand {
-        let p = parts(pos, doc)?;
-        count += 1;
-        if want == 0 || !after_ok(&p) {
+        let doc = doc as usize;
+        if cols.iter().flatten().any(|col| col.get(doc).and_then(Option::as_ref).is_none()) {
+            return None;
+        }
+        if want == 0 || !after_ok(pos, doc) {
             continue;
         }
-        let item = (pos, p);
+        let item = (pos, doc);
         if let Some(b) = &bar {
             if cmp(&item, b) != Ordering::Less {
                 continue;
@@ -234,11 +224,10 @@ pub(crate) fn select(
         if kept.len() >= 2 * want.max(16) {
             kept.select_nth_unstable_by(want - 1, cmp);
             kept.truncate(want);
-            let worst = kept.iter().max_by(|a, b| cmp(a, b))?;
-            bar = Some((worst.0, worst.1.iter().map(|x| match x { Part::Cell(c) => Part::Cell(c), Part::Pos(q) => Part::Pos(*q) }).collect()));
+            bar = kept.iter().copied().max_by(cmp);
         }
     }
     kept.sort_by(cmp);
     kept.truncate(want);
-    Some(Selected { positions: kept.into_iter().map(|e| e.0).collect(), count })
+    Some(Selected { positions: kept.into_iter().map(|e| e.0).collect(), count: cand.len() })
 }
