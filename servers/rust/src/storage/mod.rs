@@ -208,10 +208,11 @@ fn recover(dir: &Path) -> Result<Store, String> {
             }
         }
     }
-    for idx in store.indices.values_mut() {
+    use rayon::prelude::*;
+    store.indices.par_iter_mut().for_each(|(_, idx)| {
         idx.ensure_field_types();
         crate::mapping::fields::recompute_all_doc_values(idx);
-    }
+    });
     crate::scripting::sync_stored(&store.scripts);
     crate::model::reseed_uuid(crate::model::now_millis() as u64 ^ ((std::process::id() as u64) << 32));
 

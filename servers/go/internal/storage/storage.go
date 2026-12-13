@@ -702,6 +702,7 @@ func (p *Store) load(recovered func(*model.Index)) error {
 			return fmt.Errorf("persistence: journal: %w", err)
 		}
 	}
+	indices := make([]*model.Index, 0, len(s.Indices))
 	for _, idx := range s.Indices {
 		idx.EnsureDocState()
 		if idx.Docs == nil {
@@ -709,7 +710,24 @@ func (p *Store) load(recovered func(*model.Index)) error {
 		}
 		// recovery refreshes the shard: translog operations become searchable
 		idx.Pending = map[string]map[string]any{}
-		recovered(idx)
+		indices = append(indices, idx)
+	}
+	if recovered != nil {
+		if len(indices) <= 1 {
+			for _, idx := range indices {
+				recovered(idx)
+			}
+		} else {
+			var wg sync.WaitGroup
+			for _, idx := range indices {
+				wg.Add(1)
+				go func(idx *model.Index) {
+					defer wg.Done()
+					recovered(idx)
+				}(idx)
+			}
+			wg.Wait()
+		}
 	}
 	return nil
 }

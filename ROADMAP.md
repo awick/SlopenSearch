@@ -39,10 +39,10 @@ opensearch-benchmark workloads (geonames) and a ratio scorecard per commit
 - **Inverted index, doc values, and k-NN.** Rust has phase 1–2 write-time inverted
   indexes, numeric/date/geo-latitude+longitude columns, and direct evaluation (see
   [docs/engine-design.md](docs/engine-design.md)); Go has keyword/text postings,
-  sorted `geo_point` index (`geo_distance` and `geo_bounding_box`), ordinal caches,
-  and bounded field sorting. Remaining: Rust phase 3 (sort columns, bucket
-  aggregations from columns, broader direct results), Go eager indexing and numeric
-  range columns, and compact float32 + HNSW k-NN.
+  sorted numeric/date range index, sorted `geo_point` index (`geo_distance` and
+  `geo_bounding_box`), ordinal caches, and bounded field sorting. Remaining: Rust
+  phase 3 (sort columns, bucket aggregations from columns, broader direct results),
+  Go eager write-time indexing, and compact float32 + HNSW k-NN.
 - **Memory.** Go holds ~13x the source size in RAM, Rust ~45x; both are OOM-killed
   indexing 1M docs (0.73 GB) in 8 GB. Store raw `_source` bytes compactly without
   duplicating parsed trees, and add a memory circuit breaker that answers `429`

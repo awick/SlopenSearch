@@ -22,6 +22,9 @@ func CandidateDocs(idx *model.Index, query map[string]any) iter.Seq2[int, string
 		postings, ok = phraseCandidates(idx, query)
 	}
 	if !ok {
+		postings, ok = rangeCandidates(idx, query)
+	}
+	if !ok {
 		postings, ok = geoCandidates(idx, query)
 	}
 	if !ok {
@@ -486,4 +489,83 @@ func geoBoundingBoxCandidates(idx *model.Index, bm map[string]any) ([]model.Post
 	// evalGeoBoundingBox still performs the exact check on candidates.
 	const eps = 1e-9
 	return geoIdx.QueryBox(bottom-eps, top+eps, math.Max(-180.0, left-eps), math.Min(180.0, right+eps)), true
+}
+
+func isNumericOrDateType(ftype string) bool {
+	switch ftype {
+	case "byte", "short", "integer", "long", "unsigned_long",
+		"float", "double", "half_float", "scaled_float",
+		"date", "date_nanos":
+		return true
+	}
+	return false
+}
+
+func rangeCandidates(idx *model.Index, query map[string]any) ([]model.Posting, bool) {
+	if len(query) != 1 {
+		return nil, false
+	}
+	rm, ok := query["range"].(map[string]any)
+	if !ok || len(rm) != 1 {
+		return nil, false
+	}
+	field, rawCond, _ := singleEntry(rm)
+	cond, ok := rawCond.(map[string]any)
+	if !ok || field == "" || strings.HasPrefix(field, "_") || strings.Contains(field, "#") {
+		return nil, false
+	}
+	if _, nested := nestedAncestorPath(idx, field); nested {
+		return nil, false
+	}
+	def, mapped := mapping.FieldDef(idx, field)
+	if !mapped {
+		return nil, false
+	}
+	ftype, _ := def["type"].(string)
+	if !isNumericOrDateType(ftype) {
+		return nil, false
+	}
+	if def["index"] == false && def["doc_values"] == false {
+		return nil, false
+	}
+	timeZone, _ := cond["time_zone"].(string)
+	format, _ := cond["format"].(string)
+	lower, upper := rangeQueryBounds(cond)
+	if !lower.Present && !upper.Present {
+		return nil, false
+	}
+	lo := math.Inf(-1)
+	hi := math.Inf(1)
+	if lower.Present {
+		v, err := rangeBoundValue(def, ftype, field, lower.Value, timeZone, format, !lower.Incl)
+		if err != nil {
+			return nil, false
+		}
+		f, ok := jsonv.ToFloat(v)
+		if !ok || math.IsNaN(f) {
+			return nil, false
+		}
+		slack := math.Max(math.Abs(f)*1e-6, 1.0)
+		lo = f - slack
+	}
+	if upper.Present {
+		v, err := rangeBoundValue(def, ftype, field, upper.Value, timeZone, format, upper.Incl)
+		if err != nil {
+			return nil, false
+		}
+		f, ok := jsonv.ToFloat(v)
+		if !ok || math.IsNaN(f) {
+			return nil, false
+		}
+		slack := math.Max(math.Abs(f)*1e-6, 1.0)
+		hi = f + slack
+	}
+	if lo > hi {
+		return nil, true
+	}
+	numIdx := idx.FieldNumericIndex(field, jsonv.ToFloat)
+	if numIdx == nil {
+		return nil, false
+	}
+	return numIdx.QueryRange(lo, hi), true
 }
