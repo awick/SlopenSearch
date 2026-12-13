@@ -22,7 +22,7 @@ func TestKeywordCandidatesKeepOrderAndNormalize(t *testing.T) {
 	}
 	query := map[string]any{"terms": map[string]any{"tag": []any{"RED", "BLUE", "red"}}}
 	got, ok := keywordCandidates(idx, query)
-	want := []model.Posting{{ID: "z", Ordinal: 0}, {ID: "b", Ordinal: 2}}
+	want := []int32{0, 2}
 	if !ok || !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v, %t, want %v", got, ok, want)
 	}
@@ -37,13 +37,10 @@ func TestPostingUnionDenseAndSparse(t *testing.T) {
 	for i := range order {
 		order[i] = strconv.Itoa(i)
 	}
-	for _, last := range []int{70, 1023} {
-		first := model.Posting{ID: order[2], Ordinal: 2}
-		middle := model.Posting{ID: order[11], Ordinal: 11}
-		end := model.Posting{ID: order[last], Ordinal: last}
-		postings := map[string][]model.Posting{"first": {first, end}, "second": {first, middle, end}}
-		want := []model.Posting{first, middle, end}
-		got := unionPostings(postings, []string{"second", "missing", "first", "second"}, order)
+	for _, last := range []int32{70, 1023} {
+		postings := map[string][]int32{"first": {2, last}, "second": {2, 11, last}}
+		want := []int32{2, 11, last}
+		got := unionOrdinals(postings, []string{"second", "missing", "first", "second"}, len(order))
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("last ordinal %d: got %v, want %v", last, got, want)
 		}
@@ -99,8 +96,8 @@ func TestBoolCandidatesUseSmallestRequiredClause(t *testing.T) {
 		"filter": []any{map[string]any{"terms": map[string]any{"code": []any{"selected"}}}},
 		"should": map[string]any{"term": map[string]any{"code": "extra"}},
 	}}
-	if got, ok := boolCandidates(idx, query); !ok || !reflect.DeepEqual(got, []model.Posting{{ID: "both", Ordinal: 1}, {ID: "only_filter", Ordinal: 2}}) {
-		t.Fatalf("got %v, %t, want candidates from the required filter", got, ok)
+	if got := boolCandidates(idx, query); !got.ok || !reflect.DeepEqual(got.ordinals, []int32{1}) {
+		t.Fatalf("got %+v, want intersection [1]", got)
 	}
 	var matched []string
 	for _, id := range CandidateDocs(idx, query) {
@@ -116,11 +113,61 @@ func TestBoolCandidatesUseSmallestRequiredClause(t *testing.T) {
 		t.Fatalf("matched %v, want [both]", matched)
 	}
 	query["bool"].(map[string]any)["must"] = map[string]any{"match": map[string]any{"tag": map[string]any{"query": "common", "operator": "invalid"}}}
-	if _, ok := boolCandidates(idx, query); ok {
+	if got := boolCandidates(idx, query); got.ok {
 		t.Fatal("a match that can fail at evaluation time must retain the full scan")
 	}
 	query["bool"].(map[string]any)["must"] = map[string]any{"match": map[string]any{"tag": "common", "code": "extra"}}
-	if _, ok := boolCandidates(idx, query); ok {
+	if got := boolCandidates(idx, query); got.ok {
 		t.Fatal("a malformed match with several fields must retain the full scan")
+	}
+}
+
+func TestTextMatchAndMultiMatchAndBoolCandidates(t *testing.T) {
+	idx := model.NewIndex("docs")
+	idx.Mappings["properties"] = map[string]any{
+		"title":    map[string]any{"type": "text"},
+		"body":     map[string]any{"type": "text"},
+		"category": map[string]any{"type": "keyword"},
+		"price":    map[string]any{"type": "float"},
+	}
+	idx.Order = []string{"d0", "d1", "d2", "d3"}
+	idx.DocValues = map[string]map[string][]any{
+		"d0": {"title": {"alpha"}, "body": {"quick brown fox"}, "category": {"books"}, "price": {10.0}},
+		"d1": {"title": {"beta"}, "body": {"quick dog"}, "category": {"books"}, "price": {50.0}},
+		"d2": {"title": {"gamma"}, "body": {"brown bear"}, "category": {"games"}, "price": {20.0}},
+		"d3": {"title": {"fox"}, "body": {"lazy cat"}, "category": {"books"}, "price": {5.0}},
+	}
+	for _, id := range idx.Order {
+		idx.Docs[id] = map[string]any{}
+	}
+
+	// Single-term match
+	got, ok := textMatchCandidates(idx, map[string]any{"match": map[string]any{"body": "quick"}})
+	if !ok || !reflect.DeepEqual(got, []int32{0, 1}) {
+		t.Fatalf("match single term: got %v, %t", got, ok)
+	}
+	// AND match intersects postings
+	got, ok = textMatchCandidates(idx, map[string]any{"match": map[string]any{"body": map[string]any{"query": "quick brown", "operator": "and"}}})
+	if !ok || !reflect.DeepEqual(got, []int32{0}) {
+		t.Fatalf("match AND: got %v, %t", got, ok)
+	}
+	// OR match unions postings
+	got, ok = textMatchCandidates(idx, map[string]any{"match": map[string]any{"body": "quick lazy"}})
+	if !ok || !reflect.DeepEqual(got, []int32{0, 1, 3}) {
+		t.Fatalf("match OR: got %v, %t", got, ok)
+	}
+	// multi_match unions across fields
+	got, ok = multiMatchCandidates(idx, map[string]any{"multi_match": map[string]any{"query": "fox", "fields": []any{"title^2", "body"}}})
+	if !ok || !reflect.DeepEqual(got, []int32{0, 3}) {
+		t.Fatalf("multi_match: got %v, %t", got, ok)
+	}
+	// bool with match + keyword filter + range filter intersects fast clauses
+	bq := map[string]any{"bool": map[string]any{
+		"must":   []any{map[string]any{"match": map[string]any{"body": "brown"}}},
+		"filter": []any{map[string]any{"term": map[string]any{"category": "books"}}, map[string]any{"range": map[string]any{"price": map[string]any{"gte": 5, "lte": 100}}}},
+	}}
+	res := boolCandidates(idx, bq)
+	if !res.ok || !reflect.DeepEqual(res.ordinals, []int32{0}) {
+		t.Fatalf("bool match+term+range: got %+v", res)
 	}
 }

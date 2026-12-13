@@ -14,35 +14,64 @@ import (
 	"slopensearch/internal/model"
 )
 
+type candidateSet struct {
+	ordinals []int32
+	postings []model.Posting
+	ok       bool
+}
+
 // CandidateDocs iterates the search view in document order. Supported queries
 // use postings to narrow candidates before ordinary filtering and scoring.
 func CandidateDocs(idx *model.Index, query map[string]any) iter.Seq2[int, string] {
-	postings, ok := keywordCandidates(idx, query)
-	if !ok {
-		postings, ok = phraseCandidates(idx, query)
-	}
-	if !ok {
-		postings, ok = rangeCandidates(idx, query)
-	}
-	if !ok {
-		postings, ok = geoCandidates(idx, query)
-	}
-	if !ok {
-		postings, ok = boolCandidates(idx, query)
-	}
-	if !ok {
+	res := resolveCandidates(idx, query)
+	if !res.ok {
 		return slices.All(idx.Order)
 	}
+	if res.postings != nil {
+		return func(yield func(int, string) bool) {
+			for _, posting := range res.postings {
+				if !yield(posting.Ordinal, posting.ID) {
+					return
+				}
+			}
+		}
+	}
+	order := idx.Order
 	return func(yield func(int, string) bool) {
-		for _, posting := range postings {
-			if !yield(posting.Ordinal, posting.ID) {
+		for _, ord := range res.ordinals {
+			if !yield(int(ord), order[ord]) {
 				return
 			}
 		}
 	}
 }
 
-func keywordCandidates(idx *model.Index, query map[string]any) ([]model.Posting, bool) {
+func resolveCandidates(idx *model.Index, query map[string]any) candidateSet {
+	if ords, ok := keywordCandidates(idx, query); ok {
+		return candidateSet{ordinals: ords, ok: true}
+	}
+	if ords, ok := textMatchCandidates(idx, query); ok {
+		return candidateSet{ordinals: ords, ok: true}
+	}
+	if ords, ok := multiMatchCandidates(idx, query); ok {
+		return candidateSet{ordinals: ords, ok: true}
+	}
+	if ords, ok := phraseCandidates(idx, query); ok {
+		return candidateSet{ordinals: ords, ok: true}
+	}
+	if postings, ok := rangeCandidates(idx, query); ok {
+		return candidateSet{postings: postings, ok: true}
+	}
+	if postings, ok := geoCandidates(idx, query); ok {
+		return candidateSet{postings: postings, ok: true}
+	}
+	if res := boolCandidates(idx, query); res.ok {
+		return res
+	}
+	return candidateSet{}
+}
+
+func keywordCandidates(idx *model.Index, query map[string]any) ([]int32, bool) {
 	clause, ok := parseKeywordClause(idx, query, false)
 	if !ok {
 		return nil, false
@@ -83,7 +112,7 @@ func parseKeywordClause(idx *model.Index, query map[string]any, allowMatch bool)
 	return keywordClause{field, terms}, true
 }
 
-func (clause keywordClause) candidates(idx *model.Index) ([]model.Posting, bool) {
+func (clause keywordClause) candidates(idx *model.Index) ([]int32, bool) {
 	postings := idx.FieldPostings(clause.field, "keyword", func(values []any, add func(string)) bool {
 		for _, value := range values {
 			s, ok := value.(string)
@@ -100,59 +129,370 @@ func (clause keywordClause) candidates(idx *model.Index) ([]model.Posting, bool)
 	for i, term := range clause.terms {
 		clause.terms[i] = mapping.NormalizeQueryValue(idx, clause.field, term)
 	}
-	return unionPostings(postings, clause.terms, idx.Order), true
+	return unionOrdinals(postings, clause.terms, len(idx.Order)), true
 }
 
-func boolCandidates(idx *model.Index, query map[string]any) ([]model.Posting, bool) {
+type textMatchClause struct {
+	field     string
+	terms     []string
+	allTerms  bool
+	empty     bool
+}
+
+func parseTextMatchClause(idx *model.Index, query map[string]any) (textMatchClause, bool) {
+	if len(query) != 1 {
+		return textMatchClause{}, false
+	}
+	body, ok := query["match"].(map[string]any)
+	if !ok || len(body) != 1 {
+		return textMatchClause{}, false
+	}
+	field, raw, _ := singleEntry(body)
+	if field == "" || field == "_id" || strings.HasPrefix(field, "_") || strings.Contains(field, "#") {
+		return textMatchClause{}, false
+	}
+	if _, isArr := raw.([]any); isArr || raw == nil {
+		return textMatchClause{}, false
+	}
+	text, opts := QueryText(raw)
+	m, isMap := opts.(map[string]any)
+	if isMap {
+		if _, has := m["query"]; !has {
+			return textMatchClause{}, false
+		}
+		for k := range m {
+			switch k {
+			case "query", "operator", "analyzer", "minimum_should_match", "fuzziness",
+				"fuzzy_transpositions", "prefix_length", "max_expansions", "lenient",
+				"zero_terms_query", "boost", "auto_generate_synonyms_phrase_query",
+				"fuzzy_rewrite", "cutoff_frequency", "_name":
+			default:
+				return textMatchClause{}, false
+			}
+		}
+		if _, has := m["fuzziness"]; has {
+			return textMatchClause{}, false
+		}
+		if a, ok := m["analyzer"].(string); ok && a != "" {
+			return textMatchClause{}, false
+		}
+	} else if _, rawIsMap := raw.(map[string]any); rawIsMap {
+		return textMatchClause{}, false
+	}
+	operator := "or"
+	zeroTermsAll := false
+	if m != nil {
+		if o, ok := m["operator"].(string); ok {
+			u := strings.ToUpper(o)
+			if u != "AND" && u != "OR" {
+				return textMatchClause{}, false
+			}
+			operator = strings.ToLower(u)
+		}
+		if z, ok := m["zero_terms_query"].(string); ok {
+			u := strings.ToUpper(z)
+			if u != "NONE" && u != "ALL" {
+				return textMatchClause{}, false
+			}
+			zeroTermsAll = u == "ALL"
+		}
+	}
+	def, _ := mapping.FieldDef(idx, field)
+	ftype, _ := def["type"].(string)
+	if (ftype != "text" && ftype != "match_only_text" && ftype != "search_as_you_type") || def["index"] == false {
+		return textMatchClause{}, false
+	}
+	if _, nested := nestedAncestorPath(idx, field); nested {
+		return textMatchClause{}, false
+	}
+	c := QueryCtx{Idx: idx}
+	analyzer := c.analyzerName(field, opts)
+	if _, matched := analysis.SynonymAlternatives(mapping.AnalysisIndex(idx), analyzer, text); matched {
+		return textMatchClause{}, false
+	}
+	qtokens := c.analyzeField(field, opts, text)
+	if len(qtokens) == 0 {
+		if zeroTermsAll {
+			return textMatchClause{}, false
+		}
+		return textMatchClause{field: field, empty: true}, true
+	}
+	required := 1
+	if m != nil {
+		req, merr := msmRequired(m["minimum_should_match"], len(qtokens), operator == "and")
+		if merr != nil {
+			return textMatchClause{}, false
+		}
+		required = req
+		if len(qtokens) == 1 {
+			required = 1
+		}
+	} else if operator == "and" {
+		required = len(qtokens)
+	}
+	return textMatchClause{
+		field:    field,
+		terms:    qtokens,
+		allTerms: required >= len(qtokens),
+	}, true
+}
+
+func (clause textMatchClause) candidates(idx *model.Index) ([]int32, bool) {
+	if clause.empty {
+		return nil, true
+	}
+	postings := textPostings(idx, clause.field)
+	if postings == nil {
+		return nil, false
+	}
+	if clause.allTerms && len(clause.terms) > 1 {
+		return intersectPostingsTerms(postings, clause.terms), true
+	}
+	return unionOrdinals(postings, clause.terms, len(idx.Order)), true
+}
+
+func textMatchCandidates(idx *model.Index, query map[string]any) ([]int32, bool) {
+	clause, ok := parseTextMatchClause(idx, query)
+	if !ok {
+		return nil, false
+	}
+	return clause.candidates(idx)
+}
+
+type multiMatchClause struct {
+	fields []string
+	text   string
+	empty  bool
+}
+
+func parseMultiMatchClause(idx *model.Index, query map[string]any) (multiMatchClause, bool) {
+	if len(query) != 1 {
+		return multiMatchClause{}, false
+	}
+	bm, ok := query["multi_match"].(map[string]any)
+	if !ok {
+		return multiMatchClause{}, false
+	}
+	text, _ := jsonv.ToString(bm["query"])
+	if text == "" {
+		return multiMatchClause{}, false
+	}
+	typ, _ := bm["type"].(string)
+	switch typ {
+	case "", "best_fields", "most_fields", "cross_fields":
+	default:
+		return multiMatchClause{}, false
+	}
+	if _, has := bm["fuzziness"]; has {
+		return multiMatchClause{}, false
+	}
+	if a, ok := bm["analyzer"].(string); ok && a != "" {
+		return multiMatchClause{}, false
+	}
+	if o, ok := bm["operator"].(string); ok {
+		u := strings.ToUpper(o)
+		if u != "AND" && u != "OR" {
+			return multiMatchClause{}, false
+		}
+	}
+	if z, ok := bm["zero_terms_query"].(string); ok {
+		u := strings.ToUpper(z)
+		if u != "NONE" {
+			return multiMatchClause{}, false
+		}
+	}
+	var rawFields []string
+	switch t := bm["fields"].(type) {
+	case []any:
+		for _, e := range t {
+			if s, ok := jsonv.ToString(e); ok {
+				rawFields = append(rawFields, s)
+			}
+		}
+	case string:
+		rawFields = []string{t}
+	}
+	if len(rawFields) == 0 {
+		return multiMatchClause{}, false
+	}
+	c := QueryCtx{Idx: idx}
+	fields := make([]string, 0, len(rawFields))
+	anyTokens := false
+	for _, f := range rawFields {
+		name, _ := stripFieldBoost(f)
+		if name == "" || strings.HasPrefix(name, "_") || strings.ContainsAny(name, "*?#") {
+			return multiMatchClause{}, false
+		}
+		if _, nested := nestedAncestorPath(idx, name); nested {
+			return multiMatchClause{}, false
+		}
+		def, _ := mapping.FieldDef(idx, name)
+		ftype, _ := def["type"].(string)
+		if (ftype != "text" && ftype != "match_only_text" && ftype != "search_as_you_type") || def["index"] == false {
+			return multiMatchClause{}, false
+		}
+		analyzer := c.analyzerName(name, nil)
+		if _, matched := analysis.SynonymAlternatives(mapping.AnalysisIndex(idx), analyzer, text); matched {
+			return multiMatchClause{}, false
+		}
+		qtokens := c.analyzeField(name, nil, text)
+		if msm, has := bm["minimum_should_match"]; has && len(qtokens) > 0 {
+			if _, merr := msmRequired(msm, len(qtokens), false); merr != nil {
+				return multiMatchClause{}, false
+			}
+		}
+		if len(qtokens) > 0 {
+			anyTokens = true
+		}
+		fields = append(fields, name)
+	}
+	if !anyTokens {
+		return multiMatchClause{empty: true}, true
+	}
+	return multiMatchClause{fields: fields, text: text}, true
+}
+
+func (clause multiMatchClause) candidates(idx *model.Index) ([]int32, bool) {
+	if clause.empty {
+		return nil, true
+	}
+	c := QueryCtx{Idx: idx}
+	var lists [][]int32
+	for _, field := range clause.fields {
+		qtokens := c.analyzeField(field, nil, clause.text)
+		if len(qtokens) == 0 {
+			continue
+		}
+		postings := textPostings(idx, field)
+		if postings == nil {
+			return nil, false
+		}
+		for _, qt := range qtokens {
+			if list := postings[qt]; len(list) > 0 {
+				lists = append(lists, list)
+			}
+		}
+	}
+	return unionOrdinalLists(lists, len(idx.Order)), true
+}
+
+func multiMatchCandidates(idx *model.Index, query map[string]any) ([]int32, bool) {
+	clause, ok := parseMultiMatchClause(idx, query)
+	if !ok {
+		return nil, false
+	}
+	return clause.candidates(idx)
+}
+
+type ordinalClauseFn func(*model.Index) ([]int32, bool)
+type postingClauseFn func(*model.Index) ([]model.Posting, bool)
+
+func classifyBoolClause(idx *model.Index, q map[string]any) (ordinalClauseFn, postingClauseFn, bool) {
+	if all, ok := q["match_all"].(map[string]any); len(q) == 1 && ok && all != nil {
+		return nil, nil, true
+	}
+	if clause, ok := parseKeywordClause(idx, q, true); ok {
+		return clause.candidates, nil, true
+	}
+	if clause, ok := parseTextMatchClause(idx, q); ok {
+		return clause.candidates, nil, true
+	}
+	if clause, ok := parseMultiMatchClause(idx, q); ok {
+		return clause.candidates, nil, true
+	}
+	if clause, ok := parsePhraseClause(idx, q); ok {
+		return clause.candidates, nil, true
+	}
+	if _, ok := q["range"]; ok {
+		if fn, safe := parseRangeClause(idx, q); safe {
+			return nil, fn, true
+		}
+	}
+	if _, ok := q["geo_distance"]; ok {
+		if fn, safe := parseGeoClause(idx, q); safe {
+			return nil, fn, true
+		}
+	}
+	if _, ok := q["geo_bounding_box"]; ok {
+		if fn, safe := parseGeoClause(idx, q); safe {
+			return nil, fn, true
+		}
+	}
+	return nil, nil, false
+}
+
+func boolCandidates(idx *model.Index, query map[string]any) candidateSet {
 	body, _ := query["bool"].(map[string]any)
 	if len(query) != 1 || len(body) == 0 {
-		return nil, false
+		return candidateSet{}
 	}
 	for key := range body {
 		switch key {
 		case "must", "filter", "should", "must_not", "minimum_should_match", "boost", "adjust_pure_negative", "_name":
 		default:
-			return nil, false
+			return candidateSet{}
 		}
 	}
-	var required []keywordClause
+	var fastClauses []ordinalClauseFn
+	var scanClauses []postingClauseFn
 	for _, key := range []string{"must", "filter", "should", "must_not"} {
 		for _, raw := range AsQueryList(body[key]) {
 			q, _ := raw.(map[string]any)
-			if all, ok := q["match_all"].(map[string]any); len(q) == 1 && ok && all != nil {
-				continue
-			}
-			clause, safe := parseKeywordClause(idx, q, true)
+			fastFn, scanFn, safe := classifyBoolClause(idx, q)
 			if !safe {
 				// Keep evaluator errors visible for clauses that may fail during
 				// evaluation, including clauses that aren't used for selection.
-				return nil, false
+				return candidateSet{}
 			}
 			if key == "must" || key == "filter" {
-				required = append(required, clause)
+				if fastFn != nil {
+					fastClauses = append(fastClauses, fastFn)
+				} else if scanFn != nil {
+					scanClauses = append(scanClauses, scanFn)
+				}
 			}
 		}
 	}
-	var best []model.Posting
-	indexed := false
-	for _, clause := range required {
-		if candidates, ok := clause.candidates(idx); ok && (!indexed || len(candidates) < len(best)) {
-			best, indexed = candidates, true
-			if len(best) == 0 {
-				break
+	if len(fastClauses) > 0 {
+		lists := make([][]int32, 0, len(fastClauses))
+		for _, fn := range fastClauses {
+			ords, ok := fn(idx)
+			if !ok {
+				continue
 			}
+			if len(ords) == 0 {
+				return candidateSet{ordinals: nil, ok: true}
+			}
+			lists = append(lists, ords)
+		}
+		if len(lists) > 0 {
+			return candidateSet{ordinals: intersectOrdinalLists(lists), ok: true}
 		}
 	}
-	return best, indexed
+	if len(scanClauses) > 0 {
+		var best []model.Posting
+		indexed := false
+		for _, fn := range scanClauses {
+			if postings, ok := fn(idx); ok && (!indexed || len(postings) < len(best)) {
+				best, indexed = postings, true
+				if len(best) == 0 {
+					break
+				}
+			}
+		}
+		if indexed {
+			return candidateSet{postings: best, ok: true}
+		}
+	}
+	return candidateSet{}
 }
 
-func unionPostings(postings map[string][]model.Posting, terms, order []string) []model.Posting {
+func unionOrdinals(postings map[string][]int32, terms []string, orderLen int) []int32 {
 	if len(terms) == 1 {
 		return postings[terms[0]]
 	}
 	seenTerms := make(map[string]struct{}, len(terms))
-	lists := make([][]model.Posting, 0, len(terms))
-	first, last, entries := len(order), 0, 0
+	lists := make([][]int32, 0, len(terms))
 	for _, term := range terms {
 		list := postings[term]
 		_, seen := seenTerms[term]
@@ -161,40 +501,57 @@ func unionPostings(postings map[string][]model.Posting, terms, order []string) [
 		}
 		seenTerms[term] = struct{}{}
 		lists = append(lists, list)
-		first = min(first, list[0].Ordinal)
-		last = max(last, list[len(list)-1].Ordinal)
-		entries += len(list)
 	}
+	return unionOrdinalLists(lists, orderLen)
+}
+
+func unionOrdinalLists(lists [][]int32, orderLen int) []int32 {
 	switch len(lists) {
 	case 0:
 		return nil
 	case 1:
 		return lists[0]
 	}
+	first, last, entries := int32(orderLen), int32(0), 0
+	for _, list := range lists {
+		if len(list) == 0 {
+			continue
+		}
+		if list[0] < first {
+			first = list[0]
+		}
+		if list[len(list)-1] > last {
+			last = list[len(list)-1]
+		}
+		entries += len(list)
+	}
+	if entries == 0 {
+		return nil
+	}
 	// A bitmap emits dense unions in document order without a hash table
 	// of ordinals or a sort. Sparse unions avoid scanning a large empty span.
-	if (last-first)/32 <= entries {
-		return densePostingUnion(lists, first, last, order)
+	if int(last-first)/32 <= entries {
+		return denseOrdinalUnion(lists, first, last)
 	}
-	seen := make(map[int]bool, entries)
-	candidates := make([]model.Posting, 0, entries)
+	seen := make(map[int32]struct{}, entries)
+	candidates := make([]int32, 0, entries)
 	for _, list := range lists {
-		for _, posting := range list {
-			if !seen[posting.Ordinal] {
-				seen[posting.Ordinal] = true
-				candidates = append(candidates, posting)
+		for _, ord := range list {
+			if _, ok := seen[ord]; !ok {
+				seen[ord] = struct{}{}
+				candidates = append(candidates, ord)
 			}
 		}
 	}
-	slices.SortFunc(candidates, func(a, b model.Posting) int { return a.Ordinal - b.Ordinal })
+	slices.Sort(candidates)
 	return candidates
 }
 
-func densePostingUnion(lists [][]model.Posting, first, last int, order []string) []model.Posting {
-	words := make([]uint64, (last-first)/64+1)
+func denseOrdinalUnion(lists [][]int32, first, last int32) []int32 {
+	words := make([]uint64, int(last-first)/64+1)
 	for _, list := range lists {
-		for _, posting := range list {
-			offset := posting.Ordinal - first
+		for _, ord := range list {
+			offset := int(ord - first)
 			words[offset/64] |= 1 << (offset % 64)
 		}
 	}
@@ -202,56 +559,146 @@ func densePostingUnion(lists [][]model.Posting, first, last int, order []string)
 	for _, word := range words {
 		count += bits.OnesCount64(word)
 	}
-	candidates := make([]model.Posting, 0, count)
+	candidates := make([]int32, 0, count)
 	for i, word := range words {
 		for word != 0 {
-			ordinal := first + 64*i + bits.TrailingZeros64(word)
-			candidates = append(candidates, model.Posting{ID: order[ordinal], Ordinal: ordinal})
+			ordinal := first + int32(64*i+bits.TrailingZeros64(word))
+			candidates = append(candidates, ordinal)
 			word &= word - 1
 		}
 	}
 	return candidates
 }
 
-func phraseCandidates(idx *model.Index, query map[string]any) ([]model.Posting, bool) {
+func intersectPostingsTerms(postings map[string][]int32, terms []string) []int32 {
+	seen := make(map[string]struct{}, len(terms))
+	lists := make([][]int32, 0, len(terms))
+	for _, term := range terms {
+		if _, ok := seen[term]; ok {
+			continue
+		}
+		seen[term] = struct{}{}
+		list := postings[term]
+		if len(list) == 0 {
+			return nil
+		}
+		lists = append(lists, list)
+	}
+	return intersectOrdinalLists(lists)
+}
+
+func intersectOrdinalLists(lists [][]int32) []int32 {
+	if len(lists) == 0 {
+		return nil
+	}
+	if len(lists) == 1 {
+		return lists[0]
+	}
+	slices.SortFunc(lists, func(a, b []int32) int { return len(a) - len(b) })
+	cur := lists[0]
+	for _, next := range lists[1:] {
+		cur = intersectTwoOrdinals(cur, next)
+		if len(cur) == 0 {
+			return nil
+		}
+	}
+	return cur
+}
+
+func intersectTwoOrdinals(a, b []int32) []int32 {
+	if len(a) > len(b) {
+		a, b = b, a
+	}
+	if len(a) == 0 {
+		return nil
+	}
+	out := make([]int32, 0, len(a))
+	if len(b) > len(a)*8 {
+		lo := 0
+		for _, x := range a {
+			idx, found := slices.BinarySearch(b[lo:], x)
+			lo += idx
+			if found {
+				out = append(out, x)
+				lo++
+			}
+			if lo >= len(b) {
+				break
+			}
+		}
+		return out
+	}
+	i, j := 0, 0
+	for i < len(a) && j < len(b) {
+		if a[i] == b[j] {
+			out = append(out, a[i])
+			i++
+			j++
+		} else if a[i] < b[j] {
+			i++
+		} else {
+			j++
+		}
+	}
+	return out
+}
+
+type phraseClause struct {
+	field  string
+	tokens []analysis.Token
+}
+
+func parsePhraseClause(idx *model.Index, query map[string]any) (phraseClause, bool) {
 	body, _ := query["match_phrase"].(map[string]any)
 	if len(query) != 1 || len(body) != 1 {
-		return nil, false
+		return phraseClause{}, false
 	}
 	for field, raw := range body {
 		def, _ := mapping.FieldDef(idx, field)
 		if opts := def["index_options"]; opts == "docs" || opts == "freqs" {
-			return nil, false
+			return phraseClause{}, false
 		}
 		ft, _ := def["type"].(string)
 		if ft != "text" && ft != "match_only_text" && ft != "search_as_you_type" {
-			return nil, false
+			return phraseClause{}, false
 		}
 		text, opts := QueryText(raw)
 		if options, ok := opts.(map[string]any); ok {
 			if slop, ok := jsonv.ToFloat(options["slop"]); ok && slop < 0 {
-				return nil, false
+				return phraseClause{}, false
 			}
 		}
 		c := QueryCtx{Idx: idx}
 		phrase := c.preparePhrase(c.quoteAnalyzerName(field, opts), text)
 		if phrase.hasSynonyms || len(phrase.tokens) == 0 {
-			return nil, false
+			return phraseClause{}, false
 		}
-		postings := textPostings(idx, field)
-		if postings == nil {
-			return nil, false
-		}
-		// A matching phrase must contain even its rarest required token.
-		candidates := postings[phrase.tokens[0].Term]
-		for _, token := range phrase.tokens[1:] {
-			if found := postings[token.Term]; len(found) < len(candidates) {
-				candidates = found
-			}
-		}
-		return candidates, true
+		return phraseClause{field: field, tokens: phrase.tokens}, true
 	}
-	return nil, false
+	return phraseClause{}, false
+}
+
+func (clause phraseClause) candidates(idx *model.Index) ([]int32, bool) {
+	postings := textPostings(idx, clause.field)
+	if postings == nil {
+		return nil, false
+	}
+	// A matching phrase must contain even its rarest required token.
+	candidates := postings[clause.tokens[0].Term]
+	for _, token := range clause.tokens[1:] {
+		if found := postings[token.Term]; len(found) < len(candidates) {
+			candidates = found
+		}
+	}
+	return candidates, true
+}
+
+func phraseCandidates(idx *model.Index, query map[string]any) ([]int32, bool) {
+	clause, ok := parsePhraseClause(idx, query)
+	if !ok {
+		return nil, false
+	}
+	return clause.candidates(idx)
 }
 
 // TextTermCandidates returns documents with any of the already analyzed terms.
@@ -260,10 +707,15 @@ func TextTermCandidates(idx *model.Index, field string, terms []string) ([]model
 	if postings == nil {
 		return nil, false
 	}
-	return unionPostings(postings, terms, idx.Order), true
+	ords := unionOrdinals(postings, terms, len(idx.Order))
+	out := make([]model.Posting, len(ords))
+	for i, ord := range ords {
+		out[i] = model.Posting{ID: idx.Order[ord], Ordinal: int(ord)}
+	}
+	return out, true
 }
 
-func textPostings(idx *model.Index, field string) map[string][]model.Posting {
+func textPostings(idx *model.Index, field string) map[string][]int32 {
 	def, _ := mapping.FieldDef(idx, field)
 	ft, _ := def["type"].(string)
 	if (ft != "text" && ft != "match_only_text" && ft != "search_as_you_type") || def["index"] == false || strings.HasPrefix(field, "_") {
@@ -336,6 +788,120 @@ func inlineKeywordTerms(idx *model.Index, query map[string]any) (string, []strin
 		}
 	}
 	return field, terms, true
+}
+
+func parseGeoClause(idx *model.Index, query map[string]any) (postingClauseFn, bool) {
+	if len(query) != 1 {
+		return nil, false
+	}
+	if bm, ok := query["geo_distance"].(map[string]any); ok {
+		if !isSafeGeoDistance(idx, bm) {
+			return nil, false
+		}
+		return func(i *model.Index) ([]model.Posting, bool) {
+			return geoDistanceCandidates(i, bm)
+		}, true
+	}
+	if bm, ok := query["geo_bounding_box"].(map[string]any); ok {
+		if !isSafeGeoBoundingBox(idx, bm) {
+			return nil, false
+		}
+		return func(i *model.Index) ([]model.Posting, bool) {
+			return geoBoundingBoxCandidates(i, bm)
+		}, true
+	}
+	return nil, false
+}
+
+func isSafeGeoDistance(idx *model.Index, bm map[string]any) bool {
+	distance, hasDist := parseDistanceMeters(bm["distance"])
+	if !hasDist || math.IsNaN(distance) || math.IsInf(distance, 0) || distance < 0 {
+		return false
+	}
+	field := ""
+	var pointRaw any
+	for k, v := range bm {
+		switch k {
+		case "distance", "distance_type", "boost", "_name", "validation_method", "ignore_unmapped":
+			continue
+		}
+		if field != "" {
+			return false
+		}
+		field = k
+		pointRaw = v
+	}
+	if !isPlainGeoPointField(idx, field) {
+		return false
+	}
+	lat, lon, ok := GeoPointOf(pointRaw)
+	return ok && lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180
+}
+
+func isSafeGeoBoundingBox(idx *model.Index, bm map[string]any) bool {
+	_, _, _, _, _, ok := parseGeoBBoxSpec(idx, bm)
+	return ok
+}
+
+func parseGeoBBoxSpec(idx *model.Index, bm map[string]any) (field string, bottom, top, left, right float64, ok bool) {
+	var spec map[string]any
+	for k, v := range bm {
+		switch k {
+		case "boost", "_name", "validation_method", "type", "ignore_unmapped":
+			continue
+		}
+		if field != "" {
+			return "", 0, 0, 0, 0, false
+		}
+		field = k
+		spec, _ = v.(map[string]any)
+	}
+	if spec == nil || !isPlainGeoPointField(idx, field) {
+		return "", 0, 0, 0, 0, false
+	}
+	haveTop, haveLeft, haveBottom, haveRight := false, false, false, false
+	corner := func(key string) (float64, float64, bool) {
+		v, exists := spec[key]
+		if !exists {
+			return 0, 0, false
+		}
+		return GeoPointOf(v)
+	}
+	if lat, lon, ok2 := corner("top_left"); ok2 {
+		top, left, haveTop, haveLeft = lat, lon, true, true
+	}
+	if lat, lon, ok2 := corner("bottom_right"); ok2 {
+		bottom, right, haveBottom, haveRight = lat, lon, true, true
+	}
+	if lat, lon, ok2 := corner("top_right"); ok2 {
+		top, right, haveTop, haveRight = lat, lon, true, true
+	}
+	if lat, lon, ok2 := corner("bottom_left"); ok2 {
+		bottom, left, haveBottom, haveLeft = lat, lon, true, true
+	}
+	if !(haveTop && haveLeft && haveBottom && haveRight) {
+		if w, ok2 := spec["wkt"].(string); ok2 {
+			t, l, b, r, ok3 := mapping.ParseWktBBox(w)
+			if ok3 {
+				top, left, bottom, right = t, l, b, r
+				haveTop, haveLeft, haveBottom, haveRight = true, true, true, true
+			}
+		}
+	}
+	if !(haveTop && haveLeft && haveBottom && haveRight) {
+		var ok1, ok2, ok3, ok4 bool
+		top, ok1 = jsonv.ToFloat(spec["top"])
+		left, ok2 = jsonv.ToFloat(spec["left"])
+		bottom, ok3 = jsonv.ToFloat(spec["bottom"])
+		right, ok4 = jsonv.ToFloat(spec["right"])
+		if !(ok1 && ok2 && ok3 && ok4) {
+			return "", 0, 0, 0, 0, false
+		}
+	}
+	if top < bottom || top > 90 || bottom < -90 || left < -180 || left > 180 || right < -180 || right > 180 {
+		return "", 0, 0, 0, 0, false
+	}
+	return field, bottom, top, left, right, true
 }
 
 func geoCandidates(idx *model.Index, query map[string]any) ([]model.Posting, bool) {
@@ -501,7 +1067,7 @@ func isNumericOrDateType(ftype string) bool {
 	return false
 }
 
-func rangeCandidates(idx *model.Index, query map[string]any) ([]model.Posting, bool) {
+func parseRangeClause(idx *model.Index, query map[string]any) (postingClauseFn, bool) {
 	if len(query) != 1 {
 		return nil, false
 	}
@@ -513,6 +1079,14 @@ func rangeCandidates(idx *model.Index, query map[string]any) ([]model.Posting, b
 	cond, ok := rawCond.(map[string]any)
 	if !ok || field == "" || strings.HasPrefix(field, "_") || strings.Contains(field, "#") {
 		return nil, false
+	}
+	for k := range cond {
+		switch k {
+		case "gte", "gt", "lte", "lt", "from", "to", "include_lower", "include_upper",
+			"boost", "time_zone", "format", "_name":
+		default:
+			return nil, false
+		}
 	}
 	if _, nested := nestedAncestorPath(idx, field); nested {
 		return nil, false
@@ -560,12 +1134,22 @@ func rangeCandidates(idx *model.Index, query map[string]any) ([]model.Posting, b
 		slack := math.Max(math.Abs(f)*1e-6, 1.0)
 		hi = f + slack
 	}
-	if lo > hi {
-		return nil, true
-	}
-	numIdx := idx.FieldNumericIndex(field, jsonv.ToFloat)
-	if numIdx == nil {
+	return func(i *model.Index) ([]model.Posting, bool) {
+		if lo > hi {
+			return nil, true
+		}
+		numIdx := i.FieldNumericIndex(field, jsonv.ToFloat)
+		if numIdx == nil {
+			return nil, false
+		}
+		return numIdx.QueryRange(lo, hi), true
+	}, true
+}
+
+func rangeCandidates(idx *model.Index, query map[string]any) ([]model.Posting, bool) {
+	fn, ok := parseRangeClause(idx, query)
+	if !ok {
 		return nil, false
 	}
-	return numIdx.QueryRange(lo, hi), true
+	return fn(idx)
 }

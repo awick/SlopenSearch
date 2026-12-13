@@ -16,7 +16,7 @@ func TestPostingsApplyTrackedChangesAfterRefresh(t *testing.T) {
 		idx.DocValues[id] = map[string][]any{"tag": {"live"}}
 	}
 	visits := 0
-	lookup := func() map[string][]Posting {
+	lookup := func() map[string][]int32 {
 		return idx.FieldPostings("tag", "keyword", func(values []any, add func(string)) bool {
 			visits++
 			for _, v := range values {
@@ -54,7 +54,7 @@ func TestPostingsApplyTrackedChangesAfterRefresh(t *testing.T) {
 	if got := len(postings["live"]); got != 126 {
 		t.Fatalf("refreshed live count = %d", got)
 	}
-	if want := []Posting{{ID: "1", Ordinal: 1}, {ID: "added", Ordinal: 128}}; !reflect.DeepEqual(postings["updated"], want) {
+	if want := []int32{1, 128}; !reflect.DeepEqual(postings["updated"], want) {
 		t.Fatalf("updated postings = %v, want %v", postings["updated"], want)
 	}
 	if visits > 5 {
