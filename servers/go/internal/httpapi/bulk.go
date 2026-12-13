@@ -1,12 +1,12 @@
 package httpapi
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"strconv"
-	"strings"
 
 	"slopensearch/internal/apierr"
 	"slopensearch/internal/jsonv"
@@ -14,6 +14,19 @@ import (
 	"slopensearch/internal/model"
 	"slopensearch/internal/ojson"
 	"slopensearch/internal/search"
+)
+
+var (
+	bulkAllowedMeta = map[string]bool{
+		"_index": true, "_id": true, "routing": true, "version": true,
+		"version_type": true, "if_seq_no": true, "if_primary_term": true, "pipeline": true,
+		"require_alias": true, "retry_on_conflict": true, "_source": true,
+	}
+	bulkAllowedUpdate = map[string]bool{
+		"doc": true, "upsert": true, "script": true,
+		"scripted_upsert": true, "doc_as_upsert": true, "detect_noop": true,
+		"_source": true, "retry_on_conflict": true,
+	}
 )
 
 type bulkAction struct {
@@ -43,20 +56,43 @@ func (s *Server) handleBulk(w http.ResponseWriter, r *http.Request, pathIndex st
 		writeError(w, &apierr.Error{Type: "parse_exception", Status: 400, Reason: "request body is required"})
 		return
 	}
-	if !strings.HasSuffix(string(raw), "\n") {
+	if raw[len(raw)-1] != '\n' {
 		writeError(w, &apierr.Error{Type: "illegal_argument_exception", Status: 400,
 			Reason: "The bulk request must be terminated by a newline [\\n]"})
 		return
 	}
-	lines := strings.Split(string(raw), "\n")
-	actions := []bulkAction{}
-	for i := 0; i < len(lines); i++ {
-		line := strings.TrimSuffix(lines[i], "\r")
-		if strings.TrimSpace(line) == "" {
+	estActions := bytes.Count(raw, []byte{'\n'}) / 2
+	if estActions < 8 {
+		estActions = 8
+	}
+	actions := make([]bulkAction, 0, estActions)
+	lineNo := 0
+	rem := raw
+	nextLine := func() ([]byte, bool) {
+		if len(rem) == 0 {
+			return nil, false
+		}
+		lineNo++
+		nl := bytes.IndexByte(rem, '\n')
+		if nl < 0 {
+			line := rem
+			rem = nil
+			return line, true
+		}
+		line := rem[:nl]
+		rem = rem[nl+1:]
+		return line, true
+	}
+	for {
+		rawLine, ok := nextLine()
+		if !ok {
+			break
+		}
+		line := bytes.TrimSuffix(rawLine, []byte{'\r'})
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
 			continue
 		}
-		lineNo := i + 1
-		trimmed := strings.TrimSpace(line)
 		if trimmed[0] != '{' {
 			found := "VALUE_STRING"
 			switch trimmed[0] {
@@ -75,7 +111,7 @@ func (s *Server) handleBulk(w http.ResponseWriter, r *http.Request, pathIndex st
 		}
 		op, meta, perr := parseBulkActionLine(trimmed)
 		if perr != nil {
-			if t := mapping.FindNonStandardToken([]byte(line)); t != nil {
+			if t := mapping.FindNonStandardToken(line); t != nil {
 				writeError(w, t.Cause())
 				return
 			}
@@ -90,11 +126,8 @@ func (s *Server) handleBulk(w http.ResponseWriter, r *http.Request, pathIndex st
 				Reason: fmt.Sprintf("Malformed action/metadata line [%d], expected one of [create, delete, index, update] but found [%s]", lineNo, op)})
 			return
 		}
-		allowed := map[string]bool{"_index": true, "_id": true, "routing": true, "version": true,
-			"version_type": true, "if_seq_no": true, "if_primary_term": true, "pipeline": true,
-			"require_alias": true, "retry_on_conflict": true, "_source": true}
 		for k := range meta {
-			if !allowed[k] {
+			if !bulkAllowedMeta[k] {
 				writeError(w, &apierr.Error{Type: "illegal_argument_exception", Status: 400,
 					Reason: fmt.Sprintf("Action/metadata line [%d] contains an unknown parameter [%s]", lineNo, k)})
 				return
@@ -134,21 +167,26 @@ func (s *Server) handleBulk(w http.ResponseWriter, r *http.Request, pathIndex st
 		}
 		a := bulkAction{line: lineNo, op: op, meta: meta, indexName: idxName, id: id, idGiven: idGiven}
 		if op != "delete" {
-			if i+1 >= len(lines) || strings.TrimSpace(strings.TrimSuffix(lines[i+1], "\r")) == "" {
+			rawSrc, hasSrc := nextLine()
+			if !hasSrc {
 				writeError(w, &apierr.Error{Type: "action_request_validation_exception", Status: 400,
 					Reason: "Validation Failed: 1: no requests added;"})
 				return
 			}
-			i++
-			srcLine := strings.TrimSpace(strings.TrimSuffix(lines[i], "\r"))
+			srcRaw := bytes.TrimSuffix(rawSrc, []byte{'\r'})
+			srcTrimmed := bytes.TrimSpace(srcRaw)
+			if len(srcTrimmed) == 0 {
+				writeError(w, &apierr.Error{Type: "action_request_validation_exception", Status: 400,
+					Reason: "Validation Failed: 1: no requests added;"})
+				return
+			}
 			var srcAny any
-			if err := jsonv.Unmarshal([]byte(srcLine), &srcAny); err != nil {
+			if err := jsonv.Unmarshal(srcTrimmed, &srcAny); err != nil {
 				a.sourceErr = &apierr.Error{Type: "mapper_parsing_exception", Status: 400,
 					Reason:   "Failed to parse request body",
 					CausedBy: &apierr.Error{Type: "json_parse_exception", Reason: err.Error()}}
 				// Jackson's non-standard tokens: an update body is parsed with
 				// the request and fails it; an index source fails its item.
-				srcRaw := []byte(strings.TrimSuffix(lines[i], "\r"))
 				if t := mapping.FindNonStandardToken(srcRaw); t != nil {
 					if op == "update" {
 						writeError(w, t.ObjectParserError("UpdateRequest"))
@@ -163,11 +201,8 @@ func (s *Server) handleBulk(w http.ResponseWriter, r *http.Request, pathIndex st
 						Reason: "Failed to parse request body"}
 				} else if op == "update" {
 					a.updateBody = src
-					allowedUp := map[string]bool{"doc": true, "upsert": true, "script": true,
-						"scripted_upsert": true, "doc_as_upsert": true, "detect_noop": true,
-						"_source": true, "retry_on_conflict": true}
 					for k := range src {
-						if !allowedUp[k] {
+						if !bulkAllowedUpdate[k] {
 							writeError(w, &apierr.Error{Type: "x_content_parse_exception", Status: 400,
 								Reason: "[UpdateRequest] unknown field [" + k + "]"})
 							return
@@ -219,24 +254,30 @@ func (s *Server) handleBulk(w http.ResponseWriter, r *http.Request, pathIndex st
 	writeJSON(w, 200, resp)
 }
 
-func parseBulkActionLine(line string) (string, map[string]any, *apierr.Error) {
-	dec := json.NewDecoder(strings.NewReader(line))
-	dec.UseNumber()
-	tok, err := dec.Token()
-	if err != nil {
+func parseBulkActionLine(line []byte) (string, map[string]any, *apierr.Error) {
+	var all map[string]any
+	if err := jsonv.Unmarshal(line, &all); err != nil {
 		return "", nil, &apierr.Error{Type: "illegal_argument_exception", Status: 400, Reason: err.Error()}
 	}
-	if d, ok := tok.(json.Delim); !ok || d != '{' {
-		return "", nil, &apierr.Error{Type: "illegal_argument_exception", Status: 400, Reason: "expected START_OBJECT"}
-	}
-	kt, err := dec.Token()
-	if err != nil {
+	if len(all) == 0 {
 		return "", nil, &apierr.Error{Type: "illegal_argument_exception", Status: 400, Reason: "expected action name"}
 	}
-	op, _ := kt.(string)
-	var all map[string]any
-	if err := jsonv.Unmarshal([]byte(line), &all); err != nil {
-		return "", nil, &apierr.Error{Type: "illegal_argument_exception", Status: 400, Reason: err.Error()}
+	var op string
+	if len(all) == 1 {
+		for k := range all {
+			op = k
+		}
+	} else {
+		dec := json.NewDecoder(bytes.NewReader(line))
+		dec.UseNumber()
+		if _, err := dec.Token(); err != nil {
+			return "", nil, &apierr.Error{Type: "illegal_argument_exception", Status: 400, Reason: err.Error()}
+		}
+		kt, err := dec.Token()
+		if err != nil {
+			return "", nil, &apierr.Error{Type: "illegal_argument_exception", Status: 400, Reason: "expected action name"}
+		}
+		op, _ = kt.(string)
 	}
 	meta, _ := all[op].(map[string]any)
 	if meta == nil {
@@ -352,15 +393,20 @@ func bulkIfSeq(idx *model.Index, id string, meta map[string]any) *apierr.Error {
 	return nil
 }
 
+var bulkDefaultShards = ojson.Object{{"total", 1}, {"successful", 1}, {"failed", 0}}
+
 func bulkItem(op, index, id string, version, seq, term int64, result string, status int, forced bool) ojson.Object {
-	it := ojson.Object{{"_index", index}, {"_id", id}, {"_version", version}, {"result", result}}
 	if forced {
-		it = append(it, ojson.KV{"forced_refresh", true})
+		return ojson.Object{
+			{"_index", index}, {"_id", id}, {"_version", version}, {"result", result},
+			{"forced_refresh", true},
+			{"_shards", bulkDefaultShards}, {"_seq_no", seq}, {"_primary_term", term}, {"status", status},
+		}
 	}
-	it = append(it,
-		ojson.KV{"_shards", map[string]any{"total": 1, "successful": 1, "failed": 0}},
-		ojson.KV{"_seq_no", seq}, ojson.KV{"_primary_term", term}, ojson.KV{"status", status})
-	return it
+	return ojson.Object{
+		{"_index", index}, {"_id", id}, {"_version", version}, {"result", result},
+		{"_shards", bulkDefaultShards}, {"_seq_no", seq}, {"_primary_term", term}, {"status", status},
+	}
 }
 
 func bulkErrItem(op, index string, id any, e *apierr.Error) ojson.Object {
