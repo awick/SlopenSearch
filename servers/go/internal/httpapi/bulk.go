@@ -110,56 +110,68 @@ func (s *Server) handleBulk(w http.ResponseWriter, r *http.Request, pathIndex st
 				Reason: fmt.Sprintf("Malformed action/metadata line [%d], expected START_OBJECT but found [%s]", lineNo, found)})
 			return
 		}
-		op, meta, perr := parseBulkActionLine(trimmed)
-		if perr != nil {
-			if t := mapping.FindNonStandardToken(line); t != nil {
-				writeError(w, t.Cause())
+		var op, idxName, id string
+		var idGiven bool
+		var meta map[string]any
+		if fop, fidx, fid, fidGiven, fastOK := parseBulkActionFast(trimmed); fastOK {
+			op = fop
+			idxName = pathIndex
+			if fidx != "" {
+				idxName = fidx
+			}
+			id = fid
+			idGiven = fidGiven
+		} else {
+			var perr *apierr.Error
+			op, meta, perr = parseBulkActionLine(trimmed)
+			if perr != nil {
+				if t := mapping.FindNonStandardToken(line); t != nil {
+					writeError(w, t.Cause())
+					return
+				}
+				perr.Reason = fmt.Sprintf("Malformed action/metadata line [%d], %s", lineNo, perr.Reason)
+				writeError(w, perr)
 				return
 			}
-			perr.Reason = fmt.Sprintf("Malformed action/metadata line [%d], %s", lineNo, perr.Reason)
-			writeError(w, perr)
-			return
-		}
-		switch op {
-		case "index", "create", "delete", "update":
-		default:
-			writeError(w, &apierr.Error{Type: "illegal_argument_exception", Status: 400,
-				Reason: fmt.Sprintf("Malformed action/metadata line [%d], expected one of [create, delete, index, update] but found [%s]", lineNo, op)})
-			return
-		}
-		for k := range meta {
-			if !bulkAllowedMeta[k] {
+			switch op {
+			case "index", "create", "delete", "update":
+			default:
 				writeError(w, &apierr.Error{Type: "illegal_argument_exception", Status: 400,
-					Reason: fmt.Sprintf("Action/metadata line [%d] contains an unknown parameter [%s]", lineNo, k)})
+					Reason: fmt.Sprintf("Malformed action/metadata line [%d], expected one of [create, delete, index, update] but found [%s]", lineNo, op)})
 				return
 			}
-		}
-		if v, ok := meta["_source"]; ok {
-			switch v.(type) {
-			case []any:
-				writeError(w, &apierr.Error{Type: "illegal_argument_exception", Status: 400,
-					Reason: "expected a simple value for field [_source] but found [START_ARRAY]"})
-				return
-			case map[string]any:
-				writeError(w, &apierr.Error{Type: "illegal_argument_exception", Status: 400,
-					Reason: "expected a simple value for field [_source] but found [START_OBJECT]"})
-				return
+			for k := range meta {
+				if !bulkAllowedMeta[k] {
+					writeError(w, &apierr.Error{Type: "illegal_argument_exception", Status: 400,
+						Reason: fmt.Sprintf("Action/metadata line [%d] contains an unknown parameter [%s]", lineNo, k)})
+					return
+				}
 			}
-		}
-		idxName := pathIndex
-		if v, ok := meta["_index"].(string); ok && v != "" {
-			idxName = v
+			if v, ok := meta["_source"]; ok {
+				switch v.(type) {
+				case []any:
+					writeError(w, &apierr.Error{Type: "illegal_argument_exception", Status: 400,
+						Reason: "expected a simple value for field [_source] but found [START_ARRAY]"})
+					return
+				case map[string]any:
+					writeError(w, &apierr.Error{Type: "illegal_argument_exception", Status: 400,
+						Reason: "expected a simple value for field [_source] but found [START_OBJECT]"})
+					return
+				}
+			}
+			idxName = pathIndex
+			if v, ok := meta["_index"].(string); ok && v != "" {
+				idxName = v
+			}
+			if v, ok := meta["_id"]; ok {
+				idGiven = true
+				id, _ = valueToScriptString(v)
+			}
 		}
 		if idxName == "" {
 			writeError(w, &apierr.Error{Type: "action_request_validation_exception", Status: 400,
 				Reason: "Validation Failed: 1: index is missing;"})
 			return
-		}
-		id := ""
-		idGiven := false
-		if v, ok := meta["_id"]; ok {
-			idGiven = true
-			id, _ = valueToScriptString(v)
 		}
 		if (op == "delete" || op == "update") && !idGiven {
 			writeError(w, &apierr.Error{Type: "action_request_validation_exception", Status: 400,
@@ -254,6 +266,112 @@ func (s *Server) handleBulk(w http.ResponseWriter, r *http.Request, pathIndex st
 		resp = append(resp, ojson.KV{"ingest_took", int64(0)})
 	}
 	writeJSON(w, 200, resp)
+}
+
+// parseBulkActionFast parses common action lines of the form
+// {"index":{"_index":"...","_id":"..."}} without allocating a json.Decoder or
+// metadata map. Returns ok=false for escaped strings, extra keys, or anything
+// unusual so the caller falls back to parseBulkActionLine.
+func parseBulkActionFast(b []byte) (op, idxName, id string, idGiven, ok bool) {
+	skipWS := func(i int) int {
+		for i < len(b) && (b[i] == ' ' || b[i] == '\t') {
+			i++
+		}
+		return i
+	}
+	readStr := func(i int) ([]byte, int, bool) {
+		if i >= len(b) || b[i] != '"' {
+			return nil, i, false
+		}
+		i++
+		start := i
+		for i < len(b) {
+			c := b[i]
+			if c == '"' {
+				return b[start:i], i + 1, true
+			}
+			if c == '\\' || c < 0x20 {
+				return nil, i, false
+			}
+			i++
+		}
+		return nil, i, false
+	}
+	i := skipWS(0)
+	if i >= len(b) || b[i] != '{' {
+		return "", "", "", false, false
+	}
+	i = skipWS(i + 1)
+	opBytes, i, good := readStr(i)
+	if !good {
+		return "", "", "", false, false
+	}
+	switch string(opBytes) {
+	case "index":
+		op = "index"
+	case "create":
+		op = "create"
+	case "delete":
+		op = "delete"
+	case "update":
+		op = "update"
+	default:
+		return "", "", "", false, false
+	}
+	i = skipWS(i)
+	if i >= len(b) || b[i] != ':' {
+		return "", "", "", false, false
+	}
+	i = skipWS(i + 1)
+	if i >= len(b) || b[i] != '{' {
+		return "", "", "", false, false
+	}
+	i = skipWS(i + 1)
+	first := true
+	for i < len(b) && b[i] != '}' {
+		if !first {
+			if b[i] != ',' {
+				return "", "", "", false, false
+			}
+			i = skipWS(i + 1)
+		}
+		first = false
+		keyBytes, next, good := readStr(i)
+		if !good {
+			return "", "", "", false, false
+		}
+		i = skipWS(next)
+		if i >= len(b) || b[i] != ':' {
+			return "", "", "", false, false
+		}
+		i = skipWS(i + 1)
+		valBytes, next, good := readStr(i)
+		if !good {
+			return "", "", "", false, false
+		}
+		switch string(keyBytes) {
+		case "_index":
+			idxName = string(valBytes)
+		case "_id":
+			id = string(valBytes)
+			idGiven = true
+		default:
+			return "", "", "", false, false
+		}
+		i = skipWS(next)
+	}
+	if i >= len(b) || b[i] != '}' {
+		return "", "", "", false, false
+	}
+	i = skipWS(i + 1)
+	if i >= len(b) || b[i] != '}' {
+		return "", "", "", false, false
+	}
+	i = skipWS(i + 1)
+	if i != len(b) {
+		return "", "", "", false, false
+	}
+	return op, idxName, id, idGiven, true
 }
 
 func parseBulkActionLine(line []byte) (string, map[string]any, *apierr.Error) {
@@ -539,21 +657,30 @@ func (s *Server) runBulkIndex(idx *model.Index, a bulkAction, id, routing, rv, u
 	if a.nonStdSource != nil {
 		return bulkErrItem(a.op, idx.Name, id, nonStdDocError(idx, id, pipeline, a.nonStdSource)), true
 	}
-	params := map[string]any{}
-	if pipeline != "" {
-		params["pipeline"] = pipeline
-	}
 	source := a.source
 	if source == nil {
 		source = map[string]any{}
 	}
-	src, apiErr := s.ingest.Apply(idx, source, params)
-	if apiErr != nil {
-		if apiErr.Type == "drop_processor_exception" {
-			return map[string]any{a.op: map[string]any{"_index": idx.Name, "_id": id, "_version": -3,
-				"result": "noop", "status": 200, "_shards": map[string]any{"total": 0, "successful": 0, "failed": 0}}}, false
+	defaultPipe, _ := idx.Settings["index.default_pipeline"].(string)
+	finalPipe, _ := idx.Settings["index.final_pipeline"].(string)
+	noPipeline := (pipeline == "" || pipeline == "_none") &&
+		(defaultPipe == "" || defaultPipe == "_none") &&
+		(finalPipe == "" || finalPipe == "_none")
+	src := source
+	if !noPipeline {
+		params := map[string]any{}
+		if pipeline != "" {
+			params["pipeline"] = pipeline
 		}
-		return bulkErrItem(a.op, idx.Name, id, apiErr), true
+		var apiErr *apierr.Error
+		src, apiErr = s.ingest.Apply(idx, source, params)
+		if apiErr != nil {
+			if apiErr.Type == "drop_processor_exception" {
+				return map[string]any{a.op: map[string]any{"_index": idx.Name, "_id": id, "_version": -3,
+					"result": "noop", "status": 200, "_shards": map[string]any{"total": 0, "successful": 0, "failed": 0}}}, false
+			}
+			return bulkErrItem(a.op, idx.Name, id, apiErr), true
+		}
 	}
 	if derr := validatePercolatorDocs(idx, src, nil); derr != nil {
 		return bulkErrItem(a.op, idx.Name, id, derr), true
@@ -577,11 +704,6 @@ func (s *Server) runBulkIndex(idx *model.Index, a bulkAction, id, routing, rv, u
 	if !exists {
 		idx.AppendOrder(id)
 	}
-	defaultPipe, _ := idx.Settings["index.default_pipeline"].(string)
-	finalPipe, _ := idx.Settings["index.final_pipeline"].(string)
-	noPipeline := (pipeline == "" || pipeline == "_none") &&
-		(defaultPipe == "" || defaultPipe == "_none") &&
-		(finalPipe == "" || finalPipe == "_none")
 	if noPipeline && len(a.sourceRaw) > 0 && !mapping.IndexKnnEnabled(idx) && len(idx.DocIgnored[id]) == 0 {
 		idx.SetCompactDoc(id, append([]byte(nil), a.sourceRaw...))
 	} else {

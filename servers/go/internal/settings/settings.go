@@ -23,7 +23,17 @@ func Int(settings map[string]any, key string) (int, bool) {
 // Find looks key up as "index.<key>", "<key>" and inside a nested "index"
 // object, in that order.
 func Find(settings map[string]any, key string) (any, bool) {
-	if v, ok := settings["index."+key]; ok {
+	if len(settings) == 0 {
+		return nil, false
+	}
+	if len(key) <= 58 {
+		var buf [64]byte
+		copy(buf[:], "index.")
+		n := 6 + copy(buf[6:], key)
+		if v, ok := settings[string(buf[:n])]; ok {
+			return v, true
+		}
+	} else if v, ok := settings["index."+key]; ok {
 		return v, true
 	}
 	if v, ok := settings[key]; ok {
