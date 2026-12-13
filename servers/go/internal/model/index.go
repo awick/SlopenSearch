@@ -45,11 +45,18 @@ type Index struct {
 	shardCounts  shardCountsCache
 	numericSort  numericSortCache
 	termOrdinals termOrdinalCache
+	geoIndex     geoIndexCache
 
 	Stale map[string]*DocState // last refreshed versions of documents written since (visibility.go)
 
 	pendingSince time.Time // when unrefreshed writes were first seen (refresh.go)
 	refreshGen   uint64    // bumped by every refresh (visibility.go)
+
+	// Incremental WAL tracking: records doc IDs written/deleted since the last
+	// journal persist so storage.Persist() runs in O(changed) instead of O(N).
+	walDirtyDocs     map[string]struct{}
+	walDirtySeqCount int64
+	walOrderRebuilt  bool
 }
 
 // NewIndex returns an empty index with every map allocated.
@@ -86,6 +93,32 @@ func (idx *Index) EnsureDocState() {
 	if idx.Routing == nil {
 		idx.Routing = map[string]string{}
 	}
+}
+
+// MarkWalDoc notes that document id was written or deleted so storage can
+// journal only modified documents instead of scanning the entire index.
+func (idx *Index) MarkWalDoc(id string) {
+	if idx.walDirtyDocs == nil {
+		idx.walDirtyDocs = map[string]struct{}{}
+	}
+	idx.walDirtyDocs[id] = struct{}{}
+	idx.walDirtySeqCount++
+}
+
+// MarkWalOrderRebuilt notes that idx.Order was modified non-append-only.
+func (idx *Index) MarkWalOrderRebuilt() {
+	idx.walOrderRebuilt = true
+}
+
+// TakeWalDirty returns and resets the incremental WAL dirty state.
+func (idx *Index) TakeWalDirty() (docs map[string]struct{}, seqCount int64, orderRebuilt bool) {
+	docs = idx.walDirtyDocs
+	seqCount = idx.walDirtySeqCount
+	orderRebuilt = idx.walOrderRebuilt
+	idx.walDirtyDocs = nil
+	idx.walDirtySeqCount = 0
+	idx.walOrderRebuilt = false
+	return docs, seqCount, orderRebuilt
 }
 
 // Hidden reports the index.hidden setting.

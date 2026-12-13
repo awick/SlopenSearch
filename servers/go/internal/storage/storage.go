@@ -72,11 +72,12 @@ type idxSummary struct {
 }
 
 type idxPersistState struct {
-	ptr   *model.Index
-	meta  []byte
-	sum   idxSummary
-	docs  map[string]docFP
-	order []string
+	ptr         *model.Index
+	meta        []byte
+	sum         idxSummary
+	docs        map[string]docFP
+	order       []string
+	lastNextSeq int64
 }
 
 // Store keeps a model.State durable in a data directory.
@@ -300,35 +301,68 @@ func (p *Store) diffLocked(buf *pbuf) bool {
 			st.meta = meta
 		}
 		sum := summarize(idx)
-		if sum == st.sum && st.meta != nil && len(st.docs) == len(idx.Docs) {
+		dirtyDocs, dirtySeqCount, orderRebuilt := idx.TakeWalDirty()
+		if sum == st.sum && st.meta != nil && len(st.docs) == len(idx.Docs) && len(dirtyDocs) == 0 {
 			if len(buf.b) > beforeLen && !indexAsyncDurability(idx) {
 				syncNeeded = true
 			}
 			continue
 		}
 		st.sum = sum
-		ids := make([]string, 0)
-		for id, doc := range idx.Docs {
-			fp := docFP{seq: idx.SeqNos[id], ver: idx.Versions[id], term: idx.PrimaryTerms[id], ptr: mapPtr(doc)}
-			if old, ok := st.docs[id]; ok && old == fp {
-				continue
+		seqDelta := idx.NextSeq - st.lastNextSeq
+		if st.meta != nil && len(st.docs) > 0 && len(dirtyDocs) > 0 && seqDelta >= 0 && dirtySeqCount >= seqDelta {
+			// Fast O(changed) incremental WAL path: every mutation since the
+			// last persist was logged via MarkWalDoc.
+			putIDs := make([]string, 0, len(dirtyDocs))
+			delIDs := make([]string, 0)
+			for id := range dirtyDocs {
+				if doc, ok := idx.Docs[id]; ok {
+					fp := docFP{seq: idx.SeqNos[id], ver: idx.Versions[id], term: idx.PrimaryTerms[id], ptr: mapPtr(doc)}
+					if old, had := st.docs[id]; !had || old != fp {
+						st.docs[id] = fp
+						putIDs = append(putIDs, id)
+					}
+				} else if _, had := st.docs[id]; had {
+					delete(st.docs, id)
+					delIDs = append(delIDs, id)
+				}
 			}
-			st.docs[id] = fp
-			ids = append(ids, id)
-		}
-		sort.Strings(ids)
-		for _, id := range ids {
-			encodeDocPut(buf, idx, name, id)
-		}
-		for id := range st.docs {
-			if _, ok := idx.Docs[id]; !ok {
+			sort.Strings(putIDs)
+			for _, id := range putIDs {
+				encodeDocPut(buf, idx, name, id)
+			}
+			sort.Strings(delIDs)
+			for _, id := range delIDs {
 				buf.byte(recDocDel)
 				buf.str(name)
 				buf.str(id)
-				delete(st.docs, id)
+			}
+		} else {
+			// Full-index diff fallback (initial snapshot, compaction, or untracked mutation).
+			ids := make([]string, 0)
+			for id, doc := range idx.Docs {
+				fp := docFP{seq: idx.SeqNos[id], ver: idx.Versions[id], term: idx.PrimaryTerms[id], ptr: mapPtr(doc)}
+				if old, ok := st.docs[id]; ok && old == fp {
+					continue
+				}
+				st.docs[id] = fp
+				ids = append(ids, id)
+			}
+			sort.Strings(ids)
+			for _, id := range ids {
+				encodeDocPut(buf, idx, name, id)
+			}
+			for id := range st.docs {
+				if _, ok := idx.Docs[id]; !ok {
+					buf.byte(recDocDel)
+					buf.str(name)
+					buf.str(id)
+					delete(st.docs, id)
+				}
 			}
 		}
-		p.diffOrder(buf, name, st, idx.Order)
+		st.lastNextSeq = idx.NextSeq
+		p.diffOrder(buf, name, st, idx.Order, orderRebuilt)
 		if len(buf.b) > beforeLen && !indexAsyncDurability(idx) {
 			syncNeeded = true
 		}
@@ -336,8 +370,22 @@ func (p *Store) diffLocked(buf *pbuf) bool {
 	return syncNeeded
 }
 
-func (p *Store) diffOrder(buf *pbuf, name string, st *idxPersistState, order []string) {
+func (p *Store) diffOrder(buf *pbuf, name string, st *idxPersistState, order []string, rebuilt bool) {
 	old := st.order
+	if !rebuilt {
+		if len(order) == len(old) {
+			return
+		}
+		if len(order) > len(old) {
+			suffix := order[len(old):]
+			buf.byte(recOrder)
+			buf.str(name)
+			buf.byte(1)
+			buf.strs(suffix)
+			st.order = append(st.order, suffix...)
+			return
+		}
+	}
 	if len(order) == len(old) && sameStrings(order, old) {
 		return
 	}

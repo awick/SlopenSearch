@@ -272,6 +272,7 @@ func (idx *Index) AppendOrder(id string) {
 		for i, o := range idx.Order {
 			if o == id {
 				idx.ResetPostings()
+				idx.MarkWalOrderRebuilt()
 				order := make([]string, 0, len(idx.Order))
 				order = append(order, idx.Order[:i]...)
 				idx.Order = append(order, idx.Order[i+1:]...)

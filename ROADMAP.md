@@ -37,11 +37,12 @@ opensearch-benchmark workloads (geonames) and a ratio scorecard per commit
 (`make bench-quick`, `make bench-history`). Ordered by impact:
 
 - **Inverted index, doc values, and k-NN.** Rust has phase 1–2 write-time inverted
-  indexes, numeric/date/geo-latitude columns, and direct evaluation (see
+  indexes, numeric/date/geo-latitude+longitude columns, and direct evaluation (see
   [docs/engine-design.md](docs/engine-design.md)); Go has keyword/text postings,
-  ordinal caches, and bounded field sorting. Remaining: Rust phase 3 (sort columns,
-  bucket aggregations from columns, broader direct results), Go eager indexing and
-  numeric/geo columns, `geo_bounding_box` indexing, and compact float32 + HNSW k-NN.
+  sorted `geo_point` index (`geo_distance` and `geo_bounding_box`), ordinal caches,
+  and bounded field sorting. Remaining: Rust phase 3 (sort columns, bucket
+  aggregations from columns, broader direct results), Go eager indexing and numeric
+  range columns, and compact float32 + HNSW k-NN.
 - **Memory.** Go holds ~13x the source size in RAM, Rust ~45x; both are OOM-killed
   indexing 1M docs (0.73 GB) in 8 GB. Store raw `_source` bytes compactly without
   duplicating parsed trees, and add a memory circuit breaker that answers `429`
@@ -49,10 +50,9 @@ opensearch-benchmark workloads (geonames) and a ratio scorecard per commit
 - **Per-index concurrency.** Both servers still use a store-wide `RwLock`/`RWMutex`
   for writes; move to per-index locks so writes to one index do not block searches of
   another.
-- **Write path.** Go's journal still diffs the whole state after each write, so single
-  updates slow down with index size; switch Go to operation-based journaling (done in
-  Rust via `SeqNos` write log). `index.translog.durability: async` (and
-  `SLOP_TRANSLOG_DURABILITY=async`) is now supported in both servers with 5 s
+- **Write path.** Both Go and Rust now use incremental operation-based WAL journaling
+  (`O(changed)` per request instead of full-state diffs) and support
+  `index.translog.durability: async` (and `SLOP_TRANSLOG_DURABILITY=async`) with 5 s
   background sync and flush on graceful shutdown.
 - **Lifecycle & cancellation.** Graceful `SIGTERM`/`SIGINT` shutdown and search
   cancellation on client disconnect are implemented in both servers.

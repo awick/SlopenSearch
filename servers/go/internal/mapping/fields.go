@@ -672,10 +672,35 @@ func (c *ParseContext) indexRawField(path string, def map[string]any, raw any) *
 		}
 	}
 	if typ == "geo_point" {
-		if arr, ok := raw.([]any); ok && len(arr) >= 2 {
-			if _, ok1 := jsonv.ToFloat(arr[0]); ok1 {
-				if _, ok2 := jsonv.ToFloat(arr[1]); ok2 {
-					values = []any{raw}
+		if arr, ok := raw.([]any); ok {
+			if len(arr) >= 2 {
+				if _, ok1 := jsonv.ToFloat(arr[0]); ok1 {
+					if _, ok2 := jsonv.ToFloat(arr[1]); ok2 {
+						values = []any{raw}
+					}
+				}
+			}
+			if values == nil {
+				// Multi-valued geo_point (e.g. [[lon, lat], [lon, lat]]): keep each
+				// element intact so inner [lon, lat] arrays are not flattened into scalars.
+				allPoints := len(arr) > 0
+				for _, elem := range arr {
+					sub, isArr := elem.([]any)
+					if !isArr {
+						continue
+					}
+					if len(sub) >= 2 {
+						if _, ok1 := jsonv.ToFloat(sub[0]); ok1 {
+							if _, ok2 := jsonv.ToFloat(sub[1]); ok2 {
+								continue
+							}
+						}
+					}
+					allPoints = false
+					break
+				}
+				if allPoints {
+					values = arr
 				}
 			}
 		}

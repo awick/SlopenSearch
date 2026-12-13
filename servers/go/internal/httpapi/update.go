@@ -176,6 +176,7 @@ func (s *Server) handleUpdateDoc(w http.ResponseWriter, r *http.Request, name, i
 		}
 		idx.AppendOrder(id)
 		idx.Docs[id] = src
+		idx.MarkWalDoc(id)
 		delete(idx.RawDocs, id)
 		idx.Versions[id] = 1
 		seq := idx.AllocSeqNo()
@@ -225,6 +226,7 @@ func (s *Server) handleUpdateDoc(w http.ResponseWriter, r *http.Request, name, i
 		ver := idx.Versions[id] + 1
 		seq := idx.AllocSeqNo()
 		delete(idx.Docs, id)
+		idx.MarkWalDoc(id)
 		delete(idx.Pending, id)
 		mapping.RemoveDocValues(idx, id)
 		idx.DeleteTotal++
@@ -280,6 +282,7 @@ func (s *Server) handleUpdateDoc(w http.ResponseWriter, r *http.Request, name, i
 	ver := idx.Versions[id] + 1
 	seq := idx.AllocSeqNo()
 	idx.Docs[id] = newDoc
+	idx.MarkWalDoc(id)
 	delete(idx.RawDocs, id)
 	idx.Versions[id] = ver
 	idx.SeqNos[id] = seq

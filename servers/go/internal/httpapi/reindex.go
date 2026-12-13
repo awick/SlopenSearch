@@ -307,6 +307,7 @@ func (s *Server) handleReindex(w http.ResponseWriter, r *http.Request) {
 				created--
 				if len(destIdx.Order) > 0 {
 					destIdx.Order = destIdx.Order[:len(destIdx.Order)-1]
+					destIdx.MarkWalOrderRebuilt()
 				}
 			}
 			failures = append(failures, reindexFailure{index: destName, id: id,
@@ -328,6 +329,7 @@ func (s *Server) handleReindex(w http.ResponseWriter, r *http.Request) {
 				created--
 				if len(destIdx.Order) > 0 {
 					destIdx.Order = destIdx.Order[:len(destIdx.Order)-1]
+					destIdx.MarkWalOrderRebuilt()
 				}
 			}
 			failures = append(failures, reindexFailure{index: destName, id: id,
@@ -335,6 +337,7 @@ func (s *Server) handleReindex(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		destIdx.Docs[id] = doc
+		destIdx.MarkWalDoc(id)
 		destIdx.IndexTotal++
 	}
 	destIdx = s.Indices[destName]

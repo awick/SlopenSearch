@@ -3,6 +3,7 @@ package search
 import (
 	"encoding/json"
 	"iter"
+	"math"
 	"math/bits"
 	"slices"
 	"strings"
@@ -19,6 +20,9 @@ func CandidateDocs(idx *model.Index, query map[string]any) iter.Seq2[int, string
 	postings, ok := keywordCandidates(idx, query)
 	if !ok {
 		postings, ok = phraseCandidates(idx, query)
+	}
+	if !ok {
+		postings, ok = geoCandidates(idx, query)
 	}
 	if !ok {
 		postings, ok = boolCandidates(idx, query)
@@ -329,4 +333,157 @@ func inlineKeywordTerms(idx *model.Index, query map[string]any) (string, []strin
 		}
 	}
 	return field, terms, true
+}
+
+func geoCandidates(idx *model.Index, query map[string]any) ([]model.Posting, bool) {
+	if len(query) != 1 {
+		return nil, false
+	}
+	if bm, ok := query["geo_distance"].(map[string]any); ok {
+		return geoDistanceCandidates(idx, bm)
+	}
+	if bm, ok := query["geo_bounding_box"].(map[string]any); ok {
+		return geoBoundingBoxCandidates(idx, bm)
+	}
+	return nil, false
+}
+
+func isPlainGeoPointField(idx *model.Index, field string) bool {
+	if field == "" || strings.HasPrefix(field, "_") || strings.Contains(field, "#") {
+		return false
+	}
+	if _, nested := nestedAncestorPath(idx, field); nested {
+		return false
+	}
+	def, ok := mapping.FieldDef(idx, field)
+	if !ok || def["type"] != "geo_point" {
+		return false
+	}
+	if def["index"] == false && def["doc_values"] == false {
+		return false
+	}
+	return true
+}
+
+func geoDistanceCandidates(idx *model.Index, bm map[string]any) ([]model.Posting, bool) {
+	distance, hasDist := parseDistanceMeters(bm["distance"])
+	if !hasDist || math.IsNaN(distance) || math.IsInf(distance, 0) || distance < 0 {
+		return nil, false
+	}
+	field := ""
+	var pointRaw any
+	for k, v := range bm {
+		switch k {
+		case "distance", "distance_type", "boost", "_name", "validation_method", "ignore_unmapped":
+			continue
+		}
+		if field != "" {
+			return nil, false
+		}
+		field = k
+		pointRaw = v
+	}
+	if !isPlainGeoPointField(idx, field) {
+		return nil, false
+	}
+	lat, lon, ok := GeoPointOf(pointRaw)
+	if !ok || lat < -90 || lat > 90 || lon < -180 || lon > 180 {
+		return nil, false
+	}
+	geoIdx := idx.FieldGeoIndex(field, GeoPointOf)
+	if geoIdx == nil {
+		return nil, false
+	}
+	degrees := (distance / 6371008.8) * (180.0 / math.Pi)
+	bound := degrees*1.01 + 0.001
+	south := lat - bound
+	north := lat + bound
+	if south <= -90.0 || north >= 90.0 {
+		return geoIdx.QueryBox(math.Max(-90.0, south), math.Min(90.0, north), -180.0, 180.0), true
+	}
+	sinB := math.Sin(bound * math.Pi / 180.0)
+	cosLat := math.Cos(lat * math.Pi / 180.0)
+	if cosLat <= 1e-9 || sinB/cosLat >= 1.0 {
+		return geoIdx.QueryBox(south, north, -180.0, 180.0), true
+	}
+	lonSpan := math.Asin(sinB/cosLat) * (180.0 / math.Pi)
+	west := lon - lonSpan
+	east := lon + lonSpan
+	if west < -180.0 {
+		west += 360.0
+	}
+	if east > 180.0 {
+		east -= 360.0
+	}
+	return geoIdx.QueryBox(south, north, west, east), true
+}
+
+func geoBoundingBoxCandidates(idx *model.Index, bm map[string]any) ([]model.Posting, bool) {
+	field := ""
+	var spec map[string]any
+	for k, v := range bm {
+		switch k {
+		case "boost", "_name", "validation_method", "type", "ignore_unmapped":
+			continue
+		}
+		if field != "" {
+			return nil, false
+		}
+		field = k
+		spec, _ = v.(map[string]any)
+	}
+	if spec == nil || !isPlainGeoPointField(idx, field) {
+		return nil, false
+	}
+	var top, left, bottom, right float64
+	haveTop, haveLeft, haveBottom, haveRight := false, false, false, false
+	corner := func(key string) (float64, float64, bool) {
+		v, ok := spec[key]
+		if !ok {
+			return 0, 0, false
+		}
+		return GeoPointOf(v)
+	}
+	if lat, lon, ok := corner("top_left"); ok {
+		top, left, haveTop, haveLeft = lat, lon, true, true
+	}
+	if lat, lon, ok := corner("bottom_right"); ok {
+		bottom, right, haveBottom, haveRight = lat, lon, true, true
+	}
+	if lat, lon, ok := corner("top_right"); ok {
+		top, right, haveTop, haveRight = lat, lon, true, true
+	}
+	if lat, lon, ok := corner("bottom_left"); ok {
+		bottom, left, haveBottom, haveLeft = lat, lon, true, true
+	}
+	if !(haveTop && haveLeft && haveBottom && haveRight) {
+		if w, ok := spec["wkt"].(string); ok {
+			t, l, b, r, ok2 := mapping.ParseWktBBox(w)
+			if ok2 {
+				top, left, bottom, right = t, l, b, r
+				haveTop, haveLeft, haveBottom, haveRight = true, true, true, true
+			}
+		}
+	}
+	if !(haveTop && haveLeft && haveBottom && haveRight) {
+		var ok1, ok2, ok3, ok4 bool
+		top, ok1 = jsonv.ToFloat(spec["top"])
+		left, ok2 = jsonv.ToFloat(spec["left"])
+		bottom, ok3 = jsonv.ToFloat(spec["bottom"])
+		right, ok4 = jsonv.ToFloat(spec["right"])
+		if !(ok1 && ok2 && ok3 && ok4) {
+			return nil, false
+		}
+	}
+	if top < bottom || top > 90 || bottom < -90 || left < -180 || left > 180 || right < -180 || right > 180 {
+		return nil, false
+	}
+	geoIdx := idx.FieldGeoIndex(field, GeoPointOf)
+	if geoIdx == nil {
+		return nil, false
+	}
+	// Slight slack ensures boundary float rounding never drops a valid hit;
+	// evalGeoBoundingBox still performs the exact check on candidates.
+	const eps = 1e-9
+	return geoIdx.QueryBox(bottom-eps, top+eps, math.Max(-180.0, left-eps), math.Min(180.0, right+eps)), true
 }
