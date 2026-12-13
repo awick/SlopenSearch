@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"os"
 	"runtime"
-	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -175,13 +174,10 @@ func nodeProcessStats() ojson.Object {
 	}
 }
 
-// heapMax is the memory limit of the Go runtime, or the machine's memory.
+// heapMax is the memory limit of the Go runtime, container cgroup, or host.
 func heapMax() uint64 {
-	if lim := debug.SetMemoryLimit(-1); lim > 0 && lim < math.MaxInt64 {
-		return uint64(lim)
-	}
-	total, _, _, _ := osMemory()
-	return total
+	lim, _ := detectSystemMemoryLimit()
+	return lim
 }
 
 func memPool(used, max, peak, peakMax uint64, gcUsed, gcMax uint64) ojson.Object {
@@ -300,18 +296,24 @@ func nodeFSStats() ojson.Object {
 
 func byteSize(n int64) string { return formatCatBytes(n, "") }
 
-func nodeBreakerStats() ojson.Object {
+func (s *Server) nodeBreakerStats() ojson.Object {
 	max := int64(heapMax())
-	b := func(limit int64, overhead float64, used int64) ojson.Object {
+	parentLimit := max * defaultBreakerPercent / 100
+	var parentUsed, parentTripped int64
+	if s != nil && s.breaker != nil {
+		max = int64(s.breaker.totalMemory())
+		parentLimit, parentUsed, parentTripped = s.breaker.stats()
+	}
+	b := func(limit int64, overhead float64, used, tripped int64) ojson.Object {
 		return ojson.Object{{"limit_size_in_bytes", limit}, {"limit_size", byteSize(limit)},
 			{"estimated_size_in_bytes", used}, {"estimated_size", byteSize(used)},
-			{"overhead", jsonv.Float(overhead)}, {"tripped", 0}}
+			{"overhead", jsonv.Float(overhead)}, {"tripped", tripped}}
 	}
 	return ojson.Object{
-		{"request", b(max*6/10, 1.0, 0)},
-		{"fielddata", b(max*4/10, 1.03, 0)},
-		{"in_flight_requests", b(max, 2.0, 0)},
-		{"parent", b(max*95/100, 1.0, 0)},
+		{"request", b(max*6/10, 1.0, 0, 0)},
+		{"fielddata", b(max*4/10, 1.03, 0, 0)},
+		{"in_flight_requests", b(max, 2.0, 0, 0)},
+		{"parent", b(parentLimit, 1.0, parentUsed, parentTripped)},
 	}
 }
 
@@ -376,7 +378,7 @@ func (s *Server) nodeStatsSection(name, indexMetric, level string) any {
 	case "http":
 		return ojson.Object{{"current_open", 1}, {"total_opened", 1}}
 	case "breaker":
-		return nodeBreakerStats()
+		return s.nodeBreakerStats()
 	case "script":
 		return scriptStats()
 	case "discovery":

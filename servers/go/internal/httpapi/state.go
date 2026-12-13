@@ -33,6 +33,7 @@ type Server struct {
 	pitCounter    int64
 	persist       *storage.Store // nil in memory-only mode (SLOP_IN_MEMORY=true)
 	ingest        *ingest.Engine
+	breaker       *memoryBreaker
 }
 
 // NewServer returns a node with an empty cluster state.
@@ -41,10 +42,20 @@ func NewServer() *Server {
 		State:   model.NewState(),
 		scrolls: map[string]*scrollContext{},
 		pits:    map[string]*pitContext{},
+		breaker: newMemoryBreaker(),
 	}
 	s.ingest = ingest.NewEngine(&s.State, &s.ingestMu, ingestScripts{})
 	search.Cluster = clusterLookup{s}
 	return s
+}
+
+// SetMemoryLimit overrides the memory limit used by the parent circuit breaker
+// and node stats. Pass disabled=true to turn off circuit-breaker rejections.
+func (s *Server) SetMemoryLimit(limitBytes uint64, disabled bool) {
+	if s.breaker == nil {
+		s.breaker = newMemoryBreaker()
+	}
+	s.breaker.configure(limitBytes, disabled)
 }
 
 func (s *Server) bumpState() { s.StateVersion++ }

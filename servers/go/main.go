@@ -23,19 +23,21 @@ import (
 )
 
 type config struct {
-	host      string
-	port      string
-	dataDir   string
-	inMemory  bool
-	pprofAddr string
+	host        string
+	port        string
+	dataDir     string
+	inMemory    bool
+	pprofAddr   string
+	memoryLimit string
 }
 
 func parseConfig(args []string) config {
 	cfg := config{
-		host:      os.Getenv("HOST"),
-		port:      os.Getenv("PORT"),
-		dataDir:   os.Getenv("SLOP_DATA_DIR"),
-		pprofAddr: strings.TrimSpace(os.Getenv("SLOP_PPROF_ADDR")),
+		host:        os.Getenv("HOST"),
+		port:        os.Getenv("PORT"),
+		dataDir:     os.Getenv("SLOP_DATA_DIR"),
+		pprofAddr:   strings.TrimSpace(os.Getenv("SLOP_PPROF_ADDR")),
+		memoryLimit: strings.TrimSpace(os.Getenv("SLOP_MEMORY_LIMIT")),
 	}
 	if v := strings.TrimSpace(os.Getenv("SLOP_IN_MEMORY")); v != "" {
 		if on, err := strconv.ParseBool(v); err == nil && on {
@@ -69,6 +71,11 @@ func parseConfig(args []string) config {
 		case a == "--pprof-addr" && i+1 < len(args):
 			i++
 			cfg.pprofAddr = args[i]
+		case strings.HasPrefix(a, "--memory-limit="):
+			cfg.memoryLimit = strings.TrimPrefix(a, "--memory-limit=")
+		case a == "--memory-limit" && i+1 < len(args):
+			i++
+			cfg.memoryLimit = args[i]
 		}
 	}
 	if cfg.host == "" {
@@ -108,7 +115,23 @@ func main() {
 
 	cfg := parseConfig(os.Args[1:])
 	addr := net.JoinHostPort(cfg.host, cfg.port)
+	var memLimit uint64
+	var memDisabled bool
+	if cfg.memoryLimit != "" {
+		var err error
+		memLimit, memDisabled, err = httpapi.ParseMemoryLimit(cfg.memoryLimit)
+		if err != nil {
+			logger.Error("invalid memory limit", "value", cfg.memoryLimit, "err", err)
+			os.Exit(1)
+		}
+	}
+	if soft := httpapi.ConfigureRuntimeMemoryLimit(memLimit, memDisabled); soft > 0 {
+		logger.Info("configured Go runtime memory limit", "gomemlimit_bytes", soft)
+	}
 	server := httpapi.NewServer()
+	if cfg.memoryLimit != "" {
+		server.SetMemoryLimit(memLimit, memDisabled)
+	}
 	if err := server.OpenPersistence(cfg.dataDir); err != nil {
 		logger.Error("failed to open persistence", "dir", cfg.dataDir, "err", err)
 		os.Exit(1)

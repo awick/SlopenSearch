@@ -280,6 +280,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	normalizeQuery(r)
+	if e := s.breaker.check(r); e != nil {
+		writeError(cw, e)
+		finish()
+		return
+	}
 	if r.ContentLength > 0 && checkContentType(cw, r) {
 		finish()
 		return
