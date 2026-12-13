@@ -65,6 +65,16 @@ func (t *TopScores) Add(hit MultiHit) {
 	}
 }
 
+// Accepts reports whether a document with the given score can enter the top-K heap.
+func (t *TopScores) Accepts(score float64) bool {
+	return len(t.hits) < t.limit || score > t.hits[0].hit.Score
+}
+
+// Skip records n matched documents whose score cannot enter the top-K heap.
+func (t *TopScores) Skip(n int) {
+	t.total += n
+}
+
 func (t *TopScores) Results() ([]MultiHit, int) {
 	sort.Sort(sort.Reverse(t.hits))
 	hits := make([]MultiHit, len(t.hits))

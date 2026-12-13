@@ -759,6 +759,72 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 			}
 			hasPending := len(idx.Pending) > 0
 			idxBoost, hasIdxBoost := boostMap[idx]
+			if exactOrds, exactScore, isExact := search.ExactKeywordPostings(idx, q); isExact {
+				score := exactScore
+				if hasIdxBoost {
+					score *= idxBoost
+				}
+				if hasMinScore && !(score >= minScore) && shardScore == nil {
+					continue
+				}
+				order := idx.Order
+				if topScores != nil && sf == nil && shardScore == nil {
+					allLive := !hasPending && len(idx.Docs) == len(order)
+					for i, ord := range exactOrds {
+						if !topScores.Accepts(score) {
+							if allLive {
+								topScores.Skip(len(exactOrds) - i)
+								break
+							}
+							id := order[ord]
+							if _, live := idx.Docs[id]; live {
+								if !hasPending {
+									topScores.Skip(1)
+								} else if _, pending := idx.Pending[id]; !pending {
+									topScores.Skip(1)
+								}
+							}
+							continue
+						}
+						id := order[ord]
+						doc, live := idx.Docs[id]
+						if !live {
+							continue
+						}
+						if hasPending {
+							if _, pending := idx.Pending[id]; pending {
+								continue
+							}
+						}
+						topScores.Add(search.MultiHit{Idx: idx, Id: id, Doc: doc, Score: score, DocOrdinal: int(ord) + 1})
+					}
+					continue
+				}
+				for i, ord := range exactOrds {
+					if i&255 == 0 && ctx.Err() != nil {
+						return
+					}
+					id := order[ord]
+					if !sf.allows(idx, id) {
+						continue
+					}
+					doc, live := idx.Docs[id]
+					if !live {
+						continue
+					}
+					if hasPending {
+						if _, pending := idx.Pending[id]; pending {
+							continue
+						}
+					}
+					s := score
+					if shardScore != nil {
+						s *= shardScore(id)
+					}
+					collectHit(idx, id, doc, s, int(ord)+1)
+				}
+				continue
+			}
 			for pos, id := range search.CandidateDocs(idx, q) {
 				if pos&255 == 0 && ctx.Err() != nil {
 					return

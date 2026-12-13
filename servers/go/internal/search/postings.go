@@ -79,6 +79,43 @@ func keywordCandidates(idx *model.Index, query map[string]any) ([]int32, bool) {
 	return clause.candidates(idx)
 }
 
+// ExactKeywordPostings returns exact matching document ordinals and constant
+// score for a simple keyword term/terms query whose postings already guarantee
+// the match without per-document re-evaluation.
+func ExactKeywordPostings(idx *model.Index, query map[string]any) ([]int32, float64, bool) {
+	clause, ok := parseKeywordClause(idx, query, false)
+	if !ok {
+		return nil, 0, false
+	}
+	boost := 1.0
+	if body, ok := query["term"].(map[string]any); ok {
+		for _, raw := range body {
+			if spec, wrapped := raw.(map[string]any); wrapped {
+				if bRaw, has := spec["boost"]; has {
+					b, ok := jsonv.ToFloat(bRaw)
+					if !ok {
+						return nil, 0, false
+					}
+					boost = b
+				}
+			}
+		}
+	} else if body, ok := query["terms"].(map[string]any); ok {
+		if bRaw, has := body["boost"]; has {
+			b, ok := jsonv.ToFloat(bRaw)
+			if !ok {
+				return nil, 0, false
+			}
+			boost = b
+		}
+	}
+	ords, ok := clause.candidates(idx)
+	if !ok {
+		return nil, 0, false
+	}
+	return ords, boost, true
+}
+
 type keywordClause struct {
 	field string
 	terms []string
