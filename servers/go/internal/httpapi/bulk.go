@@ -240,11 +240,12 @@ func (s *Server) handleBulk(w http.ResponseWriter, r *http.Request, pathIndex st
 			Reason: "Validation Failed: 1: no requests added;"})
 		return
 	}
+	urlQuery := r.URL.Query()
 	rv, _ := refreshValue(r)
 	requireAliasURL := queryBool(r, "require_alias")
-	urlRouting := r.URL.Query().Get("routing")
-	urlPipeline := r.URL.Query().Get("pipeline")
-	urlSource := r.URL.Query().Get("_source")
+	urlRouting := urlQuery.Get("routing")
+	urlPipeline := urlQuery.Get("pipeline")
+	urlSource := urlQuery.Get("_source")
 	hasErrors := false
 	usedPipeline := urlPipeline != ""
 	for _, a := range actions {
@@ -252,20 +253,32 @@ func (s *Server) handleBulk(w http.ResponseWriter, r *http.Request, pathIndex st
 			usedPipeline = true
 		}
 	}
-	items := make([]any, 0, len(actions))
-	defer s.lockBulkWrite(actions)()
-	for _, a := range actions {
-		item, isErr := s.runBulkAction(a, rv, requireAliasURL, urlRouting, urlPipeline, urlSource)
-		if isErr {
-			hasErrors = true
+	itemsBuf := make([]byte, 0, len(actions)*176+16)
+	itemsBuf = append(itemsBuf, '[')
+	func() {
+		defer s.lockBulkWrite(actions)()
+		for i, a := range actions {
+			if i > 0 {
+				itemsBuf = append(itemsBuf, ',')
+			}
+			var isErr bool
+			itemsBuf, isErr = s.runBulkActionInto(itemsBuf, a, rv, requireAliasURL, urlRouting, urlPipeline, urlSource)
+			if isErr {
+				hasErrors = true
+			}
 		}
-		items = append(items, item)
-	}
-	resp := ojson.Object{{"took", int64(1)}, {"errors", hasErrors}, {"items", items}}
+	}()
+	itemsBuf = append(itemsBuf, ']')
+	respBuf := make([]byte, 0, len(itemsBuf)+64)
+	respBuf = append(respBuf, `{"took":1,"errors":`...)
+	respBuf = strconv.AppendBool(respBuf, hasErrors)
+	respBuf = append(respBuf, `,"items":`...)
+	respBuf = append(respBuf, itemsBuf...)
 	if usedPipeline {
-		resp = append(resp, ojson.KV{"ingest_took", int64(0)})
+		respBuf = append(respBuf, `,"ingest_took":0`...)
 	}
-	writeJSON(w, 200, resp)
+	respBuf = append(respBuf, '}')
+	writeJSON(w, 200, ojson.Verbatim(respBuf))
 }
 
 // parseBulkActionFast parses common action lines of the form
@@ -548,6 +561,184 @@ func bulkCause(e *apierr.Error) map[string]any {
 
 func bulkOKItem(op string, body ojson.Object) ojson.Object {
 	return ojson.Object{{op, body}}
+}
+
+func appendBulkJSONString(dst []byte, s string) []byte {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' || c >= 0x80 {
+			b, _ := json.Marshal(s)
+			return append(dst, b...)
+		}
+	}
+	dst = append(dst, '"')
+	dst = append(dst, s...)
+	dst = append(dst, '"')
+	return dst
+}
+
+func appendBulkOKItem(dst []byte, op, index, id string, version, seq, term int64, result string, status int, forced bool) []byte {
+	dst = append(dst, '{')
+	dst = appendBulkJSONString(dst, op)
+	dst = append(dst, `:{"_index":`...)
+	dst = appendBulkJSONString(dst, index)
+	dst = append(dst, `,"_id":`...)
+	dst = appendBulkJSONString(dst, id)
+	dst = append(dst, `,"_version":`...)
+	dst = strconv.AppendInt(dst, version, 10)
+	dst = append(dst, `,"result":`...)
+	dst = appendBulkJSONString(dst, result)
+	if forced {
+		dst = append(dst, `,"forced_refresh":true`...)
+	}
+	dst = append(dst, `,"_shards":{"total":1,"successful":1,"failed":0},"_seq_no":`...)
+	dst = strconv.AppendInt(dst, seq, 10)
+	dst = append(dst, `,"_primary_term":`...)
+	dst = strconv.AppendInt(dst, term, 10)
+	dst = append(dst, `,"status":`...)
+	dst = strconv.AppendInt(dst, int64(status), 10)
+	dst = append(dst, '}', '}')
+	return dst
+}
+
+func (s *Server) runBulkActionInto(dst []byte, a bulkAction, rv string, requireAliasURL bool, urlRouting, urlPipeline, urlSource string) ([]byte, bool) {
+	if a.sourceErr == nil && a.nonStdSource == nil && a.updateErr == nil && (a.op == "index" || a.op == "create") && !(a.idGiven && a.id == "") {
+		requireAlias := metaBool(a.meta, "require_alias") || requireAliasURL
+		idx, apiErr := s.bulkResolve(a.indexName, requireAlias)
+		if apiErr != nil {
+			var id any = a.id
+			if apiErr.Type == "invalid_index_name_exception" {
+				id = nil
+			}
+			return append(dst, ojson.Marshal(bulkErrItem(a.op, a.indexName, id, apiErr))...), true
+		}
+		if idx.Closed {
+			return append(dst, ojson.Marshal(bulkErrItem(a.op, idx.Name, a.id, errIndexClosed(idx)))...), true
+		}
+		if berr := writeBlockError(idx); berr != nil {
+			return append(dst, ojson.Marshal(bulkErrItem(a.op, idx.Name, a.id, berr))...), true
+		}
+		idx.EnsureDocState()
+		routing := metaString(a.meta, "routing")
+		if routing == "" {
+			routing = urlRouting
+		}
+		if routing == "" {
+			routing = aliasRoutingFor(idx, a.indexName)
+		}
+		if idx.RoutingRequired() && routing == "" {
+			return append(dst, ojson.Marshal(bulkErrItem(a.op, idx.Name, a.id, routingMissing(idx, a.id)))...), true
+		}
+		id := a.id
+		if id == "" {
+			id = randomID20(s)
+		}
+		return s.runBulkIndexInto(dst, idx, a, id, routing, rv, urlPipeline)
+	}
+	item, isErr := s.runBulkAction(a, rv, requireAliasURL, urlRouting, urlPipeline, urlSource)
+	return append(dst, ojson.Marshal(item)...), isErr
+}
+
+func (s *Server) runBulkIndexInto(dst []byte, idx *model.Index, a bulkAction, id, routing, rv, urlPipeline string) ([]byte, bool) {
+	_, exists := idx.Docs[id]
+	if a.op == "create" && exists {
+		return append(dst, ojson.Marshal(bulkErrItem("create", idx.Name, id, versionConflict(idx, id,
+			fmt.Sprintf("[%s]: version conflict, document already exists (current version [%d])", id, idx.CurrentVersion(id)))))...), true
+	}
+	if err := bulkIfSeq(idx, id, a.meta); err != nil {
+		return append(dst, ojson.Marshal(bulkErrItem(a.op, idx.Name, id, err))...), true
+	}
+	ver, err := bulkVersion(idx, id, a.meta, exists)
+	if err != nil {
+		return append(dst, ojson.Marshal(bulkErrItem(a.op, idx.Name, id, err))...), true
+	}
+	pipeline := metaString(a.meta, "pipeline")
+	if pipeline == "" {
+		pipeline = urlPipeline
+	}
+	if pipeline != "" && pipeline != "_none" {
+		if _, ok := s.IngestPipelines[pipeline]; !ok {
+			return append(dst, ojson.Marshal(bulkErrItem(a.op, idx.Name, id, &apierr.Error{Type: "illegal_argument_exception", Status: 400,
+				Reason: "pipeline with id [" + pipeline + "] does not exist"}))...), true
+		}
+	}
+	source := a.source
+	if source == nil {
+		source = map[string]any{}
+	}
+	defaultPipe, _ := idx.Settings["index.default_pipeline"].(string)
+	finalPipe, _ := idx.Settings["index.final_pipeline"].(string)
+	noPipeline := (pipeline == "" || pipeline == "_none") &&
+		(defaultPipe == "" || defaultPipe == "_none") &&
+		(finalPipe == "" || finalPipe == "_none")
+	src := source
+	if !noPipeline {
+		params := map[string]any{}
+		if pipeline != "" {
+			params["pipeline"] = pipeline
+		}
+		var apiErr *apierr.Error
+		src, apiErr = s.ingest.Apply(idx, source, params)
+		if apiErr != nil {
+			if apiErr.Type == "drop_processor_exception" {
+				item := map[string]any{a.op: map[string]any{"_index": idx.Name, "_id": id, "_version": -3,
+					"result": "noop", "status": 200, "_shards": map[string]any{"total": 0, "successful": 0, "failed": 0}}}
+				return append(dst, ojson.Marshal(item)...), false
+			}
+			return append(dst, ojson.Marshal(bulkErrItem(a.op, idx.Name, id, apiErr))...), true
+		}
+	}
+	if derr := validatePercolatorDocs(idx, src, nil); derr != nil {
+		return append(dst, ojson.Marshal(bulkErrItem(a.op, idx.Name, id, derr))...), true
+	}
+	if derr := validateJoinDoc(idx, src, routing); derr != nil {
+		return append(dst, ojson.Marshal(bulkErrItem(a.op, idx.Name, id, derr))...), true
+	}
+	props := mapping.EnsureProperties(idx.Mappings)
+	if derr := mappingShapeConflict(props, src); derr != nil {
+		return append(dst, ojson.Marshal(bulkErrItem(a.op, idx.Name, id, derr))...), true
+	}
+	if derr := checkDynamicStrict(idx, props, src); derr != nil {
+		return append(dst, ojson.Marshal(bulkErrItem(a.op, idx.Name, id, derr))...), true
+	}
+	if derr := mergeMappingForIndex(idx, props, src); derr != nil {
+		return append(dst, ojson.Marshal(bulkErrItem(a.op, idx.Name, id, derr))...), true
+	}
+	if derr := mapping.ComputeDocValues(idx, id, src); derr != nil {
+		return append(dst, ojson.Marshal(bulkErrItem(a.op, idx.Name, id, derr))...), true
+	}
+	if !exists {
+		idx.AppendOrder(id)
+	}
+	if noPipeline && len(a.sourceRaw) > 0 && !mapping.IndexKnnEnabled(idx) && len(idx.DocIgnored[id]) == 0 {
+		idx.SetCompactDoc(id, append([]byte(nil), a.sourceRaw...))
+	} else {
+		idx.SetDoc(id, src)
+	}
+	s.markWalDoc(idx, id)
+	delete(idx.RawDocs, id)
+	idx.SetVersion(id, ver, true)
+	seq := idx.AllocSeqNo()
+	idx.SeqNos[id] = seq
+	idx.SetPrimaryTerm(id, 1)
+	idx.IndexTotal++
+	if routing != "" {
+		idx.Routing[id] = routing
+	} else {
+		delete(idx.Routing, id)
+	}
+	if rv == "true" || rv == "wait_for" {
+		idx.Refresh()
+	} else {
+		idx.MarkPending(id, src, exists)
+	}
+	result := "created"
+	status := 201
+	if exists {
+		result = "updated"
+		status = 200
+	}
+	return appendBulkOKItem(dst, a.op, idx.Name, id, ver, seq, 1, result, status, rv == "true"), false
 }
 
 func (s *Server) runBulkAction(a bulkAction, rv string, requireAliasURL bool, urlRouting, urlPipeline, urlSource string) (any, bool) {

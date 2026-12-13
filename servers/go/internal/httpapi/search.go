@@ -1428,7 +1428,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 			}
 		}
 		var rawSource json.RawMessage
-		if !hitOmit && len(hitIncludes) == 0 && len(hitExcludes) == 0 && h.Doc == nil {
+		if !hitOmit && len(hitIncludes) == 0 && len(hitExcludes) == 0 && h.Doc == nil && pipe == nil {
 			if raw := h.Idx.CompactDocs[h.Id]; len(raw) > 0 {
 				rawSource = json.RawMessage(raw)
 			}
