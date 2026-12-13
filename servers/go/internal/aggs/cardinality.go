@@ -55,7 +55,7 @@ func canDirectCardinality(aggs map[string]any, hits []Hit, idx *model.Index, pat
 	return true
 }
 
-func cardinalityAggDirect(spec map[string]any, hits []Hit, idx *model.Index) (any, *apierr.Error) {
+func cardinalityAggDirect(spec map[string]any, hits []Hit, allDocs bool, idx *model.Index) (any, *apierr.Error) {
 	allowed := map[string]bool{"field": true, "missing": true, "script": true, "precision_threshold": true, "format": true}
 	if err := validateMetricParams("cardinality", spec, allowed); err != nil {
 		return nil, err
@@ -74,7 +74,7 @@ func cardinalityAggDirect(spec map[string]any, hits []Hit, idx *model.Index) (an
 	missing, hasMissing := metricMissingValue(spec)
 
 	var numCol *model.NumericSortColumn
-	if len(hits) > 0 && hits[0].Ordinal > 0 {
+	if (allDocs && len(idx.Order) > 0) || (!allDocs && len(hits) > 0 && hits[0].Ordinal > 0) {
 		switch fieldType {
 		case "date", "date_nanos", "byte", "short", "integer", "long":
 			numCol = idx.SortNumericColumn(field, false)
@@ -84,6 +84,28 @@ func cardinalityAggDirect(spec map[string]any, hits []Hit, idx *model.Index) (an
 	}
 
 	if numCol != nil {
+		if allDocs {
+			order := idx.Order
+			for pos := range order {
+				if bits, present, ok := numCol.RawBits(pos); ok {
+					if present {
+						sketch.add(cardinalityNumericHash(bits))
+					} else if hasMissing {
+						addCardinalityValue(&sketch, fieldType, def, missing)
+					}
+					continue
+				}
+				id := order[pos]
+				raw, _ := rootAggValue(idx.Docs[id], idx.DocValues[id], field)
+				if raw == nil && hasMissing {
+					raw = missing
+				}
+				if !addCardinalityValue(&sketch, fieldType, def, raw) && hasMissing && raw != nil {
+					addCardinalityValue(&sketch, fieldType, def, missing)
+				}
+			}
+			return map[string]any{"value": sketch.count()}, nil
+		}
 		for _, hit := range hits {
 			if bits, present, ok := numCol.RawBits(hit.Ordinal - 1); ok {
 				if present {
@@ -94,6 +116,19 @@ func cardinalityAggDirect(spec map[string]any, hits []Hit, idx *model.Index) (an
 				continue
 			}
 			raw, _ := rootAggValue(hit.Doc, idx.DocValues[hit.ID], field)
+			if raw == nil && hasMissing {
+				raw = missing
+			}
+			if !addCardinalityValue(&sketch, fieldType, def, raw) && hasMissing && raw != nil {
+				addCardinalityValue(&sketch, fieldType, def, missing)
+			}
+		}
+		return map[string]any{"value": sketch.count()}, nil
+	}
+
+	if allDocs {
+		for _, id := range idx.Order {
+			raw, _ := rootAggValue(idx.Docs[id], idx.DocValues[id], field)
 			if raw == nil && hasMissing {
 				raw = missing
 			}

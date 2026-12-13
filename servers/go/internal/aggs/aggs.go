@@ -256,6 +256,77 @@ func Evaluate(aggs map[string]any, hits []Hit, idx *model.Index, pathPrefix stri
 	return evalAggsMode(aggs, hits, idx, pathPrefix, typed, true)
 }
 
+// CanEvaluateAllDocs reports whether aggs can be evaluated directly over all
+// live documents of idx (ordinals 0..len(idx.Order)-1) without materializing
+// a []Hit slice.
+func CanEvaluateAllDocs(aggs map[string]any, idx *model.Index, typed bool) bool {
+	if len(aggs) == 0 || idx == nil {
+		return false
+	}
+	if prepareTermsMetrics(aggs, nil, idx, "", typed) != nil {
+		return true
+	}
+	return canDirectMetricsSpec(aggs, idx)
+}
+
+// EvaluateAllDocs evaluates direct aggregations over all live documents of idx
+// without allocating a []Hit slice. Callers check CanEvaluateAllDocs first.
+func EvaluateAllDocs(aggs map[string]any, idx *model.Index, typed bool) (map[string]any, *apierr.Error) {
+	metrics := prepareTermsMetrics(aggs, nil, idx, "", typed)
+	if metrics != nil {
+		metrics.allDocs = true
+	}
+	directMetrics := metrics == nil && canDirectMetricsSpec(aggs, idx)
+	out := map[string]any{}
+	for name, raw := range aggs {
+		def, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if strings.ContainsAny(name, "[]>") {
+			return nil, &apierr.Error{Type: "parsing_exception", Status: 400,
+				Reason: "Invalid aggregation name [" + name + "]. Aggregation names can contain any character except '[', ']', and '>'"}
+		}
+		if len(def) == 0 {
+			return nil, &apierr.Error{Type: "parsing_exception", Status: 400,
+				Reason: "Missing definition for aggregation [" + name + "]"}
+		}
+		if types := aggDefinitionTypes(def); len(types) > 1 {
+			return nil, &apierr.Error{Type: "parsing_exception", Status: 400,
+				Reason: "Found two aggregation type definitions in [" + name + "]: [" + types[0] + "] and [" + types[1] + "]"}
+		}
+		t := aggTypeOf(def)
+		if isPipelineType(t) {
+			continue
+		}
+		var res any
+		var err *apierr.Error
+		if metrics != nil {
+			res, err = termsAgg(name, def["terms"].(map[string]any), nil, idx, "", subAggsOf(def), typed, metrics)
+		} else if directMetrics {
+			res, err = evalDirectMetricAgg(name, def, nil, idx, true)
+		} else {
+			return nil, &apierr.Error{Type: "parsing_exception", Status: 400, Reason: "unsupported direct all-docs agg"}
+		}
+		if err != nil {
+			return nil, err
+		}
+		if meta, ok := def["meta"]; ok {
+			if m, ok := res.(map[string]any); ok {
+				m["meta"] = meta
+			}
+		}
+		key := name
+		if typed {
+			if p := typedAggPrefix(def, idx, ""); p != "" {
+				key = p + "#" + name
+			}
+		}
+		out[key] = res
+	}
+	return out, nil
+}
+
 func evalAggsMode(aggs map[string]any, hits []Hit, idx *model.Index, pathPrefix string, typed bool, allowParent bool) (map[string]any, *apierr.Error) {
 	metrics := prepareTermsMetrics(aggs, hits, idx, pathPrefix, typed)
 	directMetrics := metrics == nil && canDirectMetrics(aggs, hits, idx, pathPrefix)
@@ -290,7 +361,7 @@ func evalAggsMode(aggs map[string]any, hits []Hit, idx *model.Index, pathPrefix 
 		if metrics != nil {
 			res, err = termsAgg(name, def["terms"].(map[string]any), nil, idx, pathPrefix, subAggsOf(def), typed, metrics)
 		} else if directMetrics {
-			res, err = evalDirectMetricAgg(name, def, hits, idx)
+			res, err = evalDirectMetricAgg(name, def, hits, idx, false)
 		} else {
 			res, err = evalOneAgg(name, def, docs, idx, pathPrefix, typed)
 		}

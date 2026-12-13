@@ -13,9 +13,37 @@ import (
 	"slopensearch/internal/ojson"
 )
 
-func visitDirectDateMillis(hits []Hit, idx *model.Index, field, ft string, hasMissing bool, missingMs int64, visit func(int64)) {
-	if ft == "date" && len(hits) > 0 && hits[0].Ordinal > 0 {
+func visitDirectDateMillis(hits []Hit, allDocs bool, idx *model.Index, field, ft string, hasMissing bool, missingMs int64, visit func(int64)) {
+	if ft == "date" && ((allDocs && len(idx.Order) > 0) || (!allDocs && len(hits) > 0 && hits[0].Ordinal > 0)) {
 		if numCol := idx.SortNumericColumn(field, false); numCol != nil {
+			if allDocs {
+				order := idx.Order
+				for pos := range order {
+					if bits, present, ok := numCol.RawBits(pos); ok {
+						if present {
+							visit(int64(bits))
+						} else if hasMissing {
+							visit(missingMs)
+						}
+						continue
+					}
+					id := order[pos]
+					raw, ok := rootAggValue(idx.Docs[id], idx.DocValues[id], field)
+					if !ok {
+						if hasMissing {
+							visit(missingMs)
+						}
+						continue
+					}
+					if arr, isArr := raw.([]any); isArr && len(arr) == 1 {
+						raw = arr[0]
+					}
+					if ms, mok := mapping.DateMillis(idx, field, ft, raw); mok {
+						visit(ms)
+					}
+				}
+				return
+			}
 			for _, hit := range hits {
 				if bits, present, ok := numCol.RawBits(hit.Ordinal - 1); ok {
 					if present {
@@ -42,6 +70,24 @@ func visitDirectDateMillis(hits []Hit, idx *model.Index, field, ft string, hasMi
 			return
 		}
 	}
+	if allDocs {
+		for _, id := range idx.Order {
+			raw, ok := rootAggValue(idx.Docs[id], idx.DocValues[id], field)
+			if !ok {
+				if hasMissing {
+					visit(missingMs)
+				}
+				continue
+			}
+			if arr, isArr := raw.([]any); isArr && len(arr) == 1 {
+				raw = arr[0]
+			}
+			if ms, mok := mapping.DateMillis(idx, field, ft, raw); mok {
+				visit(ms)
+			}
+		}
+		return
+	}
 	for _, hit := range hits {
 		raw, ok := rootAggValue(hit.Doc, idx.DocValues[hit.ID], field)
 		if !ok {
@@ -59,7 +105,7 @@ func visitDirectDateMillis(hits []Hit, idx *model.Index, field, ft string, hasMi
 	}
 }
 
-func dateHistogramAggDirect(field string, spec map[string]any, hits []Hit, idx *model.Index) (any, *apierr.Error) {
+func dateHistogramAggDirect(field string, spec map[string]any, hits []Hit, allDocs bool, idx *model.Index) (any, *apierr.Error) {
 	ft := idx.FieldTypes[field]
 	calRaw, hasCal := spec["calendar_interval"]
 	fixedRaw, hasFixed := spec["fixed_interval"]
@@ -146,7 +192,7 @@ func dateHistogramAggDirect(field string, spec map[string]any, hits []Hit, idx *
 		return tzBucketStart(shifted, fixedMs, "", z) + offsetMs
 	}
 	counts := map[int64]int{}
-	visitDirectDateMillis(hits, idx, field, ft, hasMissing, missingMs, func(ms int64) {
+	visitDirectDateMillis(hits, allDocs, idx, field, ft, hasMissing, missingMs, func(ms int64) {
 		counts[startFor(ms)]++
 	})
 	keys := make([]int64, 0, len(counts))
@@ -320,7 +366,7 @@ func dateHistogramAggDirect(field string, spec map[string]any, hits []Hit, idx *
 	return map[string]any{"buckets": buckets}, nil
 }
 
-func dateRangeAggDirect(name, field string, spec map[string]any, hits []Hit, idx *model.Index) (any, *apierr.Error) {
+func dateRangeAggDirect(name, field string, spec map[string]any, hits []Hit, allDocs bool, idx *model.Index) (any, *apierr.Error) {
 	rawRanges, hasRanges := spec["ranges"]
 	ranges, ok := rawRanges.([]any)
 	if !hasRanges || !ok || len(ranges) == 0 {
@@ -388,7 +434,7 @@ func dateRangeAggDirect(name, field string, spec map[string]any, hits []Hit, idx
 		}
 		return false
 	})
-	visitDirectDateMillis(hits, idx, field, ft, hasMissingMs, missingMs, func(ms int64) {
+	visitDirectDateMillis(hits, allDocs, idx, field, ft, hasMissingMs, missingMs, func(ms int64) {
 		for i := range parsed {
 			x := &parsed[i]
 			if x.hasFrom && ms < x.from {

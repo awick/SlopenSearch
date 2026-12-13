@@ -16,6 +16,7 @@ import (
 // directly from matched hits.
 type termsMetricsPlan struct {
 	hits          []Hit
+	allDocs       bool
 	termRoot      string
 	termChild     string
 	termRootText  bool
@@ -258,7 +259,11 @@ func addProjectedValues(result *projectedMetricValue, kind string, raw any) bool
 }
 
 func (p *termsMetricsPlan) ordinalTerms(idx *model.Index, ignoreAbove int, limited bool) *model.TermOrdinalColumn {
-	if len(p.hits) < max(512, len(idx.Order)/4) || p.hits[0].Ordinal == 0 {
+	if p.allDocs {
+		if len(idx.Order) < 512 {
+			return nil
+		}
+	} else if len(p.hits) < max(512, len(idx.Order)/4) || p.hits[0].Ordinal == 0 {
 		return nil
 	}
 	settings, err := json.Marshal(idx.Settings)
@@ -303,24 +308,49 @@ func (p *termsMetricsPlan) collect(idx *model.Index, ignoreAbove int, limited bo
 	if column != nil && len(p.metrics) == 0 {
 		counts := make([]int, column.NumTerms())
 		var missingCount int
-		for _, hit := range p.hits {
-			if ord, ok := column.Ordinal(hit.Ordinal - 1); ok {
-				if ord == 0 {
-					missingCount++
-				} else {
-					counts[ord]++
+		if p.allDocs {
+			order := idx.Order
+			for pos := range order {
+				if ord, ok := column.Ordinal(pos); ok {
+					if ord == 0 {
+						missingCount++
+					} else {
+						counts[ord]++
+					}
+					continue
 				}
-				continue
+				id := order[pos]
+				dv := idx.DocValues[id]
+				rawTerm, present := p.termValue(idx.Docs[id], dv, analysisIndex, cache)
+				if present && visitProjectedTerms(rawTerm, ignoreAbove, limited, func(v any) {
+					add(v, nil, false)
+				}) {
+					continue
+				}
+				if hasMissingTerm {
+					missingCount++
+				}
 			}
-			dv := idx.DocValues[hit.ID]
-			rawTerm, present := p.termValue(hit.Doc, dv, analysisIndex, cache)
-			if present && visitProjectedTerms(rawTerm, ignoreAbove, limited, func(v any) {
-				add(v, nil, false)
-			}) {
-				continue
-			}
-			if hasMissingTerm {
-				missingCount++
+		} else {
+			for _, hit := range p.hits {
+				if ord, ok := column.Ordinal(hit.Ordinal - 1); ok {
+					if ord == 0 {
+						missingCount++
+					} else {
+						counts[ord]++
+					}
+					continue
+				}
+				dv := idx.DocValues[hit.ID]
+				rawTerm, present := p.termValue(hit.Doc, dv, analysisIndex, cache)
+				if present && visitProjectedTerms(rawTerm, ignoreAbove, limited, func(v any) {
+					add(v, nil, false)
+				}) {
+					continue
+				}
+				if hasMissingTerm {
+					missingCount++
+				}
 			}
 		}
 		for ord := uint32(1); int(ord) < len(counts); ord++ {
@@ -339,10 +369,10 @@ func (p *termsMetricsPlan) collect(idx *model.Index, ignoreAbove int, limited bo
 		}
 		return
 	}
-	for _, hit := range p.hits {
-		dv := idx.DocValues[hit.ID]
+	processOne := func(doc map[string]any, id string, pos int) {
+		dv := idx.DocValues[id]
 		for i, metric := range p.metrics {
-			rawMetrics[i], _ = rootAggValue(hit.Doc, dv, metric.field)
+			rawMetrics[i], _ = rootAggValue(doc, dv, metric.field)
 		}
 		accumulate := func(bucket *termBucket) {
 			if bucket == nil || len(p.metrics) == 0 {
@@ -359,7 +389,7 @@ func (p *termsMetricsPlan) collect(idx *model.Index, ignoreAbove int, limited bo
 			}
 		}
 		if column != nil {
-			if ordinal, ok := column.Ordinal(hit.Ordinal - 1); ok {
+			if ordinal, ok := column.Ordinal(pos); ok {
 				if ordinal == 0 {
 					if hasMissingTerm {
 						accumulate(add(missingTerm, nil, true))
@@ -374,17 +404,26 @@ func (p *termsMetricsPlan) collect(idx *model.Index, ignoreAbove int, limited bo
 					}
 					accumulate(bucket)
 				}
-				continue
+				return
 			}
 		}
-		rawTerm, present := p.termValue(hit.Doc, dv, analysisIndex, cache)
+		rawTerm, present := p.termValue(doc, dv, analysisIndex, cache)
 		if present && visitProjectedTerms(rawTerm, ignoreAbove, limited, func(v any) {
 			accumulate(add(v, nil, false))
 		}) {
-			continue
+			return
 		}
 		if hasMissingTerm {
 			accumulate(add(missingTerm, nil, true))
 		}
+	}
+	if p.allDocs {
+		for pos, id := range idx.Order {
+			processOne(idx.Docs[id], id, pos)
+		}
+		return
+	}
+	for _, hit := range p.hits {
+		processOne(hit.Doc, hit.ID, hit.Ordinal-1)
 	}
 }

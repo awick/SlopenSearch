@@ -657,7 +657,13 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 	var plan search.QueryPlan
 	shards := 0
 	sf := newShardFilter(r, indices)
-	if collectTotal && hasAggs && !hasMinScore && len(indices) == 1 && indices[0].Name == name &&
+	typedAggs := r.URL.Query().Get("typed_keys") != "" && r.URL.Query().Get("typed_keys") != "false"
+	allDocsDirectAggs := collectTotal && hasAggs && !hasMinScore && len(postFilter) == 0 &&
+		len(indices) == 1 && indices[0].Name == name && sf == nil &&
+		len(query) == 1 && query["match_all"] != nil &&
+		len(indices[0].Pending) == 0 && len(indices[0].Docs) == len(indices[0].Order) &&
+		aggs.CanEvaluateAllDocs(aggSpec, indices[0], typedAggs)
+	if !allDocsDirectAggs && collectTotal && hasAggs && !hasMinScore && len(indices) == 1 && indices[0].Name == name &&
 		sf == nil && len(query) == 1 && query["match_all"] != nil {
 		aggHits = make([]aggs.Hit, 0, len(indices[0].Docs))
 	}
@@ -666,7 +672,23 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		!hasAggs && !hasMinScore && len(postFilter) == 0 && len(query) == 1 && query["match_all"] != nil
 	matchAllScore := 0.0
 	ctx := r.Context()
-	if matchAllPage {
+	if allDocsDirectAggs {
+		idx := indices[0]
+		if err := readBlockError(idx); err != nil {
+			writeError(w, err)
+			return
+		}
+		if _, _, maErr := plan.ForDoc(idx, "", nil).Eval(query); maErr != nil {
+			if isQueryShardCause(maErr) {
+				writeQueryShardError(w, idx, maErr)
+			} else {
+				writeError(w, maErr)
+			}
+			return
+		}
+		shards = idx.NumShards()
+		total = len(idx.Order)
+	} else if matchAllPage {
 		idx := indices[0]
 		if err := readBlockError(idx); err != nil {
 			writeError(w, err)
@@ -1651,8 +1673,13 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 	}
 	if aggIdx != nil {
 		if hasAggs {
-			typed := r.URL.Query().Get("typed_keys") != "" && r.URL.Query().Get("typed_keys") != "false"
-			out, err := aggs.Evaluate(aggSpec, aggHits, aggIdx, "", typed)
+			var out map[string]any
+			var err *apierr.Error
+			if allDocsDirectAggs {
+				out, err = aggs.EvaluateAllDocs(aggSpec, aggIdx, typedAggs)
+			} else {
+				out, err = aggs.Evaluate(aggSpec, aggHits, aggIdx, "", typedAggs)
+			}
 			if err != nil {
 				positionAggParseError(err, bodyRaw)
 				writeError(w, err)

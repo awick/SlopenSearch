@@ -27,8 +27,8 @@ func isDirectMetricKind(kind string) bool {
 // canDirectMetrics reports whether every aggregation in aggs can be evaluated
 // directly over hits + cached columns / idx.DocValues without allocating an
 // aggDocs map per hit.
-func canDirectMetrics(aggs map[string]any, hits []Hit, idx *model.Index, pathPrefix string) bool {
-	if len(aggs) == 0 || pathPrefix != "" || idx == nil {
+func canDirectMetricsSpec(aggs map[string]any, idx *model.Index) bool {
+	if len(aggs) == 0 || idx == nil {
 		return false
 	}
 	if derived, _ := idx.Mappings["derived"].(map[string]any); len(derived) != 0 {
@@ -70,6 +70,13 @@ func canDirectMetrics(aggs map[string]any, hits []Hit, idx *model.Index, pathPre
 			}
 		}
 	}
+	return true
+}
+
+func canDirectMetrics(aggs map[string]any, hits []Hit, idx *model.Index, pathPrefix string) bool {
+	if pathPrefix != "" || !canDirectMetricsSpec(aggs, idx) {
+		return false
+	}
 	for _, hit := range hits {
 		if _, nested := hit.Doc["__slop_nested_ctx"]; nested {
 			return false
@@ -81,8 +88,12 @@ func canDirectMetrics(aggs map[string]any, hits []Hit, idx *model.Index, pathPre
 	return true
 }
 
-func numericSortColumnFor(idx *model.Index, field, fieldType string, hits []Hit) *model.NumericSortColumn {
-	if len(hits) == 0 || hits[0].Ordinal <= 0 {
+func numericSortColumnFor(idx *model.Index, field, fieldType string, hits []Hit, allDocs bool) *model.NumericSortColumn {
+	if allDocs {
+		if len(idx.Order) == 0 {
+			return nil
+		}
+	} else if len(hits) == 0 || hits[0].Ordinal <= 0 {
 		return nil
 	}
 	switch fieldType {
@@ -94,7 +105,7 @@ func numericSortColumnFor(idx *model.Index, field, fieldType string, hits []Hit)
 	return nil
 }
 
-func visitDirectNumericValues(hits []Hit, idx *model.Index, field string, spec map[string]any, visit func(float64)) {
+func visitDirectNumericValues(hits []Hit, allDocs bool, idx *model.Index, field string, spec map[string]any, visit func(float64)) {
 	def, _ := mapping.FieldDef(idx, field)
 	fieldType, _ := def["type"].(string)
 	missing, hasMissing := metricMissingValue(spec)
@@ -104,7 +115,23 @@ func visitDirectNumericValues(hits []Hit, idx *model.Index, field string, spec m
 		missingFloat, hasMissingFloat = numericFromRaw(idx, field, missing)
 	}
 
-	if numCol := numericSortColumnFor(idx, field, fieldType, hits); numCol != nil {
+	if numCol := numericSortColumnFor(idx, field, fieldType, hits, allDocs); numCol != nil {
+		if allDocs {
+			order := idx.Order
+			for pos := range order {
+				if f, present, ok := numCol.FloatValue(pos); ok {
+					if present {
+						visit(f)
+					} else if hasMissingFloat {
+						visit(missingFloat)
+					}
+					continue
+				}
+				id := order[pos]
+				visitRawNumeric(idx, field, Hit{Idx: idx, ID: id, Doc: idx.Docs[id]}, hasMissingFloat, missingFloat, visit)
+			}
+			return
+		}
 		for _, hit := range hits {
 			if f, present, ok := numCol.FloatValue(hit.Ordinal - 1); ok {
 				if present {
@@ -119,6 +146,12 @@ func visitDirectNumericValues(hits []Hit, idx *model.Index, field string, spec m
 		return
 	}
 
+	if allDocs {
+		for _, id := range idx.Order {
+			visitRawNumeric(idx, field, Hit{Idx: idx, ID: id, Doc: idx.Docs[id]}, hasMissingFloat, missingFloat, visit)
+		}
+		return
+	}
 	for _, hit := range hits {
 		visitRawNumeric(idx, field, hit, hasMissingFloat, missingFloat, visit)
 	}
@@ -182,36 +215,36 @@ func countRawFieldValues(v any) int {
 	}
 }
 
-func evalDirectMetricAgg(name string, def map[string]any, hits []Hit, idx *model.Index) (any, *apierr.Error) {
+func evalDirectMetricAgg(name string, def map[string]any, hits []Hit, idx *model.Index, allDocs bool) (any, *apierr.Error) {
 	kind := aggTypeOf(def)
 	spec := def[kind].(map[string]any)
 	field, _ := jsonv.ToString(spec["field"])
 
 	switch kind {
 	case "histogram":
-		return histogramAggDirect(name, field, spec, hits, idx)
+		return histogramAggDirect(name, field, spec, hits, allDocs, idx)
 
 	case "range":
-		return rangeAggDirect(name, field, spec, hits, idx)
+		return rangeAggDirect(name, field, spec, hits, allDocs, idx)
 
 	case "date_histogram":
-		return dateHistogramAggDirect(field, spec, hits, idx)
+		return dateHistogramAggDirect(field, spec, hits, allDocs, idx)
 
 	case "date_range":
-		return dateRangeAggDirect(name, field, spec, hits, idx)
+		return dateRangeAggDirect(name, field, spec, hits, allDocs, idx)
 
 	case "cardinality":
-		return cardinalityAggDirect(spec, hits, idx)
+		return cardinalityAggDirect(spec, hits, allDocs, idx)
 
 	case "percentiles":
 		return percentilesAggStream(spec, idx, "", func(visit func(float64)) *apierr.Error {
-			visitDirectNumericValues(hits, idx, field, spec, visit)
+			visitDirectNumericValues(hits, allDocs, idx, field, spec, visit)
 			return nil
 		})
 
 	case "percentile_ranks":
 		return percentileRanksAggStream(spec, idx, "", func(visit func(float64)) *apierr.Error {
-			visitDirectNumericValues(hits, idx, field, spec, visit)
+			visitDirectNumericValues(hits, allDocs, idx, field, spec, visit)
 			return nil
 		})
 
@@ -223,7 +256,26 @@ func evalDirectMetricAgg(name string, def map[string]any, hits []Hit, idx *model
 		defField, _ := mapping.FieldDef(idx, field)
 		fieldType, _ := defField["type"].(string)
 		count := 0
-		if numCol := numericSortColumnFor(idx, field, fieldType, hits); numCol != nil {
+		if numCol := numericSortColumnFor(idx, field, fieldType, hits, allDocs); numCol != nil {
+			if allDocs {
+				order := idx.Order
+				for pos := range order {
+					if _, present, ok := numCol.RawBits(pos); ok {
+						if present || hasMissing {
+							count++
+						}
+						continue
+					}
+					id := order[pos]
+					raw, _ := rootAggValue(idx.Docs[id], idx.DocValues[id], field)
+					n := countRawFieldValues(raw)
+					if n == 0 && hasMissing {
+						n = 1
+					}
+					count += n
+				}
+				return map[string]any{"value": count}, nil
+			}
 			for _, hit := range hits {
 				if _, present, ok := numCol.RawBits(hit.Ordinal - 1); ok {
 					if present || hasMissing {
@@ -232,6 +284,17 @@ func evalDirectMetricAgg(name string, def map[string]any, hits []Hit, idx *model
 					continue
 				}
 				raw, _ := rootAggValue(hit.Doc, idx.DocValues[hit.ID], field)
+				n := countRawFieldValues(raw)
+				if n == 0 && hasMissing {
+					n = 1
+				}
+				count += n
+			}
+			return map[string]any{"value": count}, nil
+		}
+		if allDocs {
+			for _, id := range idx.Order {
+				raw, _ := rootAggValue(idx.Docs[id], idx.DocValues[id], field)
 				n := countRawFieldValues(raw)
 				if n == 0 && hasMissing {
 					n = 1
@@ -258,7 +321,7 @@ func evalDirectMetricAgg(name string, def map[string]any, hits []Hit, idx *model
 			return nil, err
 		}
 		var sum compensatedSum
-		visitDirectNumericValues(hits, idx, field, spec, func(v float64) {
+		visitDirectNumericValues(hits, allDocs, idx, field, spec, func(v float64) {
 			sum.add(v)
 		})
 		return metricValueObject(sum.value, true, spec, idx, field), nil
@@ -272,7 +335,7 @@ func evalDirectMetricAgg(name string, def map[string]any, hits []Hit, idx *model
 		}
 		minV := 0.0
 		has := false
-		visitDirectNumericValues(hits, idx, field, spec, func(v float64) {
+		visitDirectNumericValues(hits, allDocs, idx, field, spec, func(v float64) {
 			if !has || v < minV {
 				minV = v
 				has = true
@@ -289,7 +352,7 @@ func evalDirectMetricAgg(name string, def map[string]any, hits []Hit, idx *model
 		}
 		maxV := 0.0
 		has := false
-		visitDirectNumericValues(hits, idx, field, spec, func(v float64) {
+		visitDirectNumericValues(hits, allDocs, idx, field, spec, func(v float64) {
 			if !has || v > maxV {
 				maxV = v
 				has = true
@@ -306,7 +369,7 @@ func evalDirectMetricAgg(name string, def map[string]any, hits []Hit, idx *model
 		}
 		var sum compensatedSum
 		n := 0
-		visitDirectNumericValues(hits, idx, field, spec, func(v float64) {
+		visitDirectNumericValues(hits, allDocs, idx, field, spec, func(v float64) {
 			sum.add(v)
 			n++
 		})
@@ -325,7 +388,7 @@ func evalDirectMetricAgg(name string, def map[string]any, hits []Hit, idx *model
 		var sum compensatedSum
 		n := 0
 		minV, maxV := 0.0, 0.0
-		visitDirectNumericValues(hits, idx, field, spec, func(v float64) {
+		visitDirectNumericValues(hits, allDocs, idx, field, spec, func(v float64) {
 			if n == 0 || v < minV {
 				minV = v
 			}
@@ -382,7 +445,7 @@ func evalDirectMetricAgg(name string, def map[string]any, hits []Hit, idx *model
 		var sum, sq compensatedSum
 		n := 0
 		minV, maxV := 0.0, 0.0
-		visitDirectNumericValues(hits, idx, field, spec, func(v float64) {
+		visitDirectNumericValues(hits, allDocs, idx, field, spec, func(v float64) {
 			if n == 0 || v < minV {
 				minV = v
 			}
@@ -438,7 +501,7 @@ func evalDirectMetricAgg(name string, def map[string]any, hits []Hit, idx *model
 	return nil, nil
 }
 
-func visitDirectSingleNumericValues(hits []Hit, idx *model.Index, field string, spec map[string]any, visit func(float64)) {
+func visitDirectSingleNumericValues(hits []Hit, allDocs bool, idx *model.Index, field string, spec map[string]any, visit func(float64)) {
 	def, _ := mapping.FieldDef(idx, field)
 	fieldType, _ := def["type"].(string)
 	missing, hasMissing := metricMissingValue(spec)
@@ -447,7 +510,35 @@ func visitDirectSingleNumericValues(hits []Hit, idx *model.Index, field string, 
 	if hasMissing {
 		missingFloat, hasMissingFloat = jsonv.ToFloat(missing)
 	}
-	if numCol := numericSortColumnFor(idx, field, fieldType, hits); numCol != nil {
+	if numCol := numericSortColumnFor(idx, field, fieldType, hits, allDocs); numCol != nil {
+		if allDocs {
+			order := idx.Order
+			for pos := range order {
+				if f, present, ok := numCol.FloatValue(pos); ok {
+					if present {
+						visit(f)
+					} else if hasMissingFloat {
+						visit(missingFloat)
+					}
+					continue
+				}
+				id := order[pos]
+				raw, ok := rootAggValue(idx.Docs[id], idx.DocValues[id], field)
+				if !ok {
+					if hasMissingFloat {
+						visit(missingFloat)
+					}
+					continue
+				}
+				if arr, isArr := raw.([]any); isArr && len(arr) == 1 {
+					raw = arr[0]
+				}
+				if f, fok := jsonv.ToFloat(raw); fok {
+					visit(f)
+				}
+			}
+			return
+		}
 		for _, hit := range hits {
 			if f, present, ok := numCol.FloatValue(hit.Ordinal - 1); ok {
 				if present {
@@ -458,6 +549,24 @@ func visitDirectSingleNumericValues(hits []Hit, idx *model.Index, field string, 
 				continue
 			}
 			raw, ok := rootAggValue(hit.Doc, idx.DocValues[hit.ID], field)
+			if !ok {
+				if hasMissingFloat {
+					visit(missingFloat)
+				}
+				continue
+			}
+			if arr, isArr := raw.([]any); isArr && len(arr) == 1 {
+				raw = arr[0]
+			}
+			if f, fok := jsonv.ToFloat(raw); fok {
+				visit(f)
+			}
+		}
+		return
+	}
+	if allDocs {
+		for _, id := range idx.Order {
+			raw, ok := rootAggValue(idx.Docs[id], idx.DocValues[id], field)
 			if !ok {
 				if hasMissingFloat {
 					visit(missingFloat)
@@ -490,7 +599,7 @@ func visitDirectSingleNumericValues(hits []Hit, idx *model.Index, field string, 
 	}
 }
 
-func histogramAggDirect(name, field string, spec map[string]any, hits []Hit, idx *model.Index) (any, *apierr.Error) {
+func histogramAggDirect(name, field string, spec map[string]any, hits []Hit, allDocs bool, idx *model.Index) (any, *apierr.Error) {
 	ft := idx.FieldTypes[field]
 	if ft == "keyword" || ft == "text" || ft == "ip" || ft == "boolean" {
 		return nil, &apierr.Error{Type: "illegal_argument_exception", Status: 400,
@@ -517,7 +626,7 @@ func histogramAggDirect(name, field string, spec map[string]any, hits []Hit, idx
 	keyed, _ := spec["keyed"].(bool)
 	minDocCount := jsonv.Int(spec, "min_doc_count", 0)
 	counts := map[float64]int{}
-	visitDirectSingleNumericValues(hits, idx, field, spec, func(f float64) {
+	visitDirectSingleNumericValues(hits, allDocs, idx, field, spec, func(f float64) {
 		key := math.Floor((f-offset)/interval)*interval + offset
 		counts[key]++
 	})
@@ -646,7 +755,7 @@ func histogramAggDirect(name, field string, spec map[string]any, hits []Hit, idx
 	return map[string]any{"buckets": buckets}, nil
 }
 
-func rangeAggDirect(name, field string, spec map[string]any, hits []Hit, idx *model.Index) (any, *apierr.Error) {
+func rangeAggDirect(name, field string, spec map[string]any, hits []Hit, allDocs bool, idx *model.Index) (any, *apierr.Error) {
 	rawRanges, hasRanges := spec["ranges"]
 	ranges, ok := rawRanges.([]any)
 	if !hasRanges || !ok || len(ranges) == 0 {
@@ -697,7 +806,7 @@ func rangeAggDirect(name, field string, spec map[string]any, hits []Hit, idx *mo
 		}
 		return false
 	})
-	visitDirectSingleNumericValues(hits, idx, field, spec, func(n float64) {
+	visitDirectSingleNumericValues(hits, allDocs, idx, field, spec, func(n float64) {
 		for i := range parsed {
 			r := &parsed[i]
 			if r.hasFrom && !(n >= r.from) {
