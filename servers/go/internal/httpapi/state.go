@@ -76,24 +76,32 @@ func stringifyScalar(v any) any {
 }
 
 func mergeMappingForIndex(idx *model.Index, props, src map[string]any) *apierr.Error {
-	if enabled, ok := idx.Mappings["enabled"].(bool); ok && !enabled {
-		return nil
+	changed := false
+	if enabled, ok := idx.Mappings["enabled"].(bool); !ok || enabled {
+		dyn := mapping.RootDynamicString(idx)
+		if dyn != "false" && dyn != "false_allow_templates" {
+			var err *apierr.Error
+			changed, err = mergeMapping(idx, props, "", dyn, src)
+			if err != nil {
+				return err
+			}
+		}
 	}
-	dyn := mapping.RootDynamicString(idx)
-	if dyn == "false" || dyn == "false_allow_templates" {
-		return nil
+	if changed || (len(idx.FieldTypes) == 0 && len(props) > 0) {
+		mapping.EnsureFieldTypes(idx)
 	}
-	return mergeMapping(idx, props, "", dyn, src)
+	return nil
 }
 
-func mergeMapping(idx *model.Index, props map[string]any, path, dyn string, src map[string]any) *apierr.Error {
+func mergeMapping(idx *model.Index, props map[string]any, path, dyn string, src map[string]any) (bool, *apierr.Error) {
 	if dyn == "false" {
-		return nil
+		return false, nil
 	}
 	expanded, derr := mapping.ExpandDottedObject(src)
 	if derr != nil {
-		return derr
+		return false, derr
 	}
+	changed := false
 	for rawK, v := range expanded {
 		k := strings.TrimRight(rawK, ".")
 		if k == "" {
@@ -110,7 +118,7 @@ func mergeMapping(idx *model.Index, props map[string]any, path, dyn string, src 
 		if !declared {
 			def, matched, err := mapping.DynamicDefFor(idx, childPath, k, v)
 			if err != nil {
-				return err
+				return changed, err
 			}
 			allow := true
 			switch dyn {
@@ -123,6 +131,7 @@ func mergeMapping(idx *model.Index, props map[string]any, path, dyn string, src 
 				continue
 			}
 			props[k] = def
+			changed = true
 			continue
 		}
 		childDyn := dyn
@@ -132,21 +141,29 @@ func mergeMapping(idx *model.Index, props map[string]any, path, dyn string, src 
 		if sub, ok := existing["properties"].(map[string]any); ok {
 			switch t := v.(type) {
 			case map[string]any:
-				if err := mergeMapping(idx, sub, childPath, childDyn, t); err != nil {
-					return err
+				c, err := mergeMapping(idx, sub, childPath, childDyn, t)
+				if c {
+					changed = true
+				}
+				if err != nil {
+					return changed, err
 				}
 			case []any:
 				for _, e := range t {
 					if m, ok := e.(map[string]any); ok {
-						if err := mergeMapping(idx, sub, childPath, childDyn, m); err != nil {
-							return err
+						c, err := mergeMapping(idx, sub, childPath, childDyn, m)
+						if c {
+							changed = true
+						}
+						if err != nil {
+							return changed, err
 						}
 					}
 				}
 			}
 		}
 	}
-	return nil
+	return changed, nil
 }
 
 func httpPortNum() int {

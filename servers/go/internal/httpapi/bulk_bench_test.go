@@ -1,0 +1,109 @@
+package httpapi
+
+import (
+	"bytes"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+func buildGeonamesBulkPayload(n int, startID int) []byte {
+	var buf bytes.Buffer
+	buf.Grow(n * 260)
+	for i := 0; i < n; i++ {
+		id := startID + i
+		fmt.Fprintf(&buf, `{"index":{"_index":"geonames","_id":"%d"}}`+"\n", id)
+		fmt.Fprintf(&buf,
+			`{"geonameid":%d,"name":"City %d","asciiname":"City %d","country_code":"US","feature_class":"P","feature_code":"PPL","population":%d,"elevation":%d,"location":{"lat":%.4f,"lon":%.4f}}`+"\n",
+			id, id, id, (id%100000)*10, id%3000, 35.0+float64(id%1000)*0.01, -110.0+float64(id%1000)*0.01,
+		)
+	}
+	return buf.Bytes()
+}
+
+func setupGeonamesIndex(tb testing.TB, s *Server) {
+	tb.Helper()
+	mappingBody := `{
+		"settings": {"number_of_shards": 1, "number_of_replicas": 0},
+		"mappings": {
+			"properties": {
+				"geonameid": {"type": "long"},
+				"name": {"type": "text"},
+				"asciiname": {"type": "text"},
+				"country_code": {"type": "keyword"},
+				"feature_class": {"type": "keyword"},
+				"feature_code": {"type": "keyword"},
+				"population": {"type": "long"},
+				"elevation": {"type": "integer"},
+				"location": {"type": "geo_point"}
+			}
+		}
+	}`
+	req := httptest.NewRequest(http.MethodPut, "/geonames", strings.NewReader(mappingBody))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		tb.Fatalf("create index failed: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func BenchmarkBulkIndexGeonames(b *testing.B) {
+	const batchSize = 500
+	payload := buildGeonamesBulkPayload(batchSize, 1)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		s := NewServer()
+		s.SetMemoryLimit(0, true)
+		setupGeonamesIndex(b, s)
+		b.StartTimer()
+
+		req := httptest.NewRequest(http.MethodPost, "/_bulk", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/x-ndjson")
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			b.Fatalf("bulk failed: %d %s", rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestBulkIndexGeonamesMemoryReport(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping memory report in short mode")
+	}
+	const batches = 20
+	const batchSize = 500 // 10,000 docs total
+	s := NewServer()
+	s.SetMemoryLimit(0, true)
+	setupGeonamesIndex(t, s)
+
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+
+	for i := 0; i < batches; i++ {
+		payload := buildGeonamesBulkPayload(batchSize, i*batchSize+1)
+		req := httptest.NewRequest(http.MethodPost, "/_bulk", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/x-ndjson")
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("bulk batch %d failed: %d %s", i, rec.Code, rec.Body.String())
+		}
+	}
+
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	live := int64(after.HeapAlloc) - int64(before.HeapAlloc)
+	if live < 0 {
+		live = int64(after.HeapAlloc)
+	}
+	t.Logf("10k geonames docs live heap delta: %.2f MiB (%.0f bytes/doc)", float64(live)/(1<<20), float64(live)/float64(batches*batchSize))
+}

@@ -122,9 +122,45 @@ func ExpandDottedMapping(mappings map[string]any) *apierr.Error {
 	return nil
 }
 
+// hasDottedKeys reports whether src (or any nested map/slice inside it)
+// contains a key with a dot. When false, ExpandDottedObject can return src
+// directly without allocating or copying.
+func hasDottedKeys(src map[string]any) bool {
+	for k, v := range src {
+		if strings.IndexByte(k, '.') >= 0 {
+			return true
+		}
+		if valueHasDottedKeys(v) {
+			return true
+		}
+	}
+	return false
+}
+
+func valueHasDottedKeys(v any) bool {
+	switch t := v.(type) {
+	case map[string]any:
+		return hasDottedKeys(t)
+	case []any:
+		for _, e := range t {
+			if valueHasDottedKeys(e) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // ExpandDottedObject rewrites a source document into the nested shape used for
 // dynamic mapping detection. The caller keeps the original _source.
 func ExpandDottedObject(src map[string]any) (map[string]any, *apierr.Error) {
+	if !hasDottedKeys(src) {
+		return src, nil
+	}
+	return expandDottedObjectCopy(src)
+}
+
+func expandDottedObjectCopy(src map[string]any) (map[string]any, *apierr.Error) {
 	keys := make([]string, 0, len(src))
 	for k := range src {
 		keys = append(keys, k)
@@ -158,7 +194,7 @@ func insertDottedObject(root map[string]any, key string, val any) *apierr.Error 
 			em, eok := existing.(map[string]any)
 			vm, vok := val.(map[string]any)
 			if eok && vok {
-				merged, err := ExpandDottedObject(mergeDottedDocs(em, vm))
+				merged, err := expandDottedObjectCopy(mergeDottedDocs(em, vm))
 				if err != nil {
 					return err
 				}
@@ -189,7 +225,7 @@ func insertDottedObject(root map[string]any, key string, val any) *apierr.Error 
 func expandDottedValue(val any) any {
 	switch t := val.(type) {
 	case map[string]any:
-		out, err := ExpandDottedObject(t)
+		out, err := expandDottedObjectCopy(t)
 		if err != nil {
 			return t
 		}

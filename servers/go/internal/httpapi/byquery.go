@@ -249,7 +249,6 @@ func (s *Server) runByQuery(w http.ResponseWriter, r *http.Request, name string,
 				failures = append(failures, byQueryFailure(idx.Name, id, derr))
 				continue
 			}
-			mapping.EnsureFieldTypes(idx)
 			if derr := mapping.ComputeDocValues(idx, id, newDoc); derr != nil {
 				failures = append(failures, byQueryFailure(idx.Name, id, derr))
 				continue

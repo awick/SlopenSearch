@@ -524,7 +524,6 @@ func (s *Server) runBulkIndex(idx *model.Index, a bulkAction, id, routing, rv, u
 	if derr := mergeMappingForIndex(idx, props, src); derr != nil {
 		return bulkErrItem(a.op, idx.Name, id, derr), true
 	}
-	mapping.EnsureFieldTypes(idx)
 	if derr := mapping.ComputeDocValues(idx, id, src); derr != nil {
 		return bulkErrItem(a.op, idx.Name, id, derr), true
 	}
@@ -603,7 +602,6 @@ func (s *Server) runBulkUpdate(idx *model.Index, a bulkAction, id, routing, rv, 
 		if derr := mergeMappingForIndex(idx, props, src); derr != nil {
 			return bulkErrItem(a.op, idx.Name, id, derr), true
 		}
-		mapping.EnsureFieldTypes(idx)
 		if derr := mapping.ComputeDocValues(idx, id, src); derr != nil {
 			return bulkErrItem("update", idx.Name, id, derr), true
 		}
@@ -672,7 +670,6 @@ func (s *Server) runBulkUpdate(idx *model.Index, a bulkAction, id, routing, rv, 
 	if derr := mergeMappingForIndex(idx, props, newDoc); derr != nil {
 		return bulkErrItem("update", idx.Name, id, derr), true
 	}
-	mapping.EnsureFieldTypes(idx)
 	if derr := mapping.ComputeDocValues(idx, id, newDoc); derr != nil {
 		return bulkErrItem("update", idx.Name, id, derr), true
 	}

@@ -689,7 +689,6 @@ func (s *Server) handleIndexDoc(w http.ResponseWriter, r *http.Request, name, id
 		writeError(w, derr)
 		return
 	}
-	mapping.EnsureFieldTypes(idx)
 	if derr := checkTotalFields(idx); derr != nil {
 		writeError(w, derr)
 		return

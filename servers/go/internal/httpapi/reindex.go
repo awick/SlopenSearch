@@ -320,8 +320,6 @@ func (s *Server) handleReindex(w http.ResponseWriter, r *http.Request) {
 				typ: derr.Type, rex: derr.Reason, code: derr.Status}.json(destUUID))
 			continue
 		}
-		destIdx.FieldTypes = map[string]string{}
-		mapping.BuildFieldTypes(destIdx.Mappings, "", destIdx.FieldTypes)
 		if derr := mapping.ComputeDocValues(destIdx, id, doc); derr != nil {
 			if existing {
 				updated--

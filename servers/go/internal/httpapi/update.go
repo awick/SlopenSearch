@@ -169,7 +169,6 @@ func (s *Server) handleUpdateDoc(w http.ResponseWriter, r *http.Request, name, i
 			writeError(w, derr)
 			return
 		}
-		mapping.EnsureFieldTypes(idx)
 		if derr := mapping.ComputeDocValues(idx, id, src); derr != nil {
 			writeError(w, derr)
 			return
@@ -274,7 +273,6 @@ func (s *Server) handleUpdateDoc(w http.ResponseWriter, r *http.Request, name, i
 		writeError(w, derr)
 		return
 	}
-	mapping.EnsureFieldTypes(idx)
 	if derr := mapping.ComputeDocValues(idx, id, newDoc); derr != nil {
 		writeError(w, derr)
 		return

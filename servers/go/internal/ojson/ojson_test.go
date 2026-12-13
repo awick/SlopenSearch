@@ -26,6 +26,12 @@ func TestObjectMarshal(t *testing.T) {
 		{"html", Object{{"<k>", "a<b>&c"}}, `{"<k>":"a<b>&c"}`},
 		{"nested slice", Object{{"hits", []any{Object{{"_id", "1"}, {"_index", "i"}}}}},
 			`{"hits":[{"_id":"1","_index":"i"}]}`},
+		{"escapes", Object{{"q", "a\"b\\c\n\r\t\x00\x08\x1f"}},
+			`{"q":"a\"b\\c\n\r\t\u0000\u0008\u001f"}`},
+		{"unicode and line sep", Object{{"u", "привіт\u2028\u2029"}},
+			`{"u":"привіт\u2028\u2029"}`},
+		{"scalars", Object{{"i64", int64(-42)}, {"u64", uint64(99)}, {"t", true}, {"ss", []string{"a", "b"}}},
+			`{"i64":-42,"u64":99,"t":true,"ss":["a","b"]}`},
 	}
 	for _, tt := range tests {
 		b, err := tt.obj.MarshalJSON()
