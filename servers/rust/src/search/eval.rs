@@ -10,7 +10,10 @@ use crate::model::Index;
 use crate::settings::{find_setting, settings_value_int};
 use regex::Regex;
 use serde_json::{Map, Number, Value};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::thread::LocalKey;
 use crate::calendar::{civil_from_days, days_from_civil};
 
 thread_local! {
@@ -2287,7 +2290,7 @@ impl<'a> QueryCtx<'a> {
         let mut regexes = Vec::new();
         for part in parts {
             let whole = format!("^(?:{})$", part);
-            match Regex::new(&whole) {
+            match search_regex(&whole) {
                 Ok(r) => regexes.push(r),
                 Err(_) => {
                     let msg = "unexpected end-of-string";
@@ -4325,31 +4328,47 @@ fn expand_intervals(pattern: &str) -> String {
     out
 }
 
-pub fn wildcard_regex(pattern: &str) -> Regex {
+type RegexCache = RefCell<HashMap<String, Arc<Regex>>>;
+
+thread_local! {
+    static WILDCARD_REGEXES: RegexCache = RefCell::new(HashMap::new());
+    static SEARCH_REGEXES: RegexCache = RefCell::new(HashMap::new());
+}
+
+pub fn wildcard_regex(pattern: &str) -> Arc<Regex> {
+    regex_from_cache(&WILDCARD_REGEXES, pattern, compile_wildcard_regex)
+        .unwrap_or_else(|_| Arc::new(Regex::new("^$").unwrap()))
+}
+
+pub(super) fn search_regex(pattern: &str) -> Result<Arc<Regex>, regex::Error> {
+    regex_from_cache(&SEARCH_REGEXES, pattern, Regex::new)
+}
+
+fn regex_from_cache(
+    cache: &'static LocalKey<RegexCache>,
+    pattern: &str,
+    compile: impl FnOnce(&str) -> Result<Regex, regex::Error>,
+) -> Result<Arc<Regex>, regex::Error> {
     // The evaluator can visit the same wildcard for every candidate.
-    // Keep the usual request patterns on this worker, with bounded retention.
+    // Reuse its compiled program and scratch space on the same worker.
     if pattern.len() > 256 {
-        return compile_wildcard_regex(pattern);
+        return compile(pattern).map(Arc::new);
     }
-    thread_local! {
-        static WILDCARD_REGEXES: std::cell::RefCell<HashMap<String, Regex>> =
-            std::cell::RefCell::new(HashMap::new());
-    }
-    WILDCARD_REGEXES.with(|cache| {
+    cache.with(|cache| {
         if let Some(regex) = cache.borrow().get(pattern) {
-            return regex.clone();
+            return Ok(Arc::clone(regex));
         }
-        let regex = compile_wildcard_regex(pattern);
+        let regex = Arc::new(compile(pattern)?);
         let mut cache = cache.borrow_mut();
         if cache.len() >= 32 {
             cache.clear();
         }
-        cache.insert(pattern.to_owned(), regex.clone());
-        regex
+        cache.insert(pattern.to_owned(), Arc::clone(&regex));
+        Ok(regex)
     })
 }
 
-fn compile_wildcard_regex(pattern: &str) -> Regex {
+fn compile_wildcard_regex(pattern: &str) -> Result<Regex, regex::Error> {
     let mut b = String::from("^");
     let mut chars = pattern.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -4367,7 +4386,7 @@ fn compile_wildcard_regex(pattern: &str) -> Regex {
         }
     }
     b.push('$');
-    Regex::new(&b).unwrap_or_else(|_| Regex::new("^$").unwrap())
+    Regex::new(&b)
 }
 
 pub fn is_integer_kind(t: &str) -> bool {

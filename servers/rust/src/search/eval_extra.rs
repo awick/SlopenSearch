@@ -11,7 +11,6 @@ use crate::analysis::basic::{analyze, auto_fuzziness, levenshtein};
 use crate::errors::ApiError;
 use crate::jsonv::{field_value, to_f64, value_to_string};
 use crate::model::Index;
-use regex::Regex;
 use serde_json::{json, Map, Number, Value};
 
 fn err_parsing(reason: &str) -> ApiError {
@@ -1718,7 +1717,7 @@ impl<'a> QueryCtx<'a> {
                 let re = match kind.as_str() {
                     "prefix" => Some(wildcard_regex(&format!("{}*", value.to_lowercase()))),
                     "wildcard" => Some(wildcard_regex(&value.to_lowercase())),
-                    "regexp" => Regex::new(&format!("^(?:{})$", value)).ok(),
+                    "regexp" => search_regex(&format!("^(?:{})$", value)).ok(),
                     _ => None,
                 };
                 let fuzz = if kind == "fuzzy" {
@@ -1928,7 +1927,7 @@ impl<'a> QueryCtx<'a> {
                     .and_then(|q| q.as_str())
                     .unwrap_or("")
                     .to_string();
-                let re = Regex::new(&format!("^(?:{})$", q)).ok();
+                let re = search_regex(&format!("^(?:{})$", q)).ok();
                 Ok(self
                     .span_token_positions(field)
                     .into_iter()
