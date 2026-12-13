@@ -585,6 +585,48 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		len(indices) == 1 && indices[0].Name == name && from+size <= len(indices[0].Docs)/4 && search.CanCollectTopScores(query) {
 		topScores = search.NewTopScores(from + size)
 	}
+	var topSort *search.TopSortCollector
+	var preSortSpecs []search.SortSpec
+	trackScoresPre, _ := body["track_scores"].(bool)
+	if topScores == nil && !hasAggs && len(postFilter) == 0 && scrollParam == "" && sliceMax == 0 &&
+		pitCtx == nil && body["collapse"] == nil && body["rescore"] == nil &&
+		body["terminate_after"] == nil && r.URL.Query().Get("terminate_after") == "" &&
+		!trackScoresPre && len(indices) == 1 && indices[0].Name == name &&
+		(body["sort"] != nil || r.URL.Query().Get("sort") != "") &&
+		from+size <= len(indices[0].Docs)/4 {
+		if specs, serr := search.ParseSortSpecs(body["sort"], r.URL.Query().Get("sort")); serr == nil && search.CheckSortClauses(bodyRaw) == nil && search.CanStreamTopSort(specs) {
+			hasScore := false
+			hasShardDoc := false
+			for _, sp := range specs {
+				if sp.Field == "_score" {
+					hasScore = true
+				}
+				if sp.Field == "_shard_doc" {
+					hasShardDoc = true
+				}
+			}
+			afterPre, hasAfterPre := body["search_after"].([]any)
+			afterValid := !hasAfterPre || (len(afterPre) == len(specs) && from == 0)
+			if afterValid && hasAfterPre {
+				for i, sp := range specs {
+					if def, ok := mapping.FieldDef(indices[0], sp.Field); ok {
+						ft, _ := def["type"].(string)
+						if mapping.IsNumericType(ft) && ft != "date" && ft != "date_nanos" {
+							if _, conv := jsonv.ToFloat(afterPre[i]); !conv {
+								afterValid = false
+								break
+							}
+						}
+					}
+				}
+			}
+			if !hasScore && !hasShardDoc && afterValid && search.ValidateSortSpecs(specs, indices) == nil {
+				search.PrepareNumericSortColumns(indices[0], specs, afterPre, len(indices[0].Docs))
+				preSortSpecs = specs
+				topSort = search.NewTopSortCollector(from+size, specs, afterPre)
+			}
+		}
+	}
 	total := 0
 	collectHit := func(idx *model.Index, id string, doc map[string]any, score float64, ordinal int) {
 		if hasMinScore && !(score >= minScore) {
@@ -600,6 +642,10 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		hit := search.MultiHit{Idx: idx, Id: id, Doc: doc, Score: score, DocOrdinal: ordinal}
 		if topScores != nil {
 			topScores.Add(hit)
+			return
+		}
+		if topSort != nil {
+			topSort.Add(hit)
 			return
 		}
 		matched = append(matched, hit)
@@ -765,6 +811,9 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 	if topScores != nil {
 		matched, total = topScores.Results()
 	}
+	if topSort != nil {
+		matched, total = topSort.Results()
+	}
 	if !collectTotal && hasAggs && len(indices) > 0 {
 		aggHits = make([]aggs.Hit, 0, len(matched))
 		for _, h := range matched {
@@ -798,13 +847,19 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		matched = kept
 	}
 
-	searchSortSpecs, sortErr := search.ParseSortSpecs(body["sort"], r.URL.Query().Get("sort"))
-	if serr := search.CheckSortClauses(bodyRaw); serr != nil {
-		sortErr = serr
-	}
-	if sortErr != nil {
-		writeError(w, sortErr)
-		return
+	var searchSortSpecs []search.SortSpec
+	if topSort != nil {
+		searchSortSpecs = preSortSpecs
+	} else {
+		var sortErr *apierr.Error
+		searchSortSpecs, sortErr = search.ParseSortSpecs(body["sort"], r.URL.Query().Get("sort"))
+		if serr := search.CheckSortClauses(bodyRaw); serr != nil {
+			sortErr = serr
+		}
+		if sortErr != nil {
+			writeError(w, sortErr)
+			return
+		}
 	}
 	hasScoreSort := false
 	allScoreSort := len(searchSortSpecs) > 0
@@ -963,7 +1018,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		matched = matched[:terminateAfter]
 		terminatedEarly = true
 	}
-	if !collectTotal && !matchAllPage && topScores == nil {
+	if !collectTotal && !matchAllPage && topScores == nil && topSort == nil {
 		total = len(matched)
 	}
 	trackScores, _ := body["track_scores"].(bool)
@@ -983,40 +1038,42 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 			}
 		}
 	}
-	after, _ := body["search_after"].([]any)
-	if sortedByField && len(indices) == 1 && pitCtx == nil && scrollParam == "" {
-		search.PrepareNumericSortColumns(indices[0], searchSortSpecs, after, len(matched))
-	}
-	if len(after) > 0 && len(searchSortSpecs) > 0 {
-		updateBestScore(matched)
-		kept := matched[:0]
-		for _, h := range matched {
-			if search.IsAfter(h, searchSortSpecs, after) {
-				kept = append(kept, h)
+	if topSort == nil {
+		after, _ := body["search_after"].([]any)
+		if sortedByField && len(indices) == 1 && pitCtx == nil && scrollParam == "" {
+			search.PrepareNumericSortColumns(indices[0], searchSortSpecs, after, len(matched))
+		}
+		if len(after) > 0 && len(searchSortSpecs) > 0 {
+			updateBestScore(matched)
+			kept := matched[:0]
+			for _, h := range matched {
+				if search.IsAfter(h, searchSortSpecs, after) {
+					kept = append(kept, h)
+				}
 			}
+			matched = kept
 		}
-		matched = kept
-	}
-	if rerr := search.ApplyRescore(matched, body); rerr != nil {
-		writeError(w, rerr)
-		return
-	}
-	updateBestScore(matched)
-	if !sortedByField && !matchAllPage && topScores == nil {
-		sort.SliceStable(matched, func(i, j int) bool {
-			return matched[i].Score > matched[j].Score
-		})
-	}
-	if sortedByField {
-		limit := -1
-		if scrollParam == "" && body["collapse"] == nil && !trackScores && !hasScoreSort {
-			limit = from + size
-		}
-		var err *apierr.Error
-		matched, err = search.SortHits(matched, searchSortSpecs, indices, limit)
-		if err != nil {
-			writeError(w, err)
+		if rerr := search.ApplyRescore(matched, body); rerr != nil {
+			writeError(w, rerr)
 			return
+		}
+		updateBestScore(matched)
+		if !sortedByField && !matchAllPage && topScores == nil {
+			sort.SliceStable(matched, func(i, j int) bool {
+				return matched[i].Score > matched[j].Score
+			})
+		}
+		if sortedByField {
+			limit := -1
+			if scrollParam == "" && body["collapse"] == nil && !trackScores && !hasScoreSort {
+				limit = from + size
+			}
+			var err *apierr.Error
+			matched, err = search.SortHits(matched, searchSortSpecs, indices, limit)
+			if err != nil {
+				writeError(w, err)
+				return
+			}
 		}
 	}
 	collapseFields := map[string]map[string]any{}

@@ -10,7 +10,8 @@ import (
 	"slopensearch/internal/painless"
 )
 
-func prepareSort(hits []MultiHit, specs []SortSpec, indices []*model.Index) *apierr.Error {
+// ValidateSortSpecs checks sort field mappers and modes against indices.
+func ValidateSortSpecs(specs []SortSpec, indices []*model.Index) *apierr.Error {
 	for _, sp := range specs {
 		if sp.Field == "_score" || sp.Field == "_doc" || sp.Field == "_id" || sp.Field == "_index" || sp.Field == "_script" || sp.Field == "_shard_doc" {
 			continue
@@ -77,6 +78,113 @@ func prepareSort(hits []MultiHit, specs []SortSpec, indices []*model.Index) *api
 				return err
 			}
 		}
+	}
+	return nil
+}
+
+// CanStreamTopSort reports whether specs can be collected incrementally in a
+// fixed-size top-K heap during candidate evaluation.
+func CanStreamTopSort(specs []SortSpec) bool {
+	if len(specs) == 0 {
+		return false
+	}
+	for _, sp := range specs {
+		if sp.Field == "_script" {
+			return false
+		}
+	}
+	return true
+}
+
+// TopSortCollector maintains a bounded top-K heap in sort order while counting
+// all matching documents (including those filtered out by search_after).
+type TopSortCollector struct {
+	limit int
+	total int
+	specs []SortSpec
+	after []any
+	top   topSortHeap
+	hits  []MultiHit
+}
+
+func NewTopSortCollector(limit int, specs []SortSpec, after []any) *TopSortCollector {
+	n := len(specs)
+	return &TopSortCollector{
+		limit: limit,
+		specs: specs,
+		after: after,
+		top: topSortHeap{
+			specs: specs,
+			keys:  make([]sortKey, (limit+1)*n),
+			pos:   make([]int, limit+1),
+			slots: make([]int, 0, limit),
+		},
+		hits: make([]MultiHit, 0, limit),
+	}
+}
+
+func (c *TopSortCollector) Add(hit MultiHit) {
+	pos := c.total
+	c.total++
+	if len(c.after) > 0 && !IsAfter(hit, c.specs, c.after) {
+		return
+	}
+	if c.limit == 0 {
+		return
+	}
+	n := len(c.specs)
+	if len(c.hits) < c.limit {
+		slot := len(c.hits)
+		c.hits = append(c.hits, hit)
+		c.top.pos[slot] = pos
+		for i, sp := range c.specs {
+			c.top.keys[slot*n+i] = keyForHit(hit, sp)
+		}
+		c.top.slots = append(c.top.slots, slot)
+		if len(c.hits) == c.limit {
+			heap.Init(&c.top)
+		}
+		return
+	}
+	last := c.top.slots[0]
+	sp0 := c.specs[0]
+	k0 := keyForHit(hit, sp0)
+	cmp0 := compareSortKeys(k0, c.top.keys[last*n], sp0)
+	if cmp0 != 0 && !sortBefore(cmp0, sp0.Desc) {
+		return
+	}
+	c.top.pos[c.limit] = pos
+	c.top.keys[c.limit*n] = k0
+	for j := 1; j < n; j++ {
+		c.top.keys[c.limit*n+j] = keyForHit(hit, c.specs[j])
+	}
+	if cmp0 == 0 && !c.top.before(c.limit, last) {
+		return
+	}
+	copy(c.top.keys[last*n:(last+1)*n], c.top.keys[c.limit*n:])
+	c.top.pos[last] = pos
+	c.hits[last] = hit
+	heap.Fix(&c.top, 0)
+}
+
+func (c *TopSortCollector) Results() ([]MultiHit, int) {
+	if len(c.top.slots) == 0 {
+		return nil, c.total
+	}
+	if len(c.hits) < c.limit {
+		heap.Init(&c.top)
+	}
+	sort.Sort(sort.Reverse(&c.top))
+	selected := make([]MultiHit, len(c.top.slots))
+	for i, slot := range c.top.slots {
+		selected[i] = c.hits[slot]
+	}
+	return selected, c.total
+}
+
+func prepareSort(hits []MultiHit, specs []SortSpec, indices []*model.Index) *apierr.Error {
+	if err := ValidateSortSpecs(specs, indices); err != nil {
+		return err
 	}
 	for i := range specs {
 		sp := &specs[i]
