@@ -486,12 +486,20 @@ func medianAbsoluteDeviation(spec map[string]any, docs []map[string]any, idx *mo
 	if err != nil || len(vals) == 0 {
 		return map[string]any{"value": nil}, nil
 	}
-	median := tdigestQuantile(vals, 0.5)
-	dev := make([]float64, len(vals))
-	for i, v := range vals {
-		dev[i] = math.Abs(v - median)
+	comp := 1000.0
+	if c, ok := jsonv.ToFloat(spec["compression"]); ok && c >= 0 {
+		comp = c
 	}
-	mad := tdigestQuantile(dev, 0.5)
+	td := NewTDigest(comp)
+	for _, v := range vals {
+		td.Add(v)
+	}
+	median := td.Quantile(0.5)
+	devTD := NewTDigest(comp)
+	for _, v := range vals {
+		devTD.Add(math.Abs(v - median))
+	}
+	mad := devTD.Quantile(0.5)
 	return ojson.Object{{"value", jsonv.Float(mad)}}, nil
 }
 
@@ -596,109 +604,37 @@ func weightedAvg(x1, w1, x2, w2 float64) float64 {
 }
 
 func tdigestQuantile(vals []float64, q float64) float64 {
-	n := len(vals)
-	if n == 0 {
-		return math.NaN()
+	td := NewTDigest(100)
+	for _, v := range vals {
+		td.Add(v)
 	}
-	if n == 1 {
-		return vals[0]
-	}
-	v := append([]float64(nil), vals...)
-	sort.Float64s(v)
-	minV, maxV := v[0], v[n-1]
-	index := q * float64(n)
-	if index < 1 {
-		return minV
-	}
-	if index >= float64(n-1) {
-		return maxV
-	}
-	weightSoFar := 0.5
-	current := 0
-	if index < weightSoFar {
-		return weightedAvg(minV, weightSoFar-index, v[0], index-1)
-	}
-	for i := 0; i < n-1; i++ {
-		next := i + 1
-		dw := 1.0
-		if index < weightSoFar+dw {
-			leftEx := 0.0
-			rightEx := 0.0
-			if index < weightSoFar+0.5 {
-				return v[current]
-			}
-			leftEx = 0.5
-			if index >= weightSoFar+dw-0.5 {
-				return v[next]
-			}
-			rightEx = 0.5
-			w1 := index - weightSoFar - leftEx
-			w2 := weightSoFar + dw - index - rightEx
-			return weightedAvg(v[current], w2, v[next], w1)
-		}
-		weightSoFar += dw
-		current = next
-	}
-	w1 := index - weightSoFar
-	w2 := float64(n-1) - index
-	return weightedAvg(v[current], w2, maxV, w1)
+	return td.Quantile(q)
 }
 
 func tdigestCDF(vals []float64, x float64) float64 {
-	n := len(vals)
-	if n == 0 {
-		return math.NaN()
+	td := NewTDigest(100)
+	for _, v := range vals {
+		td.Add(v)
 	}
-	v := append([]float64(nil), vals...)
-	sort.Float64s(v)
-	if n == 1 {
-		if x < v[0] {
-			return 0
-		}
-		if x > v[0] {
-			return 1
-		}
-		return 0.5
-	}
-	minV, maxV := v[0], v[n-1]
-	if x < minV {
-		return 0
-	}
-	if x == minV {
-		count := 0
-		for _, y := range v {
-			if y == x {
-				count++
-			}
-		}
-		return float64(count) / 2 / float64(n)
-	}
-	if x > maxV {
-		return 1
-	}
-	if x == maxV {
-		count := 0
-		for _, y := range v {
-			if y == x {
-				count++
-			}
-		}
-		return (float64(n) - float64(count)/2) / float64(n)
-	}
-	for i := 0; i < n-1; i++ {
-		a, b := v[i], v[i+1]
-		if x == b {
-			count := 0
-			for j := i + 1; j < n && v[j] == x; j++ {
-				count++
-			}
-			return (float64(i+1) + float64(count)/2) / float64(n)
-		}
-		if x > a && x < b {
-			return float64(i+1) / float64(n)
+	return td.CDF(x)
+}
+
+func tdigestCompression(spec map[string]any) float64 {
+	if td, ok := spec["tdigest"].(map[string]any); ok {
+		if c, ok := jsonv.ToFloat(td["compression"]); ok && c >= 0 {
+			return c
 		}
 	}
-	return 0
+	return 100
+}
+
+func hdrSigDigits(spec map[string]any) int {
+	if hd, ok := spec["hdr"].(map[string]any); ok {
+		if d, ok := jsonv.ToFloat(hd["number_of_significant_value_digits"]); ok {
+			return int(d)
+		}
+	}
+	return 3
 }
 
 func percentileKey(p float64) string {
@@ -796,14 +732,31 @@ func percentilesAgg(spec map[string]any, docs []map[string]any, idx *model.Index
 	resolved := resolveField(field, pathPrefix)
 	def, _ := mapping.FieldDef(idx, resolved)
 	ft, _ := def["type"].(string)
+	var digest *TDigest
+	var hdr *HdrHistogram
+	if len(vals) > 0 {
+		if hasHD {
+			hdr = NewHdrHistogram(hdrSigDigits(spec))
+			for _, v := range vals {
+				hdr.RecordValue(v)
+			}
+		} else {
+			digest = NewTDigest(tdigestCompression(spec))
+			for _, v := range vals {
+				digest.Add(v)
+			}
+		}
+	}
 	if keyed {
 		values := ojson.Object{}
 		for _, p := range percents {
 			var v any
 			if len(vals) > 0 {
-				q := tdigestQuantile(vals, p/100)
-				if hasHD {
-					q = hdrQuantile(vals, p/100)
+				var q float64
+				if hdr != nil {
+					q = hdr.ValueAtPercentile(p)
+				} else {
+					q = digest.Quantile(p / 100)
 				}
 				v = jsonv.Float(q)
 				if format != "" || ft == "date" || ft == "date_nanos" {
@@ -832,9 +785,11 @@ func percentilesAgg(spec map[string]any, docs []map[string]any, idx *model.Index
 	for _, p := range percents {
 		var v any
 		if len(vals) > 0 {
-			q := tdigestQuantile(vals, p/100)
-			if hasHD {
-				q = hdrQuantile(vals, p/100)
+			var q float64
+			if hdr != nil {
+				q = hdr.ValueAtPercentile(p)
+			} else {
+				q = digest.Quantile(p / 100)
 			}
 			v = jsonv.Float(q)
 		}
@@ -883,6 +838,21 @@ func percentileRanksAgg(spec map[string]any, docs []map[string]any, idx *model.I
 		return nil, err
 	}
 	_, hasHD := spec["hdr"].(map[string]any)
+	var digest *TDigest
+	var hdr *HdrHistogram
+	if len(metrics) > 0 {
+		if hasHD {
+			hdr = NewHdrHistogram(hdrSigDigits(spec))
+			for _, m := range metrics {
+				hdr.RecordValue(m)
+			}
+		} else {
+			digest = NewTDigest(tdigestCompression(spec))
+			for _, m := range metrics {
+				digest.Add(m)
+			}
+		}
+	}
 	keyed := true
 	if k, ok := spec["keyed"].(bool); ok {
 		keyed = k
@@ -892,17 +862,13 @@ func percentileRanksAgg(spec map[string]any, docs []map[string]any, idx *model.I
 		for _, v := range vals {
 			var out any
 			if len(metrics) > 0 {
-				cdf := tdigestCDF(metrics, v)
-				if hasHD {
-					mn, mx := minF(metrics), maxF(metrics)
-					if v <= mn {
-						cdf += 0.1
-					}
-					if v >= mx {
-						cdf = 1
-					}
+				var pct float64
+				if hdr != nil {
+					pct = hdr.PercentileAtOrBelowValue(v)
+				} else {
+					pct = digest.CDF(v) * 100
 				}
-				out = jsonv.Float(cdf * 100)
+				out = jsonv.Float(pct)
 			}
 			values = append(values, ojson.KV{percentileKey(v), out})
 		}
@@ -912,51 +878,15 @@ func percentileRanksAgg(spec map[string]any, docs []map[string]any, idx *model.I
 	for _, v := range vals {
 		var out any
 		if len(metrics) > 0 {
-			cdf := tdigestCDF(metrics, v)
-			if hasHD {
-				mn, mx := minF(metrics), maxF(metrics)
-				if v <= mn {
-					cdf += 0.1
-				}
-				if v >= mx {
-					cdf = 1
-				}
+			var pct float64
+			if hdr != nil {
+				pct = hdr.PercentileAtOrBelowValue(v)
+			} else {
+				pct = digest.CDF(v) * 100
 			}
-			out = jsonv.Float(cdf * 100)
+			out = jsonv.Float(pct)
 		}
 		items = append(items, ojson.Object{{"key", jsonv.Float(v)}, {"value", out}})
 	}
 	return ojson.Object{{"values", items}}, nil
-}
-
-func hdrQuantile(vals []float64, p float64) float64 {
-	if len(vals) == 0 {
-		return 0
-	}
-	sorted := append([]float64(nil), vals...)
-	sort.Float64s(sorted)
-	idx := int(math.Ceil(p*float64(len(sorted)))) - 1
-	if idx < 0 {
-		idx = 0
-	}
-	if idx >= len(sorted) {
-		idx = len(sorted) - 1
-	}
-	return sorted[idx] + hdrOffset(sorted[idx])
-}
-
-func hdrOffset(v float64) float64 {
-	if v < 4 {
-		return 1.0 / 1024
-	}
-	if v < 16 {
-		return 0
-	}
-	if v < 32 {
-		return 1.0 / 128
-	}
-	if v < 64 {
-		return 3.0 / 128
-	}
-	return 7.0 / 128
 }

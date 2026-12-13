@@ -4,6 +4,7 @@ mod hll;
 #[rustfmt::skip]
 mod hll_data;
 mod kahan;
+pub(crate) mod tdigest;
 mod terms_column;
 
 use crate::search::eval::QueryCtx;
@@ -2312,15 +2313,25 @@ fn metric_agg(
         return Ok(json!({"value": raws.len()}));
     }
     if agg == "median_absolute_deviation" {
-        let mut vals: Vec<f64> = raws.iter().filter_map(to_f64).collect();
+        let vals: Vec<f64> = raws.iter().filter_map(to_f64).collect();
         if vals.is_empty() {
             return Ok(json!({"value": Value::Null}));
         }
-        vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let med = vals[vals.len() / 2];
-        let mut devs: Vec<f64> = vals.iter().map(|v| (v - med).abs()).collect();
-        devs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        return Ok(json!({"value": json_num(devs[devs.len() / 2])}));
+        let comp = t
+            .get("compression")
+            .and_then(to_f64)
+            .filter(|c| *c >= 0.0)
+            .unwrap_or(1000.0);
+        let mut td = crate::aggs::tdigest::TDigest::new(comp);
+        for &v in &vals {
+            td.add(v);
+        }
+        let med = td.quantile(0.5);
+        let mut dev_td = crate::aggs::tdigest::TDigest::new(comp);
+        for &v in &vals {
+            dev_td.add((v - med).abs());
+        }
+        return Ok(json!({"value": json_num(dev_td.quantile(0.5))}));
     }
     let is_date = field_is_date(idx, &field, prefix);
     let vals: Vec<f64> = raws
@@ -3334,8 +3345,9 @@ fn percentiles_agg(
     percents.dedup();
     let is_date = field_is_date(idx, &field, prefix);
     let script_params = agg_script_params(t);
-    let mut vals = collect_metric_values(idx, docs, &field, prefix, &script, &script_params, is_date)?;
-    let hdr = if t.contains_key("hdr") {
+    let vals = collect_metric_values(idx, docs, &field, prefix, &script, &script_params, is_date)?;
+    let n = vals.len();
+    let hdr = if t.contains_key("hdr") && n > 0 {
         let mut h = crate::aggs::hdr::HdrHistogram::new(hdr_digits(t));
         for v in &vals {
             h.record_value(*v);
@@ -3344,8 +3356,22 @@ fn percentiles_agg(
     } else {
         None
     };
-    vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let n = vals.len();
+    let mut td = if hdr.is_none() && n > 0 {
+        let comp = t
+            .get("tdigest")
+            .and_then(|v| v.as_object())
+            .and_then(|o| o.get("compression"))
+            .and_then(to_f64)
+            .filter(|c| *c >= 0.0)
+            .unwrap_or(100.0);
+        let mut d = crate::aggs::tdigest::TDigest::new(comp);
+        for v in &vals {
+            d.add(*v);
+        }
+        Some(d)
+    } else {
+        None
+    };
     let keyed = t.get("keyed").and_then(|v| v.as_bool()).unwrap_or(true);
     let fmt = map_str(t, "format");
     let mut out: Vec<(f64, Value, Option<String>)> = vec![];
@@ -3354,15 +3380,10 @@ fn percentiles_agg(
             out.push((*p, Value::Null, None));
             continue;
         }
-        let f = match &hdr {
-            Some(h) => h.value_at_percentile(*p),
-            None => {
-                let mut i = ((p / 100.0) * n as f64).floor() as usize;
-                if i >= n {
-                    i = n - 1;
-                }
-                vals[i]
-            }
+        let f = match (&hdr, &mut td) {
+            (Some(h), _) => h.value_at_percentile(*p),
+            (None, Some(d)) => d.quantile(*p / 100.0),
+            _ => 0.0,
         };
         out.push((*p, json_num(f), metric_as_string(f, is_date, &fmt)));
     }
@@ -3433,8 +3454,9 @@ fn percentile_ranks_agg(
     }
     let is_date = field_is_date(idx, &field, prefix);
     let script_params = agg_script_params(t);
-    let mut vals = collect_metric_values(idx, docs, &field, prefix, &script, &script_params, is_date)?;
-    let hdr = if t.contains_key("hdr") {
+    let vals = collect_metric_values(idx, docs, &field, prefix, &script, &script_params, is_date)?;
+    let n = vals.len();
+    let hdr = if t.contains_key("hdr") && n > 0 {
         let mut h = crate::aggs::hdr::HdrHistogram::new(hdr_digits(t));
         for v in &vals {
             h.record_value(*v);
@@ -3443,8 +3465,22 @@ fn percentile_ranks_agg(
     } else {
         None
     };
-    vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let n = vals.len();
+    let mut td = if hdr.is_none() && n > 0 {
+        let comp = t
+            .get("tdigest")
+            .and_then(|v| v.as_object())
+            .and_then(|o| o.get("compression"))
+            .and_then(to_f64)
+            .filter(|c| *c >= 0.0)
+            .unwrap_or(100.0);
+        let mut d = crate::aggs::tdigest::TDigest::new(comp);
+        for v in &vals {
+            d.add(*v);
+        }
+        Some(d)
+    } else {
+        None
+    };
     let keyed = t.get("keyed").and_then(|v| v.as_bool()).unwrap_or(true);
     let mut out: Vec<(f64, Value)> = vec![];
     for v in &values {
@@ -3452,13 +3488,10 @@ fn percentile_ranks_agg(
             out.push((*v, Value::Null));
             continue;
         }
-        let rank = match &hdr {
-            Some(h) => h.percentile_at_or_below_value(*v),
-            None => {
-                let less = vals.iter().filter(|x| **x < *v).count() as f64;
-                let eq = vals.iter().filter(|x| **x == *v).count() as f64;
-                100.0 * (less + 0.5 * eq) / n as f64
-            }
+        let rank = match (&hdr, &mut td) {
+            (Some(h), _) => h.percentile_at_or_below_value(*v),
+            (None, Some(d)) => d.cdf(*v) * 100.0,
+            _ => 0.0,
         };
         out.push((*v, json_num(rank)));
     }
@@ -4200,18 +4233,20 @@ fn eval_metric_pipeline(
                 _ => vec![1.0, 5.0, 25.0, 50.0, 75.0, 95.0, 99.0],
             };
             let keyed = t.get("keyed").and_then(|v| v.as_bool()).unwrap_or(true);
-            let mut sorted: Vec<f64> = kept.iter().map(|(_, v)| *v).collect();
-            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-            let n = sorted.len();
-            let pick = |p: f64| -> Value {
-                if n == 0 {
-                    return Value::Null;
+            let mut td = if kept.is_empty() {
+                None
+            } else {
+                let mut d = crate::aggs::tdigest::TDigest::new(100.0);
+                for &(_, v) in &kept {
+                    d.add(v);
                 }
-                let mut i = ((p / 100.0) * n as f64).floor() as usize;
-                if i >= n {
-                    i = n - 1;
+                Some(d)
+            };
+            let mut pick = |p: f64| -> Value {
+                match &mut td {
+                    None => Value::Null,
+                    Some(d) => json_num(d.quantile(p / 100.0)),
                 }
-                json_num(sorted[i])
             };
             if keyed {
                 let mut m = Map::new();

@@ -1195,14 +1195,21 @@ func siblingPercentiles(body map[string]any, vals []float64) (any, *apierr.Error
 	if k, ok := body["keyed"].(bool); ok {
 		keyed = k
 	}
+	var td *TDigest
+	if len(vals) > 0 {
+		td = NewTDigest(100)
+		for _, v := range vals {
+			td.Add(v)
+		}
+	}
 	if keyed {
 		sorted := append([]float64(nil), percents...)
 		sort.Float64s(sorted)
 		out := ojson.Object{}
 		for _, p := range sorted {
 			var v any
-			if len(vals) > 0 {
-				v = jsonv.Float(tdigestQuantile(vals, p/100))
+			if td != nil {
+				v = jsonv.Float(td.Quantile(p / 100))
 			}
 			out = append(out, ojson.KV{percentileKey(p), v})
 		}
@@ -1211,8 +1218,8 @@ func siblingPercentiles(body map[string]any, vals []float64) (any, *apierr.Error
 	items := []any{}
 	for _, p := range percents {
 		var v any
-		if len(vals) > 0 {
-			v = jsonv.Float(tdigestQuantile(vals, p/100))
+		if td != nil {
+			v = jsonv.Float(td.Quantile(p / 100))
 		}
 		items = append(items, ojson.Object{{"key", jsonv.Float(p)}, {"value", v}})
 	}
