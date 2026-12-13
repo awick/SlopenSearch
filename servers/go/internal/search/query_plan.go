@@ -36,6 +36,7 @@ type cachedFieldInfo struct {
 	typ      string
 	notIdx   bool
 	noDV     bool
+	hasNorm  bool
 }
 
 func (c *QueryCtx) fieldInfo(field string) cachedFieldInfo {
@@ -44,34 +45,22 @@ func (c *QueryCtx) fieldInfo(field string) cachedFieldInfo {
 		if info, ok := c.plan.fieldInfos[key]; ok {
 			return info
 		}
-		def, exists := mapping.FieldDef(c.Idx, field)
-		resolved := field
-		if exists {
-			if t, _ := def["type"].(string); t == "alias" {
-				resolved = mapping.ResolveAliasField(c.Idx, field)
-			}
-		}
-		info := cachedFieldInfo{resolved: resolved, def: def, exists: exists}
-		if exists {
-			info.typ, _ = def["type"].(string)
-			if iv, ok := def["index"].(bool); ok && !iv {
-				info.notIdx = true
-			}
-			if dv, ok := def["doc_values"].(bool); ok && !dv {
-				info.noDV = true
-			}
-		}
+		info := buildFieldInfo(c.Idx, field)
 		if c.plan.fieldInfos == nil {
 			c.plan.fieldInfos = make(map[fieldInfoKey]cachedFieldInfo, 4)
 		}
 		c.plan.fieldInfos[key] = info
 		return info
 	}
-	def, exists := mapping.FieldDef(c.Idx, field)
+	return buildFieldInfo(c.Idx, field)
+}
+
+func buildFieldInfo(idx *model.Index, field string) cachedFieldInfo {
+	def, exists := mapping.FieldDef(idx, field)
 	resolved := field
 	if exists {
 		if t, _ := def["type"].(string); t == "alias" {
-			resolved = mapping.ResolveAliasField(c.Idx, field)
+			resolved = mapping.ResolveAliasField(idx, field)
 		}
 	}
 	info := cachedFieldInfo{resolved: resolved, def: def, exists: exists}
@@ -82,6 +71,9 @@ func (c *QueryCtx) fieldInfo(field string) cachedFieldInfo {
 		}
 		if dv, ok := def["doc_values"].(bool); ok && !dv {
 			info.noDV = true
+		}
+		if norm, ok := def["normalizer"].(string); ok && norm != "" {
+			info.hasNorm = true
 		}
 	}
 	return info
@@ -163,13 +155,6 @@ func (p *QueryPlan) ForDocOrdinal(idx *model.Index, id string, doc map[string]an
 		Doc:        doc,
 		plan:       p,
 		docOrdinal: ordinal,
-	}
-	if _, ok := idx.DocValues[id]; !ok {
-		pc := mapping.NewParseContext(idx, id)
-		pc.Doc = doc
-		if err := pc.BuildDocValues(); err == nil {
-			p.docCtx.vals = pc.Values
-		}
 	}
 	return &p.docCtx
 }

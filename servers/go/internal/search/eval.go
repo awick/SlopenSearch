@@ -34,6 +34,7 @@ type QueryCtx struct {
 	ID           string
 	Doc          map[string]any
 	vals         map[string][]any
+	valsBuilt    bool
 	plan         *QueryPlan
 	docOrdinal   int
 	NestedPath   string
@@ -89,6 +90,15 @@ func (c *QueryCtx) rawValues() (map[string][]any, bool) {
 	}
 	if dv, ok := c.Idx.DocValues[c.ID]; ok {
 		return dv, true
+	}
+	if c.Doc != nil && !c.valsBuilt {
+		c.valsBuilt = true
+		pc := mapping.NewParseContext(c.Idx, c.ID)
+		pc.Doc = c.Doc
+		if err := pc.BuildDocValues(); err == nil {
+			c.vals = pc.Values
+			return c.vals, true
+		}
 	}
 	return nil, false
 }
@@ -768,7 +778,8 @@ func (c *QueryCtx) evalTerm(field string, raw any, boost float64) (bool, float64
 		}
 		return false, 0, nil
 	}
-	if info := c.fieldInfo(field); info.exists {
+	info := c.fieldInfo(field)
+	if info.exists {
 		t := info.typ
 		if t == "rank_feature" || t == "rank_features" {
 			return false, 0, AllShardsFailed("query_shard_exception", "failed to create query: Queries on [rank_feature] fields are not supported")
@@ -840,9 +851,9 @@ func (c *QueryCtx) evalTerm(field string, raw any, boost float64) (bool, float64
 			}
 		}
 	}
-	def, _ := mapping.FieldDef(c.Idx, field)
-	ftype, _ := def["type"].(string)
-	vals, present := c.Values(field)
+	def := info.def
+	ftype := info.typ
+	vals, present := c.valuesResolved(field, info.resolved)
 	if !present {
 		return false, 0, nil
 	}
@@ -886,12 +897,11 @@ func (c *QueryCtx) evalTerm(field string, raw any, boost float64) (bool, float64
 		if !ok {
 			return false, 0, nil
 		}
-		term = mapping.NormalizeQueryValue(c.Idx, field, term)
+		if info.hasNorm {
+			term = mapping.NormalizeQueryValue(c.Idx, field, term)
+		}
 		if caseInsensitive {
 			term = mapping.ASCIILower(term)
-		}
-		if stored, isObj := valsAsObject(vals); isObj {
-			_ = stored
 		}
 		for _, v := range vals {
 			s, ok := jsonv.ScalarString(v)
@@ -1130,9 +1140,10 @@ func (c *QueryCtx) evalTerms(field string, raw map[string]any, boost float64) (b
 		return false, 0, &apierr.Error{Type: "query_shard_exception", Status: 400, Reason: reason,
 			CausedBy: &apierr.Error{Type: "illegal_argument_exception", Status: 400, Reason: reason}}
 	}
-	def, _ := mapping.FieldDef(c.Idx, field)
-	ftype, _ := def["type"].(string)
-	vals, present := c.Values(field)
+	info := c.fieldInfo(field)
+	def := info.def
+	ftype := info.typ
+	vals, present := c.valuesResolved(field, info.resolved)
 	if !present {
 		return false, 0, nil
 	}

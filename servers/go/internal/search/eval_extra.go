@@ -3929,12 +3929,15 @@ func (c *QueryCtx) evalFunctionScore(body any) (bool, float64, *apierr.Error) {
 	if b, ok := jsonv.ToFloat(bm["boost"]); ok {
 		base *= b
 	}
+	var singleFn [1]any
 	functions := AsQueryList(bm["functions"])
 	if len(functions) == 0 {
 		if f, ok := bm["function"].(map[string]any); ok {
-			functions = []any{f}
+			singleFn[0] = f
+			functions = singleFn[:]
 		} else if hasScoreFunctionKey(bm) {
-			functions = []any{bm}
+			singleFn[0] = bm
+			functions = singleFn[:]
 		}
 	}
 	scoreMode, _ := bm["score_mode"].(string)
