@@ -47,6 +47,7 @@ type Index struct {
 	termOrdinals termOrdinalCache
 	geoIndex     geoIndexCache
 	numericRange numericRangeCache
+	knnIndex     knnIndexCache
 
 	Stale map[string]*DocState // last refreshed versions of documents written since (visibility.go)
 

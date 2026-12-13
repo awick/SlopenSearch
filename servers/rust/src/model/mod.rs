@@ -6,6 +6,7 @@ use crate::settings::{find_setting, setting_int, settings_value_string};
 
 pub(crate) mod contexts;
 pub(crate) mod inverted;
+pub(crate) mod knn_index;
 pub(crate) mod routing;
 pub(crate) mod shared;
 pub(crate) mod tracked;
@@ -55,6 +56,8 @@ pub struct Index {
     pub searcher: visibility::SearcherState,
     /// Inverted index over `doc_values` (derived, never persisted).
     pub inverted: inverted::SharedInverted,
+    /// Compact float32 + HNSW vector index over `knn_vector` fields (derived, never persisted).
+    pub knn_index: knn_index::SharedKnnIndex,
 }
 
 impl Index {
@@ -125,6 +128,7 @@ impl Index {
             raw_sources: HashMap::new().into(),
             searcher: Default::default(),
             inverted: Default::default(),
+            knn_index: Default::default(),
         }
     }
 

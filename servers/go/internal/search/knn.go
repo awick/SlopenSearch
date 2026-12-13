@@ -153,6 +153,22 @@ func (c *QueryCtx) docVectorInto(field string, dst []float64) ([]float64, bool) 
 	return dst, true
 }
 
+func knnHnswBuildParams(def map[string]any) (m, efConstruction int) {
+	m, efConstruction = 16, 100
+	method, _ := def["method"].(map[string]any)
+	params, _ := method["parameters"].(map[string]any)
+	if params == nil {
+		return m, efConstruction
+	}
+	if v, ok := jsonv.ToFloat(params["m"]); ok && v >= 2 {
+		m = int(v)
+	}
+	if v, ok := jsonv.ToFloat(params["ef_construction"]); ok && v >= 1 {
+		efConstruction = int(v)
+	}
+	return m, efConstruction
+}
+
 func knnParseErr(reason string) *apierr.Error {
 	return &apierr.Error{Type: "parsing_exception", Reason: reason, Status: 400}
 }
@@ -188,8 +204,26 @@ func (c *QueryCtx) evalKnnField(field string, p map[string]any) (bool, float64, 
 	}
 	def, _ := knnFieldDef(c.Idx, field)
 	fi := mapping.KnnInfo(def)
+	mParam, efCParam := knnHnswBuildParams(def)
+	var vi *model.KnnVectorIndex
+	var qNormSq float64
+	if c.NestedRoot == nil {
+		vi = c.Idx.KnnVectorIndex(field, fi.Space, mParam, efCParam)
+		if fi.Space == "cosinesimil" {
+			for _, x := range vec {
+				qNormSq += x * x
+			}
+		}
+	}
 	scratch := make([]float64, 0, len(vec))
 	score := func(qc *QueryCtx) (bool, float64, float64) {
+		if vi != nil && vi.Dim == len(vec) {
+			if slot, ok := vi.IDToSlot[qc.ID]; ok {
+				d, s := vi.DistanceAndScore(vec, qNormSq, slot)
+				return true, d, s
+			}
+			return false, 0, 0
+		}
 		dv, ok := qc.docVectorInto(field, scratch)
 		if ok {
 			scratch = dv
@@ -213,9 +247,25 @@ func (c *QueryCtx) evalKnnField(field string, p map[string]any) (bool, float64, 
 		bounded := !slices.ContainsFunc(vec, func(f float64) bool {
 			return !(math.Abs(f) <= math.MaxFloat32)
 		})
-		scores, err := c.knnTopK(p, k, filter, score, bounded)
-		if err != nil {
-			return false, 0, err
+		efSearch := 0
+		if mp, ok := p["method_parameters"].(map[string]any); ok {
+			if ef, ok := jsonv.ToFloat(mp["ef_search"]); ok && ef > 0 {
+				efSearch = int(ef)
+			}
+		}
+		var scores map[string]float64
+		var err *apierr.Error
+		if filter == nil && bounded && vi != nil && vi.Dim == len(vec) {
+			hits := vi.SearchTopK(vec, k, efSearch)
+			scores = make(map[string]float64, len(hits))
+			for _, h := range hits {
+				scores[h.DocID] = h.Score
+			}
+		} else {
+			scores, err = c.knnTopK(p, k, filter, score, bounded)
+			if err != nil {
+				return false, 0, err
+			}
 		}
 		if c.plan != nil {
 			if c.plan.knnResults == nil {

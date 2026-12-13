@@ -6,8 +6,86 @@ use crate::errors::ApiError;
 use crate::search::eval::QueryCtx;
 use crate::mapping::knn::{f32r, field_def, raw, score, source_vector, source_vector_into};
 use crate::jsonv::to_f64;
+use crate::model::knn_index::{query_norm, KnnVectorIndex};
 use crate::model::Index;
 use serde_json::{json, Map, Value};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+struct KnnTopKCacheEntry {
+    vi: Arc<KnnVectorIndex>,
+    q_bits: Vec<u64>,
+    k: usize,
+    ef: usize,
+    scores: HashMap<String, f64>,
+}
+
+thread_local! {
+    static KNN_TOPK_CACHE: RefCell<Vec<KnnTopKCacheEntry>> = const { RefCell::new(Vec::new()) };
+}
+
+fn knn_method_params(def: &Value) -> (usize, usize) {
+    let mut m = 16usize;
+    let mut ef_c = 100usize;
+    if let Some(params) = def
+        .get("method")
+        .and_then(|v| v.as_object())
+        .and_then(|o| o.get("parameters"))
+        .and_then(|v| v.as_object())
+    {
+        if let Some(v) = params.get("m").and_then(to_f64) {
+            if v >= 2.0 {
+                m = v as usize;
+            }
+        }
+        if let Some(v) = params.get("ef_construction").and_then(to_f64) {
+            if v >= 1.0 {
+                ef_c = v as usize;
+            }
+        }
+    }
+    (m, ef_c)
+}
+
+fn cached_knn_topk(
+    vi: &Arc<KnnVectorIndex>,
+    q: &[f64],
+    k: usize,
+    ef: usize,
+    doc_id: &str,
+) -> Option<f64> {
+    let q_bits: Vec<u64> = q.iter().map(|x| x.to_bits()).collect();
+    KNN_TOPK_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        for entry in cache.iter() {
+            if Arc::ptr_eq(&entry.vi, vi)
+                && entry.k == k
+                && entry.ef == ef
+                && entry.q_bits == q_bits
+            {
+                return entry.scores.get(doc_id).copied();
+            }
+        }
+        let hits = vi.search_top_k(q, k, ef);
+        let mut scores = HashMap::with_capacity(hits.len());
+        for h in hits {
+            scores.insert(h.doc_id, h.score);
+        }
+        let res = scores.get(doc_id).copied();
+        if cache.len() >= 16 {
+            cache.remove(0);
+        }
+        cache.push(KnnTopKCacheEntry {
+            vi: Arc::clone(vi),
+            q_bits,
+            k,
+            ef,
+            scores,
+        });
+        res
+    })
+}
 
 // ---------------------------------------------------------------- errors
 
@@ -482,6 +560,89 @@ impl<'a> QueryCtx<'a> {
         }
         let boost = spec.get("boost").and_then(to_f64).unwrap_or(1.0);
         let filter = spec.get("filter").and_then(|f| f.as_object());
+        let bounded = q.iter().all(|f| f.abs() <= f32::MAX as f64);
+
+        // Fast path for non-nested knn_vector queries using compact Vec<f32> + HNSW index.
+        if nested.is_none() && bounded {
+            let (m_param, ef_c_param) = knn_method_params(def);
+            let vi = self.idx.knn_vector_index(field, &kf.space, m_param, ef_c_param);
+            if vi.dim == q.len() {
+                if let Some(f) = filter {
+                    if !QueryCtx::new(self.idx, &self.id, self.doc).eval(f)?.0 {
+                        return Ok((false, 0.0));
+                    }
+                }
+                let qn = query_norm(&kf.space, &q);
+                // Radial search (min_score / max_distance) via compact f32 slot.
+                if spec.contains_key("min_score") || spec.contains_key("max_distance") {
+                    let Some(&slot) = vi.id_to_slot.get(&self.id) else {
+                        return Ok((false, 0.0));
+                    };
+                    let (dist, sc) = vi.distance_and_score(&q, qn, slot);
+                    if !dist.is_finite() || !sc.is_finite() {
+                        return Ok((false, 0.0));
+                    }
+                    if let Some(ms) = spec.get("min_score").and_then(to_f64) {
+                        return Ok((sc >= ms, f32r(sc * boost)));
+                    }
+                    if let Some(md) = spec.get("max_distance").and_then(to_f64) {
+                        let inclusive = kf.engine == "lucene" || filter.is_some();
+                        let ok = if inclusive { dist <= md } else { dist < md };
+                        return Ok((ok, f32r(sc * boost)));
+                    }
+                }
+                // Top-k search.
+                let k = spec.get("k").and_then(to_f64).unwrap_or(10.0) as usize;
+                let ef_search = spec
+                    .get("method_parameters")
+                    .and_then(|v| v.as_object())
+                    .and_then(|mp| mp.get("ef_search"))
+                    .and_then(to_f64)
+                    .map(|v| v.max(0.0) as usize)
+                    .unwrap_or(0);
+                if filter.is_none() {
+                    return match cached_knn_topk(&vi, &q, k, ef_search, &self.id) {
+                        Some(sc) => Ok((true, f32r(sc * boost))),
+                        None => Ok((false, 0.0)),
+                    };
+                }
+                // Filtered top-k using compact f32 vectors (no JSON re-parsing).
+                let Some(&my_slot) = vi.id_to_slot.get(&self.id) else {
+                    return Ok((false, 0.0));
+                };
+                let (my_dist, my_sc) = vi.distance_and_score(&q, qn, my_slot);
+                if !my_dist.is_finite() || !my_sc.is_finite() {
+                    return Ok((false, 0.0));
+                }
+                let f = filter.unwrap();
+                let mut better = 0usize;
+                for slot in 0..vi.len() {
+                    if slot == my_slot {
+                        continue;
+                    }
+                    let (od, osc) = vi.distance_and_score(&q, qn, slot);
+                    if !od.is_finite() || !osc.is_finite() {
+                        continue;
+                    }
+                    if osc < my_sc || (osc == my_sc && slot > my_slot) {
+                        continue;
+                    }
+                    let oid = &vi.doc_ids[slot];
+                    let Some(odoc) = self.idx.docs.get(oid) else {
+                        continue;
+                    };
+                    if !QueryCtx::new(self.idx, oid, odoc).eval(f)?.0 {
+                        continue;
+                    }
+                    better += 1;
+                    if better >= k {
+                        return Ok((false, 0.0));
+                    }
+                }
+                return Ok((better < k, f32r(my_sc * boost)));
+            }
+        }
+
         let scorer = |v: &[f64]| -> Option<(f64, f64)> {
             if v.len() != q.len() {
                 return None;
