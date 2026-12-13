@@ -248,9 +248,9 @@ func Evaluate(aggs map[string]any, hits []Hit, idx *model.Index, pathPrefix stri
 
 func evalAggsMode(aggs map[string]any, hits []Hit, idx *model.Index, pathPrefix string, typed bool, allowParent bool) (map[string]any, *apierr.Error) {
 	metrics := prepareTermsMetrics(aggs, hits, idx, pathPrefix, typed)
-	directCard := metrics == nil && canDirectCardinality(aggs, hits, idx, pathPrefix)
+	directMetrics := metrics == nil && canDirectMetrics(aggs, hits, idx, pathPrefix)
 	var docs []map[string]any
-	if metrics == nil && !directCard {
+	if metrics == nil && !directMetrics {
 		docs = aggDocs(hits, idx, projectedTermsField(aggs, idx, pathPrefix))
 	}
 	out := map[string]any{}
@@ -279,8 +279,8 @@ func evalAggsMode(aggs map[string]any, hits []Hit, idx *model.Index, pathPrefix 
 		var err *apierr.Error
 		if metrics != nil {
 			res, err = termsAgg(name, def["terms"].(map[string]any), nil, idx, pathPrefix, subAggsOf(def), typed, metrics)
-		} else if directCard {
-			res, err = cardinalityAggDirect(def["cardinality"].(map[string]any), hits, idx)
+		} else if directMetrics {
+			res, err = evalDirectMetricAgg(def, hits, idx)
 		} else {
 			res, err = evalOneAgg(name, def, docs, idx, pathPrefix, typed)
 		}
