@@ -1400,9 +1400,11 @@ enum Direct {
     Term { key: String, term: String, boost: f64 },
     /// Matches the documents with any of the terms (constant score `boost`).
     Terms { key: String, terms: Arc<[String]>, boost: f64 },
+    Exists { key: String, boost: f64 },
     /// Every document (constant score `boost`).
     All { boost: f64 },
     Bool(Box<DirectBool>),
+    ConstantScore { filter: Box<Direct>, boost: f64 },
     /// `function_score` / `script_score` (`kind`) over a direct inner query: the functions
     /// run per document on the inner result.
     Scored {
@@ -1433,8 +1435,11 @@ impl Direct {
         match self {
             Direct::Match(m) => add(m.key.clone()),
             Direct::Range(r) => add(field_key(Kind::Numeric, &r.field)),
-            Direct::Term { key, .. } | Direct::Terms { key, .. } => add(key.clone()),
+            Direct::Term { key, .. } | Direct::Terms { key, .. } | Direct::Exists { key, .. } => {
+                add(key.clone());
+            }
             Direct::All { .. } => {}
+            Direct::ConstantScore { filter, .. } => filter.keys(idx, out),
             Direct::Scored { inner, plan, .. } => {
                 if let Some(plan) = plan {
                     for key in plan.column_fields().filter_map(|field| score_field_key(idx, field)) {
@@ -1448,6 +1453,17 @@ impl Direct {
                     d.keys(idx, out);
                 }
             }
+        }
+    }
+
+    /// A score that can be assigned without further checks once the
+    /// top-level candidate plan has established membership.
+    fn candidate_score(&self) -> Option<f64> {
+        match self {
+            Self::All { boost } | Self::Term { boost, .. } | Self::Terms { boost, .. }
+            | Self::Exists { boost, .. } => Some(*boost),
+            Self::ConstantScore { filter, boost } => filter.candidate_score().map(|_| *boost),
+            _ => None,
         }
     }
 }
@@ -1481,6 +1497,20 @@ fn direct_query(ctx: &QueryCtx, q: &Map<String, Value>) -> Option<Direct> {
             };
             let boost = body.as_object()?.get("boost").and_then(to_f64).unwrap_or(1.0);
             Some(Direct::Terms { key, terms, boost })
+        }
+        "exists" => {
+            let Plan::Exists(key) = p else { return None };
+            let boost = body.as_object()?.get("boost").and_then(to_f64).unwrap_or(1.0);
+            Some(Direct::Exists { key, boost })
+        }
+        "constant_score" => {
+            let body = body.as_object()?;
+            if !keys_subset(body, &["filter", "boost", "_name"]) {
+                return None;
+            }
+            let filter = direct_query(ctx, body.get("filter")?.as_object()?)?;
+            let boost = body.get("boost").and_then(to_f64).unwrap_or(1.0);
+            Some(Direct::ConstantScore { filter: Box::new(filter), boost })
         }
         "range" => direct_range(q, &p).map(Direct::Range),
         "function_score" | "script_score" => {
@@ -1528,6 +1558,8 @@ enum Prepared<'a> {
     /// Index into the range preparations.
     Range { field: &'a str, prep: usize },
     Term { list: Option<&'a Vec<(u32, u32)>>, boost: f64 },
+    Exists { field: &'a str, column: &'a FieldIndex, boost: f64 },
+    ConstantScore { filter: Box<Prepared<'a>>, boost: f64 },
     /// Bit per doc number: has one of the terms.
     Terms { bits: Vec<u64>, boost: f64 },
     All { boost: f64 },
@@ -1566,6 +1598,13 @@ fn prepare<'a>(ctx: &QueryCtx, inv: &'a InvertedIndex, d: &'a Direct, preps: &mu
             Prepared::Range { field: &dr.field, prep: preps.len() - 1 }
         }
         Direct::Term { key, term, boost } => Prepared::Term { list: inv.fields[key].postings.get(term), boost: *boost },
+        Direct::Exists { key, boost } => Prepared::Exists {
+            field: parse_key(key).1, column: &inv.fields[key], boost: *boost,
+        },
+        Direct::ConstantScore { filter, boost } => Prepared::ConstantScore {
+            filter: Box::new(prepare(ctx, inv, filter, preps)?),
+            boost: *boost,
+        },
         Direct::Terms { key, terms, boost } => {
             let f = &inv.fields[key];
             let mut bits = vec![0u64; inv.ids.len().div_ceil(64)];
@@ -1647,6 +1686,19 @@ fn direct_result(idx: &Index, inv: &InvertedIndex, ctx: &QueryCtx, preps: &[&cra
                 (false, 0.0)
             }
         }
+        Prepared::Exists { field, column, boost } => {
+            // A document without a value for the field itself can still
+            // satisfy exists via a descendant path.
+            let matched = column.len_of(doc) > 0 || {
+                let id = inv.ids.get(doc as usize)?.as_deref()?;
+                crate::search::eval::LazyDoc::new(idx, id).ctx().has_field(field)
+            };
+            (matched, if matched { *boost } else { 0.0 })
+        }
+        Prepared::ConstantScore { filter, boost } => {
+            let (matched, _) = direct_result(idx, inv, ctx, preps, filter, doc)?;
+            (matched, if matched { *boost } else { 0.0 })
+        }
         Prepared::All { boost } => (true, *boost),
         Prepared::Scored { score, inner } => {
             let (m, base) = direct_result(idx, inv, ctx, preps, inner, doc)?;
@@ -1725,8 +1777,8 @@ fn direct_result(idx: &Index, inv: &InvertedIndex, ctx: &QueryCtx, preps: &[&cra
 
 /// [`Direct`] results of the documents `docs`, on several threads for large sets.
 fn direct_results(idx: &Index, inv: &InvertedIndex, d: &Direct, docs: &[u32]) -> Option<Vec<(bool, f64)>> {
-    if let Direct::All { boost } = d {
-        return Some(vec![(true, *boost); docs.len()]);
+    if let Some(boost) = d.candidate_score() {
+        return Some(vec![(true, boost); docs.len()]);
     }
     let ctx = QueryCtx::new(idx, "", &NULL);
     // range bounds (and `now`) prepared once per request
@@ -1841,13 +1893,7 @@ pub fn candidates(idx: &Index, query: &Map<String, Value>, extra_values: bool) -
             .unzip();
         let mut results = direct.as_ref().map(|dm| match_results(inv, dm, docs.iter().copied()));
         if let Some(g) = &general {
-            results = match (&p, g) {
-                // The top-level postings plan already established membership.
-                (Plan::Any(..), Direct::Term { boost, .. } | Direct::Terms { boost, .. }) => {
-                    Some(vec![(true, *boost); docs.len()])
-                }
-                _ => direct_results(idx, inv, g, &docs),
-            };
+            results = direct_results(idx, inv, g, &docs);
         }
         Some(Candidates { positions, results, dup_ids, docs, version: inv.version })
     })
