@@ -362,11 +362,10 @@ func (pf *preparedScoreFn) eval(c *QueryCtx, baseScore float64) (float64, *apier
 			}
 			pf.script = cs
 		}
-		v, rerr := cs.Run(c, RunOpts{Score: float64(float32(baseScore))})
+		score, rerr := cs.RunScoreFloat(c, float64(float32(baseScore)))
 		if rerr != nil {
 			return 0, ScriptShardError(c.Idx, rerr)
 		}
-		score := painless.F64(v)
 		if score < 0 {
 			return 0, ShardError(c.Idx, apierr.BadRequest("script score function must not produce negative scores, but got: ["+painless.FormatDouble(score)+"]"))
 		}

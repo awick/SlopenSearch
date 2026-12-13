@@ -253,3 +253,301 @@ func (s *Script) scoreMathCall(n *plECall) scoreExpr {
 		return in.callStatic("Math", n.name, args, n)
 	}
 }
+
+// scoreFloatExpr evaluates a numeric score expression directly to float64
+// without boxing intermediate values or allocating a plInterp.
+type scoreFloatExpr func(scoreBindings) (float64, *RuntimeError)
+
+func (s *Script) compileScoreFloatExpr() scoreFloatExpr {
+	if len(s.prog.funcs) != 0 || len(s.prog.body.stmts) != 1 {
+		return nil
+	}
+	switch stmt := s.prog.body.stmts[0].(type) {
+	case *plSExpr:
+		return s.scoreFloatExpression(stmt.x)
+	case *plSReturn:
+		return s.scoreFloatExpression(stmt.x)
+	default:
+		return nil
+	}
+}
+
+func scoreFloatFromAny(v any, pos int) (float64, *RuntimeError) {
+	if IsNumber(v) {
+		return F64(v), nil
+	}
+	if v == nil {
+		return 0, plNPE(pos)
+	}
+	return 0, &RuntimeError{Type: "class_cast_exception", Offset: pos,
+		Reason: "cannot implicitly cast def [" + plDefTypeName(v) + "] to double"}
+}
+
+func isFloatType(t string) bool {
+	return t == "double" || t == "float"
+}
+
+func (s *Script) scoreFloatExpression(x plNode) scoreFloatExpr {
+	if value, ok := s.info.consts[x]; ok && IsNumber(value) {
+		switch x.(type) {
+		case *plELit, *plEField, *plEBinary, *plEUnary, *plECast:
+			f := F64(value)
+			return func(scoreBindings) (float64, *RuntimeError) { return f, nil }
+		}
+	}
+	switch n := x.(type) {
+	case *plELit:
+		if IsNumber(n.val) {
+			f := F64(n.val)
+			return func(scoreBindings) (float64, *RuntimeError) { return f, nil }
+		}
+		return nil
+	case *plEVar:
+		if n.name == "_score" {
+			return func(b scoreBindings) (float64, *RuntimeError) { return b.score, nil }
+		}
+		return nil
+	case *plEField:
+		if n.nullSafe {
+			return nil
+		}
+		// doc['field'].value
+		if n.name == "value" {
+			if idxNode, ok := n.obj.(*plEIndex); ok {
+				if vNode, ok := idxNode.obj.(*plEVar); ok && vNode.name == "doc" {
+					if lit, ok := idxNode.idx.(*plELit); ok {
+						if field, ok := lit.val.(string); ok {
+							idxPos := idxNode.pos
+							fldPos := n.pos
+							return func(b scoreBindings) (float64, *RuntimeError) {
+								if b.doc.GetFloat != nil {
+									if f, ok, err := b.doc.GetFloat(field, idxPos); err != nil {
+										return 0, err
+									} else if ok {
+										return f, nil
+									}
+								}
+								dvAny, err := b.doc.Get(field, idxPos)
+								if err != nil {
+									return 0, err
+								}
+								if dv, ok := dvAny.(*DocValues); ok && len(dv.Values) > 0 {
+									return scoreFloatFromAny(dv.Values[0], fldPos)
+								}
+								v, err := plGetField(dvAny, "value", fldPos)
+								if err != nil {
+									return 0, err
+								}
+								return scoreFloatFromAny(v, fldPos)
+							}
+						}
+					}
+				}
+			}
+		}
+		// params.key
+		if vNode, ok := n.obj.(*plEVar); ok && vNode.name == "params" {
+			key := n.name
+			pos := n.pos
+			return func(b scoreBindings) (float64, *RuntimeError) {
+				v, _ := b.params.Get(key)
+				return scoreFloatFromAny(v, pos)
+			}
+		}
+		return nil
+	case *plEIndex:
+		// params['key']
+		if vNode, ok := n.obj.(*plEVar); ok && vNode.name == "params" {
+			if lit, ok := n.idx.(*plELit); ok {
+				if key, ok := lit.val.(string); ok {
+					pos := n.pos
+					return func(b scoreBindings) (float64, *RuntimeError) {
+						v, _ := b.params.Get(key)
+						return scoreFloatFromAny(v, pos)
+					}
+				}
+			}
+		}
+		return nil
+	case *plEUnary:
+		if n.op != "+" && n.op != "-" {
+			return nil
+		}
+		eval := s.scoreFloatExpression(n.x)
+		if eval == nil {
+			return nil
+		}
+		if n.op == "-" {
+			return func(b scoreBindings) (float64, *RuntimeError) {
+				v, err := eval(b)
+				if err != nil {
+					return 0, err
+				}
+				return -v, nil
+			}
+		}
+		return eval
+	case *plEBinary:
+		switch n.op {
+		case "+", "-", "*", "/":
+		default:
+			return nil
+		}
+		tl, tr := s.info.types[n.l], s.info.types[n.r]
+		// Preserve integer division semantics when neither operand is floating.
+		if n.op == "/" && !isFloatType(tl) && !isFloatType(tr) && !isFloatType(s.info.types[n]) {
+			return nil
+		}
+		left, right := s.scoreFloatExpression(n.l), s.scoreFloatExpression(n.r)
+		if left == nil || right == nil {
+			return nil
+		}
+		switch n.op {
+		case "+":
+			return func(b scoreBindings) (float64, *RuntimeError) {
+				l, err := left(b)
+				if err != nil {
+					return 0, err
+				}
+				r, err := right(b)
+				if err != nil {
+					return 0, err
+				}
+				return l + r, nil
+			}
+		case "-":
+			return func(b scoreBindings) (float64, *RuntimeError) {
+				l, err := left(b)
+				if err != nil {
+					return 0, err
+				}
+				r, err := right(b)
+				if err != nil {
+					return 0, err
+				}
+				return l - r, nil
+			}
+		case "*":
+			return func(b scoreBindings) (float64, *RuntimeError) {
+				l, err := left(b)
+				if err != nil {
+					return 0, err
+				}
+				r, err := right(b)
+				if err != nil {
+					return 0, err
+				}
+				return l * r, nil
+			}
+		case "/":
+			return func(b scoreBindings) (float64, *RuntimeError) {
+				l, err := left(b)
+				if err != nil {
+					return 0, err
+				}
+				r, err := right(b)
+				if err != nil {
+					return 0, err
+				}
+				return l / r, nil
+			}
+		}
+	case *plECast:
+		if n.typ != "double" && n.typ != "float" {
+			return nil
+		}
+		eval := s.scoreFloatExpression(n.x)
+		if eval == nil {
+			return nil
+		}
+		if n.typ == "float" {
+			return func(b scoreBindings) (float64, *RuntimeError) {
+				v, err := eval(b)
+				if err != nil {
+					return 0, err
+				}
+				return float64(float32(v)), nil
+			}
+		}
+		return eval
+	case *plECall:
+		return s.scoreFloatMathCall(n)
+	}
+	return nil
+}
+
+func (s *Script) scoreFloatMathCall(n *plECall) scoreFloatExpr {
+	obj, ok := n.obj.(*plEType)
+	if !ok || obj.name != "Math" {
+		return nil
+	}
+	if len(n.args) == 1 {
+		var fn func(float64) float64
+		switch n.name {
+		case "sqrt":
+			fn = math.Sqrt
+		case "log":
+			fn = math.Log
+		case "log10":
+			fn = math.Log10
+		case "log1p":
+			fn = math.Log1p
+		case "exp":
+			fn = math.Exp
+		case "floor":
+			fn = math.Floor
+		case "ceil":
+			fn = math.Ceil
+		case "sin":
+			fn = math.Sin
+		case "cos":
+			fn = math.Cos
+		case "tan":
+			fn = math.Tan
+		case "abs":
+			fn = math.Abs
+		default:
+			return nil
+		}
+		arg := s.scoreFloatExpression(n.args[0])
+		if arg == nil {
+			return nil
+		}
+		return func(b scoreBindings) (float64, *RuntimeError) {
+			v, err := arg(b)
+			if err != nil {
+				return 0, err
+			}
+			return fn(v), nil
+		}
+	}
+	if len(n.args) == 2 {
+		var fn func(float64, float64) float64
+		switch n.name {
+		case "pow":
+			fn = math.Pow
+		case "min":
+			fn = math.Min
+		case "max":
+			fn = math.Max
+		default:
+			return nil
+		}
+		a0, a1 := s.scoreFloatExpression(n.args[0]), s.scoreFloatExpression(n.args[1])
+		if a0 == nil || a1 == nil {
+			return nil
+		}
+		return func(b scoreBindings) (float64, *RuntimeError) {
+			v0, err := a0(b)
+			if err != nil {
+				return 0, err
+			}
+			v1, err := a1(b)
+			if err != nil {
+				return 0, err
+			}
+			return fn(v0, v1), nil
+		}
+	}
+	return nil
+}

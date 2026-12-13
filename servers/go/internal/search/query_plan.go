@@ -21,6 +21,7 @@ type QueryPlan struct {
 	geoDecay     map[geoDecayKey]*geoFunctionDecay
 	fieldFactors   map[fieldFactorKey]*preparedFieldFactor
 	functionScores map[functionScoreKey]*preparedFunctionScore
+	scriptScores   map[scriptScoreKey]*preparedScriptScore
 	knnResults     map[knnPlanKey]knnPlanResult
 	fieldInfos   map[fieldInfoKey]cachedFieldInfo
 	plLookup     *reusableDocLookup

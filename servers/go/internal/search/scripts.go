@@ -355,3 +355,24 @@ func (cs *CompiledScript) Run(qc *QueryCtx, o RunOpts) (any, *ScriptError) {
 	}
 	return cs.pl.Exec(b, cs.spec.ErrName())
 }
+
+// RunScoreFloat evaluates a score script and returns its float64 score directly,
+// using the zero-allocation unboxed score expression path when supported.
+func (cs *CompiledScript) RunScoreFloat(qc *QueryCtx, score float64) (float64, *ScriptError) {
+	if cs.pl != nil && cs.scoreParams != nil && qc != nil && cs.pl.s.HasScoreFloat() {
+		v, err := cs.pl.s.RunScoreFloat(DocLookup(qc), cs.scoreParams, score)
+		if err != nil {
+			name := cs.spec.ErrName()
+			if name == "" {
+				name = cs.pl.s.Source()
+			}
+			return 0, plRuntimeFailure(cs.pl, name, err)
+		}
+		return v, nil
+	}
+	v, se := cs.Run(qc, RunOpts{Score: score})
+	if se != nil {
+		return 0, se
+	}
+	return painless.F64(v), nil
+}

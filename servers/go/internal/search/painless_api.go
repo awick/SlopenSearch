@@ -173,21 +173,56 @@ type docLookupEntry struct {
 }
 
 type reusableDocLookup struct {
-	qc     *QueryCtx
-	docMap painless.DocMap
-	first  docLookupEntry
-	second docLookupEntry
-	extra  map[string]*painless.DocValues
-	bufs   [2]docValueStorage
+	qc          *QueryCtx
+	docMap      painless.DocMap
+	first       docLookupEntry
+	second      docLookupEntry
+	extra       map[string]*painless.DocValues
+	bufs        [2]docValueStorage
+	numColIdx   *model.Index
+	numColField string
+	numCol      *model.NumericSortColumn
+	numColKnown bool
 }
 
 func newReusableDocLookup() *reusableDocLookup {
 	r := &reusableDocLookup{}
 	r.docMap = painless.DocMap{
-		Has: r.has,
-		Get: r.get,
+		Has:      r.has,
+		Get:      r.get,
+		GetFloat: r.getFloat,
 	}
 	return r
+}
+
+func (r *reusableDocLookup) getFloat(field string, _ int) (float64, bool, *painless.RuntimeError) {
+	qc := r.qc
+	if qc == nil || qc.vals != nil || qc.NestedRoot != nil || qc.docOrdinal <= 0 {
+		return 0, false, nil
+	}
+	var col *model.NumericSortColumn
+	if r.numColKnown && r.numColIdx == qc.Idx && r.numColField == field {
+		col = r.numCol
+	} else {
+		info := qc.fieldInfo(field)
+		if info.exists && info.resolved == field && !strings.HasPrefix(field, "_") && !fieldUnderNested(qc.Idx, field) && len(qc.Idx.Order) >= 512 {
+			if floating, numeric := ordinalNumericType(info.typ); numeric {
+				col = qc.Idx.SortNumericColumn(field, floating)
+			}
+		}
+		r.numColIdx = qc.Idx
+		r.numColField = field
+		r.numCol = col
+		r.numColKnown = true
+	}
+	if col == nil {
+		return 0, false, nil
+	}
+	v, present, handled := col.FloatValue(qc.docOrdinal - 1)
+	if handled && present {
+		return v, true, nil
+	}
+	return 0, false, nil
 }
 
 func (r *reusableDocLookup) reset(qc *QueryCtx) *painless.DocMap {

@@ -6,19 +6,28 @@ import (
 )
 
 func TestPreparedScoreExpressionMatchesInterpreter(t *testing.T) {
-	doc := &DocMap{Get: func(field string, off int) (any, *RuntimeError) {
-		value := &DocValues{Kind: "Longs", Field: field}
-		if field == "n" {
-			value.Values = []any{int64(9)}
-		}
-		return value, nil
-	}}
+	doc := &DocMap{
+		Get: func(field string, off int) (any, *RuntimeError) {
+			value := &DocValues{Kind: "Longs", Field: field}
+			if field == "n" {
+				value.Values = []any{int64(9)}
+			}
+			return value, nil
+		},
+		GetFloat: func(field string, _ int) (float64, bool, *RuntimeError) {
+			if field == "n" {
+				return 9, true, nil
+			}
+			return 0, false, nil
+		},
+	}
 	params := NewMap(Hash)
 	params.Put("scale", 2.5)
 	params.Put("zero", int32(0))
 	bindings := Bindings{Vars: map[string]any{"doc": doc, "params": params, "_score": 1.25}}
 	for _, source := range []string{
 		"Math.log10(doc['n'].value * params.scale + 2)",
+		"Math.log1p(doc['n'].value) + _score",
 		"return (int)doc['n'].value / 2 - _score;",
 		"Math.sqrt(doc['missing'].value)",
 		"1 / params.zero",
@@ -31,6 +40,16 @@ func TestPreparedScoreExpressionMatchesInterpreter(t *testing.T) {
 		got, gotErr := script.RunScoreExpression(doc, params, 1.25)
 		if !reflect.DeepEqual(got, want) || !reflect.DeepEqual(gotErr, wantErr) {
 			t.Fatalf("%q: got %v, %v, want %v, %v", source, got, gotErr, want, wantErr)
+		}
+		if script.HasScoreFloat() {
+			gotF, gotFErr := script.RunScoreFloat(doc, params, 1.25)
+			if wantErr != nil {
+				if !reflect.DeepEqual(gotFErr, wantErr) {
+					t.Fatalf("%q (float): got err %v, want %v", source, gotFErr, wantErr)
+				}
+			} else if gotFErr != nil || gotF != want {
+				t.Fatalf("%q (float): got %v, %v, want %v", source, gotF, gotFErr, want)
+			}
 		}
 	}
 	script, err := Compile("params.scale = 3; return params.scale", "score")

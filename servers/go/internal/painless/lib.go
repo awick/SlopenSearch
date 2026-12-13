@@ -25,8 +25,9 @@ type DocValues struct {
 
 // DocMap is the doc variable (LeafDocLookup).
 type DocMap struct {
-	Get func(field string, off int) (any, *RuntimeError)
-	Has func(field string) bool
+	Get      func(field string, off int) (any, *RuntimeError)
+	GetFloat func(field string, off int) (float64, bool, *RuntimeError)
+	Has      func(field string) bool
 }
 
 type GeoPoint struct{ Lat, Lon float64 }
