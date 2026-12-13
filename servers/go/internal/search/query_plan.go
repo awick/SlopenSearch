@@ -20,6 +20,7 @@ type QueryPlan struct {
 	geoDecay     map[geoDecayKey]*geoFunctionDecay
 	fieldFactors map[fieldFactorKey]*preparedFieldFactor
 	knnResults   map[knnPlanKey]knnPlanResult
+	docCtx       QueryCtx
 }
 
 type phraseKey struct {
@@ -88,15 +89,25 @@ type termsListKey struct {
 }
 
 func (p *QueryPlan) ForDoc(idx *model.Index, id string, doc map[string]any) *QueryCtx {
-	c := NewQueryCtxForDoc(idx, id, doc)
-	c.plan = p
-	return c
+	return p.ForDocOrdinal(idx, id, doc, 0)
 }
 
 func (p *QueryPlan) ForDocOrdinal(idx *model.Index, id string, doc map[string]any, ordinal int) *QueryCtx {
-	c := p.ForDoc(idx, id, doc)
-	c.docOrdinal = ordinal
-	return c
+	p.docCtx = QueryCtx{
+		Idx:        idx,
+		ID:         id,
+		Doc:        doc,
+		plan:       p,
+		docOrdinal: ordinal,
+	}
+	if _, ok := idx.DocValues[id]; !ok {
+		pc := mapping.NewParseContext(idx, id)
+		pc.Doc = doc
+		if err := pc.BuildDocValues(); err == nil {
+			p.docCtx.vals = pc.Values
+		}
+	}
+	return &p.docCtx
 }
 
 func (p *QueryPlan) keywordTermSet(idx *model.Index, field string, list []any) map[string]struct{} {

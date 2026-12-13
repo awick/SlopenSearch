@@ -697,6 +697,22 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 			if sf == nil {
 				plan.PrepareFieldScoreColumn(idx, q)
 			}
+			simpleMatchAll := len(q) == 1 && q["match_all"] != nil
+			baseMatchAllScore := 0.0
+			if simpleMatchAll {
+				var maErr *apierr.Error
+				_, baseMatchAllScore, maErr = plan.ForDoc(idx, "", nil).Eval(q)
+				if maErr != nil {
+					if isQueryShardCause(maErr) {
+						writeQueryShardError(w, idx, maErr)
+					} else {
+						writeError(w, maErr)
+					}
+					return
+				}
+			}
+			hasPending := len(idx.Pending) > 0
+			idxBoost, hasIdxBoost := boostMap[idx]
 			for pos, id := range search.CandidateDocs(idx, q) {
 				if pos&255 == 0 && ctx.Err() != nil {
 					return
@@ -708,22 +724,32 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 				if !live {
 					continue
 				}
-				if _, pending := idx.Pending[id]; pending {
-					continue
-				}
-				qc := plan.ForDocOrdinal(idx, id, doc, pos+1)
-				ok, score, err := qc.Eval(q)
-				if err != nil {
-					if isQueryShardCause(err) {
-						writeQueryShardError(w, idx, err)
-					} else {
-						writeError(w, err)
+				if hasPending {
+					if _, pending := idx.Pending[id]; pending {
+						continue
 					}
-					return
+				}
+				var ok bool
+				var score float64
+				if simpleMatchAll {
+					ok = true
+					score = baseMatchAllScore
+				} else {
+					qc := plan.ForDocOrdinal(idx, id, doc, pos+1)
+					var err *apierr.Error
+					ok, score, err = qc.Eval(q)
+					if err != nil {
+						if isQueryShardCause(err) {
+							writeQueryShardError(w, idx, err)
+						} else {
+							writeError(w, err)
+						}
+						return
+					}
 				}
 				if ok {
-					if f, has := boostMap[idx]; has {
-						score *= f
+					if hasIdxBoost {
+						score *= idxBoost
 					}
 					if shardScore != nil {
 						score *= shardScore(id)
