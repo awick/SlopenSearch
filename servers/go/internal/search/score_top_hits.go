@@ -1,9 +1,6 @@
 package search
 
-import (
-	"container/heap"
-	"sort"
-)
+import "sort"
 
 // CanCollectTopScores recognizes leaf queries whose evaluator either produces
 // ordered scores or reports an error. Other queries keep the full stable sort.
@@ -56,13 +53,45 @@ func (t *TopScores) Add(hit MultiHit) {
 	if len(t.hits) < t.limit {
 		t.hits = append(t.hits, entry)
 		if len(t.hits) == t.limit {
-			heap.Init(&t.hits)
+			t.initHeap()
 		}
 	} else if hit.Score > t.hits[0].hit.Score {
 		// A tie loses to the document collected earlier.
 		t.hits[0] = entry
-		heap.Fix(&t.hits, 0)
+		t.siftDown(0)
 	}
+}
+
+func (t *TopScores) initHeap() {
+	for i := len(t.hits)/2 - 1; i >= 0; i-- {
+		t.siftDown(i)
+	}
+}
+
+func (t *TopScores) siftDown(i int) {
+	h := t.hits
+	n := len(h)
+	e := h[i]
+	for {
+		j1 := 2*i + 1
+		if j1 >= n {
+			break
+		}
+		j := j1
+		if j2 := j1 + 1; j2 < n {
+			if h[j2].hit.Score < h[j1].hit.Score ||
+				(h[j2].hit.Score == h[j1].hit.Score && h[j2].position > h[j1].position) {
+				j = j2
+			}
+		}
+		if e.hit.Score < h[j].hit.Score ||
+			(e.hit.Score == h[j].hit.Score && e.position > h[j].position) {
+			break
+		}
+		h[i] = h[j]
+		i = j
+	}
+	h[i] = e
 }
 
 // Accepts reports whether a document with the given score can enter the top-K heap.

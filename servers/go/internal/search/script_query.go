@@ -112,15 +112,7 @@ func prepareScriptScore(bm map[string]any) (*preparedScriptScore, *apierr.Error)
 	return p, nil
 }
 
-func (c *QueryCtx) evalScriptScore(body any) (bool, float64, *apierr.Error) {
-	bm, ok := body.(map[string]any)
-	if !ok {
-		return false, 0, apierr.Parsing("[script_score] query malformed")
-	}
-	ps, perr := c.plan.scriptScore(c.Idx, bm)
-	if perr != nil {
-		return false, 0, perr
-	}
+func (ps *preparedScriptScore) eval(c *QueryCtx) (bool, float64, *apierr.Error) {
 	var base float64
 	if ps.innerMatchAll {
 		base = ps.innerBoost
@@ -167,4 +159,16 @@ func (c *QueryCtx) evalScriptScore(body any) (bool, float64, *apierr.Error) {
 		return false, 0, nil
 	}
 	return true, score, nil
+}
+
+func (c *QueryCtx) evalScriptScore(body any) (bool, float64, *apierr.Error) {
+	bm, ok := body.(map[string]any)
+	if !ok {
+		return false, 0, apierr.Parsing("[script_score] query malformed")
+	}
+	ps, perr := c.plan.scriptScore(c.Idx, bm)
+	if perr != nil {
+		return false, 0, perr
+	}
+	return ps.eval(c)
 }

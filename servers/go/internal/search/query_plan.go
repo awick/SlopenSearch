@@ -170,6 +170,34 @@ func (p *QueryPlan) ForDocOrdinal(idx *model.Index, id string, doc map[string]an
 	return &p.docCtx
 }
 
+// PrepareTopQuery precompiles supported single-clause top-level queries
+// (function_score, script_score) once per index so the per-document search loop
+// avoids top-level map iteration and plan map lookups on every document.
+func (p *QueryPlan) PrepareTopQuery(idx *model.Index, q map[string]any) (func(*QueryCtx) (bool, float64, *apierr.Error), *apierr.Error) {
+	if len(q) != 1 {
+		return nil, nil
+	}
+	if body, ok := q["function_score"]; ok {
+		bm, ok := body.(map[string]any)
+		if !ok {
+			return nil, nil
+		}
+		return p.functionScore(idx, bm).eval, nil
+	}
+	if body, ok := q["script_score"]; ok {
+		bm, ok := body.(map[string]any)
+		if !ok {
+			return nil, nil
+		}
+		ps, err := p.scriptScore(idx, bm)
+		if err != nil {
+			return nil, err
+		}
+		return ps.eval, nil
+	}
+	return nil, nil
+}
+
 func (p *QueryPlan) keywordTermSet(idx *model.Index, field string, list []any) map[string]struct{} {
 	// Inline terms are immutable while evaluating the request. The address
 	// distinguishes clauses even when they use the same field and list size.

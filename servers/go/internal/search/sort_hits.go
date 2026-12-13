@@ -1,7 +1,6 @@
 package search
 
 import (
-	"container/heap"
 	"sort"
 
 	"slopensearch/internal/apierr"
@@ -142,7 +141,7 @@ func (c *TopSortCollector) Add(hit MultiHit) {
 		}
 		c.top.slots = append(c.top.slots, slot)
 		if len(c.hits) == c.limit {
-			heap.Init(&c.top)
+			c.top.initHeap()
 		}
 		return
 	}
@@ -150,7 +149,17 @@ func (c *TopSortCollector) Add(hit MultiHit) {
 	sp0 := c.specs[0]
 	k0 := keyForHit(hit, sp0)
 	cmp0 := compareSortKeys(k0, c.top.keys[last*n], sp0)
-	if cmp0 != 0 && !sortBefore(cmp0, sp0.Desc) {
+	if cmp0 != 0 {
+		if !sortBefore(cmp0, sp0.Desc) {
+			return
+		}
+		c.top.keys[last*n] = k0
+		for j := 1; j < n; j++ {
+			c.top.keys[last*n+j] = keyForHit(hit, c.specs[j])
+		}
+		c.top.pos[last] = pos
+		c.hits[last] = hit
+		c.top.siftDown(0)
 		return
 	}
 	c.top.pos[c.limit] = pos
@@ -158,13 +167,13 @@ func (c *TopSortCollector) Add(hit MultiHit) {
 	for j := 1; j < n; j++ {
 		c.top.keys[c.limit*n+j] = keyForHit(hit, c.specs[j])
 	}
-	if cmp0 == 0 && !c.top.before(c.limit, last) {
+	if !c.top.before(c.limit, last) {
 		return
 	}
 	copy(c.top.keys[last*n:(last+1)*n], c.top.keys[c.limit*n:])
 	c.top.pos[last] = pos
 	c.hits[last] = hit
-	heap.Fix(&c.top, 0)
+	c.top.siftDown(0)
 }
 
 func (c *TopSortCollector) Results() ([]MultiHit, int) {
@@ -172,7 +181,7 @@ func (c *TopSortCollector) Results() ([]MultiHit, int) {
 		return nil, c.total
 	}
 	if len(c.hits) < c.limit {
-		heap.Init(&c.top)
+		c.top.initHeap()
 	}
 	sort.Sort(sort.Reverse(&c.top))
 	selected := make([]MultiHit, len(c.top.slots))
@@ -270,7 +279,7 @@ func topSortHits(hits []MultiHit, specs []SortSpec, limit int) []MultiHit {
 		top.slots[i] = i
 		fill(i, i)
 	}
-	heap.Init(&top)
+	top.initHeap()
 	n := len(specs)
 	sp0 := specs[0]
 	for i := limit; i < len(hits); i++ {
@@ -290,7 +299,7 @@ func topSortHits(hits []MultiHit, specs []SortSpec, limit int) []MultiHit {
 		}
 		copy(top.keys[last*n:(last+1)*n], top.keys[limit*n:])
 		top.pos[last] = i
-		heap.Fix(&top, 0)
+		top.siftDown(0)
 	}
 	sort.Sort(sort.Reverse(&top))
 	selected := make([]MultiHit, limit)
@@ -313,10 +322,59 @@ func (h *topSortHeap) Swap(i, j int)      { h.slots[i], h.slots[j] = h.slots[j],
 func (*topSortHeap) Push(any)             { panic("top sort heap has fixed size") }
 func (*topSortHeap) Pop() any             { panic("top sort heap has fixed size") }
 
+func (h *topSortHeap) initHeap() {
+	for i := len(h.slots)/2 - 1; i >= 0; i-- {
+		h.siftDown(i)
+	}
+}
+
+func (h *topSortHeap) siftDown(i int) {
+	slots := h.slots
+	n := len(slots)
+	slot := slots[i]
+	for {
+		j1 := 2*i + 1
+		if j1 >= n {
+			break
+		}
+		j := j1
+		if j2 := j1 + 1; j2 < n && h.before(slots[j1], slots[j2]) {
+			j = j2
+		}
+		if !h.before(slot, slots[j]) {
+			break
+		}
+		slots[i] = slots[j]
+		i = j
+	}
+	slots[i] = slot
+}
+
 func (h *topSortHeap) before(i, j int) bool {
-	a, b := i*len(h.specs), j*len(h.specs)
-	for k, spec := range h.specs {
-		if cmp := compareSortKeys(h.keys[a+k], h.keys[b+k], spec); cmp != 0 {
+	ns := len(h.specs)
+	a, b := i*ns, j*ns
+	for k := 0; k < ns; k++ {
+		ka, kb := h.keys[a+k], h.keys[b+k]
+		spec := h.specs[k]
+		if ka.kind == sortKeyInt && kb.kind == sortKeyInt {
+			if ka.intVal != kb.intVal {
+				if spec.Desc {
+					return ka.intVal > kb.intVal
+				}
+				return ka.intVal < kb.intVal
+			}
+			continue
+		}
+		if ka.kind == sortKeyFloat && kb.kind == sortKeyFloat {
+			if ka.fltVal != kb.fltVal {
+				if spec.Desc {
+					return ka.fltVal > kb.fltVal
+				}
+				return ka.fltVal < kb.fltVal
+			}
+			continue
+		}
+		if cmp := compareSortKeys(ka, kb, spec); cmp != 0 {
 			return sortBefore(cmp, spec.Desc)
 		}
 	}

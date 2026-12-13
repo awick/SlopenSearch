@@ -852,6 +852,19 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 				continue
 			}
 			allLive := !hasPending && len(idx.Docs) == len(idx.Order)
+			var evalTop func(*search.QueryCtx) (bool, float64, *apierr.Error)
+			if !simpleMatchAll {
+				var prepErr *apierr.Error
+				evalTop, prepErr = plan.PrepareTopQuery(idx, q)
+				if prepErr != nil {
+					if isQueryShardCause(prepErr) {
+						writeQueryShardError(w, idx, prepErr)
+					} else {
+						writeError(w, prepErr)
+					}
+					return
+				}
+			}
 			for pos, id := range search.CandidateDocs(idx, q) {
 				if pos&255 == 0 && ctx.Err() != nil {
 					return
@@ -880,7 +893,11 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 				} else {
 					qc := plan.ForDocOrdinal(idx, id, doc, pos+1)
 					var err *apierr.Error
-					ok, score, err = qc.Eval(q)
+					if evalTop != nil {
+						ok, score, err = evalTop(qc)
+					} else {
+						ok, score, err = qc.Eval(q)
+					}
 					if err != nil {
 						if isQueryShardCause(err) {
 							writeQueryShardError(w, idx, err)
