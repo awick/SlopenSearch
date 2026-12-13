@@ -1,17 +1,23 @@
 package search
 
 import (
+	"math"
 	"strings"
 
+	"slopensearch/internal/jsonv"
 	"slopensearch/internal/mapping"
 	"slopensearch/internal/model"
 )
 
 type preparedNumericSort struct {
 	column       *model.NumericSortColumn
+	floating     bool
 	date         bool
 	dateAfter    int64
 	hasDateAfter bool
+	numAfterInt  int64
+	numAfterFlt  float64
+	hasNumAfter  bool
 }
 
 // PrepareNumericSortColumns enables shared sort values for the ordinary
@@ -37,9 +43,25 @@ func PrepareNumericSortColumns(idx *model.Index, specs []SortSpec, after []any, 
 		if column == nil {
 			continue
 		}
-		prepared := &preparedNumericSort{column: column, date: ft == "date" || ft == "date_nanos"}
-		if prepared.date && i < len(after) {
-			prepared.dateAfter, prepared.hasDateAfter = mapping.DateMillis(idx, sp.Field, ft, after[i])
+		prepared := &preparedNumericSort{
+			column:   column,
+			floating: floating,
+			date:     ft == "date" || ft == "date_nanos",
+		}
+		if i < len(after) && after[i] != nil {
+			if prepared.date {
+				prepared.dateAfter, prepared.hasDateAfter = mapping.DateMillis(idx, sp.Field, ft, after[i])
+			} else if floating {
+				if f, ok := jsonv.ToFloat(after[i]); ok && !math.IsNaN(f) {
+					prepared.numAfterFlt = f
+					prepared.hasNumAfter = true
+				}
+			} else {
+				if n, ok := jsonv.ToInt64(after[i]); ok {
+					prepared.numAfterInt = n
+					prepared.hasNumAfter = true
+				}
+			}
 		}
 		sp.numeric = prepared
 		preparedCount++

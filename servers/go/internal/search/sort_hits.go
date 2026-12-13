@@ -163,13 +163,23 @@ func topSortHits(hits []MultiHit, specs []SortSpec, limit int) []MultiHit {
 		fill(i, i)
 	}
 	heap.Init(&top)
+	n := len(specs)
+	sp0 := specs[0]
 	for i := limit; i < len(hits); i++ {
-		fill(limit, i)
 		last := top.slots[0]
-		if !top.before(limit, last) {
+		k0 := keyForHit(hits[i], sp0)
+		cmp0 := compareSortKeys(k0, top.keys[last*n], sp0)
+		if cmp0 != 0 && !sortBefore(cmp0, sp0.Desc) {
 			continue
 		}
-		n := len(specs)
+		top.pos[limit] = i
+		top.keys[limit*n] = k0
+		for j := 1; j < n; j++ {
+			top.keys[limit*n+j] = keyForHit(hits[i], specs[j])
+		}
+		if cmp0 == 0 && !top.before(limit, last) {
+			continue
+		}
 		copy(top.keys[last*n:(last+1)*n], top.keys[limit*n:])
 		top.pos[last] = i
 		heap.Fix(&top, 0)

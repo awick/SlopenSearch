@@ -117,15 +117,48 @@ func searchSortSpecValueRaw(h MultiHit, sp SortSpec) (any, bool, bool) {
 	return nil, false, true
 }
 
+type sortKeyKind uint8
+
+const (
+	sortKeyAny sortKeyKind = iota
+	sortKeyInt
+	sortKeyFloat
+)
+
 type sortKey struct {
 	value   any
+	intVal  int64
+	fltVal  float64
+	kind    sortKeyKind
 	valid   bool
 	missing bool
 }
 
+func (k sortKey) asAny() any {
+	switch k.kind {
+	case sortKeyInt:
+		return k.intVal
+	case sortKeyFloat:
+		return k.fltVal
+	default:
+		return k.value
+	}
+}
+
 func keyForHit(h MultiHit, sp SortSpec) sortKey {
+	if sp.numeric != nil && h.DocOrdinal > 0 {
+		if bits, present, handled := sp.numeric.column.RawBits(h.DocOrdinal - 1); handled {
+			if !present {
+				return sortKey{missing: true}
+			}
+			if sp.numeric.floating {
+				return sortKey{fltVal: math.Float64frombits(bits), kind: sortKeyFloat, valid: true}
+			}
+			return sortKey{intVal: int64(bits), kind: sortKeyInt, valid: true}
+		}
+	}
 	value, valid, missing := searchSortSpecValue(h, sp)
-	return sortKey{value, valid, missing}
+	return sortKey{value: value, valid: valid, missing: missing}
 }
 
 // compareSortSpec compares two hits by one sort spec.
@@ -176,7 +209,27 @@ func compareSortKeys(a, b sortKey, sp SortSpec) int {
 	if !b.valid {
 		return -1
 	}
-	return compareSortValues(a.value, b.value)
+	if a.kind == sortKeyInt && b.kind == sortKeyInt {
+		switch {
+		case a.intVal < b.intVal:
+			return -1
+		case a.intVal > b.intVal:
+			return 1
+		default:
+			return 0
+		}
+	}
+	if a.kind == sortKeyFloat && b.kind == sortKeyFloat {
+		switch {
+		case a.fltVal < b.fltVal:
+			return -1
+		case a.fltVal > b.fltVal:
+			return 1
+		default:
+			return 0
+		}
+	}
+	return compareSortValues(a.asAny(), b.asAny())
 }
 
 // SortOutputValue is the value a hit reports in "sort" for one sort spec.
@@ -445,8 +498,52 @@ func IsAfter(h MultiHit, specs []SortSpec, after []any) bool {
 		if i >= len(after) {
 			break
 		}
+		var cmp int
+		if sp.numeric != nil && h.DocOrdinal > 0 {
+			if bits, present, handled := sp.numeric.column.RawBits(h.DocOrdinal - 1); handled {
+				if !present {
+					cmp = compareSearchAfterValue(h, sp, nil, after[i])
+				} else if sp.numeric.date && sp.numeric.hasDateAfter {
+					av := int64(bits)
+					switch {
+					case av < sp.numeric.dateAfter:
+						cmp = -1
+					case av > sp.numeric.dateAfter:
+						cmp = 1
+					}
+				} else if !sp.numeric.date && sp.numeric.hasNumAfter {
+					if sp.numeric.floating {
+						av := math.Float64frombits(bits)
+						switch {
+						case av < sp.numeric.numAfterFlt:
+							cmp = -1
+						case av > sp.numeric.numAfterFlt:
+							cmp = 1
+						}
+					} else {
+						av := int64(bits)
+						switch {
+						case av < sp.numeric.numAfterInt:
+							cmp = -1
+						case av > sp.numeric.numAfterInt:
+							cmp = 1
+						}
+					}
+				} else {
+					av, _, _ := searchSortSpecValue(h, sp)
+					cmp = compareSearchAfterValue(h, sp, av, after[i])
+				}
+				if cmp == 0 {
+					continue
+				}
+				if sp.Desc {
+					return cmp < 0
+				}
+				return cmp > 0
+			}
+		}
 		av, _, _ := searchSortSpecValue(h, sp)
-		cmp := compareSearchAfterValue(h, sp, av, after[i])
+		cmp = compareSearchAfterValue(h, sp, av, after[i])
 		if cmp == 0 {
 			continue
 		}
