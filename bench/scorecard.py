@@ -170,7 +170,8 @@ def osb_records(d: Path, meta: dict) -> list[dict]:
                 continue          # admin tasks without samples
             x = {"status": t["status"], "thr": thr.get("median", thr.get("mean")), "unit": thr.get("unit"),
                  "p50": lat.get("50_0", lat.get("100_0") if lat else None), "p90": lat.get("90_0"),
-                 "p99": lat.get("99_0"), "err": o.get("error_rate"), "dur_s": o.get("duration"), **res}
+                 "p95": lat.get("95_0"), "p99": lat.get("99_0"), "err": o.get("error_rate"), "dur_s": o.get("duration"),
+                 "latency_p95": (o.get("latency") or {}).get("95_0"), **res}
             if o.get("error_rate") == 1.0:
                 x["status"] = "error"
                 x["thr"] = None
@@ -189,6 +190,9 @@ def osb_records(d: Path, meta: dict) -> list[dict]:
                "oom": bool(r.get("oom_kills")) or bool((r.get("died") or {}).get("oom_killed"))}
         if r.get("index_memory"):
             rec["index_memory"] = r["index_memory"]
+        if r.get("response_probes"):
+            rec["verified_documents"] = r["verified_documents"]
+            rec["response_probes"] = r["response_probes"]
         rejected = [f"{c['endpoint']} {e}" for c in r.get("calls", []) for e in c.get("errors", {})]
         if rejected:
             rec["rejected_calls"] = rejected[:40]
@@ -321,6 +325,17 @@ def report(recs: list[dict], hist: list[dict]) -> str:
                 bulk_peak = r["tasks"].get("index-append", {}).get("mem")
                 out.append(f"| {r['target']} | {idle['documents']:,} | {fr(_div(bulk_peak, 2**30))} | "
                            f"{idle['idle_median_bytes'] / 2**30:.2f} | {idle['idle_peak_bytes'] / 2**30:.2f} |")
+            out.append("")
+        probe_checks = [r for r in group if r.get("response_probes")]
+        if probe_checks:
+            out.extend(("| target | documents | probe | p50 ms | p95 ms | peak GiB | response SHA-256 |",
+                        "|---|---:|---|---:|---:|---:|---|"))
+            for r in probe_checks:
+                for name, probe in r["response_probes"].items():
+                    digest = probe.get("sha256", "error")
+                    out.append(f"| {r['target']} | {r['verified_documents']:,} | {name} | "
+                               f"{fr(probe.get('p50_ms'))} | {fr(probe.get('p95_ms'))} | "
+                               f"{fr(_div(probe.get('peak_bytes'), 2**30))} | `{digest}` |")
             out.append("")
         others = [r for r in group if r["target"] != "ref"]
         refs = {r["target"]: baseline_for(r, group, hist) for r in others}

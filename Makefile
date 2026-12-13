@@ -21,7 +21,7 @@ PYTEST := pytest -n $(JOBS) --dist loadfile --tb=$(TB)
 .PHONY: help go-up rust-up ref-up go-test rust-test ref-test go-score rust-score ref-score \
         ref-show ref-record \
         go-dev rust-dev go-unit test go-logs rust-logs down bench bench-report \
-        bench-osb-setup bench-quick bench-full bench-osb bench-geonames bench-geonames-memory bench-history bench-scorecard \
+        bench-osb-setup bench-quick bench-full bench-osb bench-geonames bench-geonames-memory bench-geonames-regression bench-history bench-scorecard \
         profile profiling-tools profiling-setup
 
 help: ## list targets
@@ -119,6 +119,9 @@ bench-geonames-memory: $(OSB) ## geonames bulk peak and idle RAM with GEONAMES_D
 	@test -n '$(GEONAMES_SHARE_$(GEONAMES_DOCS))' || { echo 'GEONAMES_DOCS must be 120000 or 1000000' >&2; exit 1; }
 	$(BENCH_PY) bench/osb.py --workload geonames --preset sample --targets $(TARGETS) $(GEONAMES_LIMITS) \
 		--params ingest_percentage=$(GEONAMES_SHARE_$(GEONAMES_DOCS)) --memory-check $(GEONAMES_DOCS) $(ARGS)
+
+bench-geonames-regression: $(OSB) ## full 120k and targeted 1M geonames latency, peak RAM and response checks
+	$(BENCH_PY) bench/geonames_regression.py --targets $(TARGETS) $(GEONAMES_LIMITS) $(ARGS)
 
 bench-scorecard: ## latency ratios and memory for a run at DIR=bench/results/<timestamp>
 	$(BENCH_PY) bench/scorecard.py report $(DIR)

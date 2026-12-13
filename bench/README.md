@@ -40,6 +40,27 @@ CPUs, 24 GiB per container, and a 12 GiB OpenSearch heap. Use `TARGETS=ref` and
 `ARGS='--heap 4g --out bench/results/geonames-4g'` for the 4 GiB heap comparison.
 Use distinct `--out` paths for different configurations.
 
+`make bench-geonames-regression TARGETS=go ARGS='--cpuset-cpus 4-7 --out bench/results/go-baseline'`
+runs the full 120,000-document sample schedule and a 1,000,000-document subset
+covering `term`, `phrase`, `scroll`, both large inclusive terms queries, the
+uncached country aggregation and field-value script score. Containers default
+to four CPUs and 24 GiB, and the reference JVM defaults to a 12 GiB heap. Use
+`--offline` after caching the workload and corpus. `--no-build` reuses existing
+images. The runner verifies the primary document count after bulk indexing.
+
+Each output directory has `120k/` and `1m/` subdirectories with OSB logs, raw
+metrics and `scorecard.json`. The top-level `regression.json` records bulk
+documents/s, sampled bulk and query working-set peaks in bytes, and the fixed
+query results. The OSB comparison uses service time. OSB also emits scheduled
+latency p95 when the sample count permits it. The four fixed HTTP probes use
+two warmups and 20 measured requests per probe, reporting their client p50 and
+p95 separately from OSB. Each probe requires matching hits or buckets, hashes
+canonical JSON after removing `took`, and checks that every response in the run
+is identical. Run the candidate build into a fresh output directory and pass
+`--baseline bench/results/go-baseline` to compare the
+digests for each engine and corpus size. Digest mismatches or task failures
+make the command exit nonzero.
+
 `make bench-geonames-memory GEONAMES_DOCS=120000` and
 `make bench-geonames-memory GEONAMES_DOCS=1000000` run index setup and verify the
 primary document count before measuring idle memory. The bulk peak comes from

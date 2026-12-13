@@ -129,6 +129,8 @@ class OsbRun:
             cmd.append("--test-mode")
         if self.a.offline:
             cmd.append("--offline")
+        if self.a.latency_percentiles:
+            cmd.append(f"--latency-percentiles={self.a.latency_percentiles}")
         log_off = self.log_path.stat().st_size if self.log_path.exists() else 0
         stdout = (self.out / f"osb-{self.t.name}-{label}.log").open("w")
         print(f"  [{self.t.name}] osb {label}: {len(tasks)} tasks ({', '.join(tasks[:4])}{' ...' if len(tasks) > 4 else ''})",
@@ -271,7 +273,7 @@ class OsbRun:
             self.res.setdefault("restarts", []).append(round(time.time(), 1))
 
     # ------------------------------------------------------------------ per target
-    def measure_index_memory(self) -> None:
+    def verify_documents(self, expected: int) -> int:
         bulk = self.tasks.get("index-append", {})
         if bulk.get("status") != "ok" or bulk["osb"].get("error_rate"):
             raise RuntimeError(f"{self.t.name}: bulk indexing did not complete without errors")
@@ -279,8 +281,12 @@ class OsbRun:
         if status != 200:
             raise RuntimeError(f"{self.t.name}: unable to verify indexed documents (HTTP {status})")
         documents = json.loads(raw)["_all"]["primaries"]["docs"]["count"]
-        if documents != self.a.memory_check:
-            raise RuntimeError(f"{self.t.name}: expected {self.a.memory_check:,} documents, got {documents:,}")
+        if documents != expected:
+            raise RuntimeError(f"{self.t.name}: expected {expected:,} documents, got {documents:,}")
+        return documents
+
+    def measure_index_memory(self) -> None:
+        documents = self.verify_documents(self.a.memory_check)
         print(f"  [{self.t.name}] verified {documents:,} documents; sampling idle memory", flush=True)
         stable_start = time.time() + 15
         time.sleep(30)
@@ -324,9 +330,16 @@ class OsbRun:
                 self.res["disk_after_index"] = self.box.disk_bytes()
                 if self.a.memory_check:
                     self.measure_index_memory()
+                if self.a.verify_geonames:
+                    documents = self.verify_documents(self.a.verify_geonames)
+                    self.res["verified_documents"] = documents
+                    print(f"  [{t.name}] verified {documents:,} documents", flush=True)
                 chunk = self.a.chunk or len(queries) or 1
+                t_queries = time.time()
                 for i in range(0, len(queries), chunk):
                     self.run_tasks(queries[i:i + chunk], f"q{i // chunk}", self.a.task_timeout)
+                if queries:
+                    self.res["query_resources"] = self.sampler.window(t_queries, time.time())
             if prof:
                 self.res["profile"] = prof.stop()
                 print(f"    profile: {self.res['profile']}", flush=True)
@@ -345,6 +358,9 @@ class OsbRun:
                 w = rec.get("window") or self.windows.get(name)
                 if w:
                     rec["resources"] = self.sampler.window(w[0], w[1])
+            if self.a.verify_geonames and self.box.running():
+                from geonames_checks import measure_probes
+                self.res["response_probes"] = measure_probes(t.port, self.a.request_timeout, self.sampler)
             # keep the schedule order
             order = setup + queries
             self.res["tasks"] = {n: self.tasks.get(n, {"status": "not_run"}) for n in order}
@@ -368,9 +384,12 @@ class OsbRun:
         for n, r in self.res.get("tasks", {}).items():
             o = r.get("osb") or {}
             thr = o.get("throughput", {})
-            lat = o.get("latency", {})
+            lat = o.get("latency") or {}
+            service = o.get("service_time") or lat
             print(f"    {n:40s} {r['status']:10s} {thr.get('median') or '':>10} {thr.get('unit', '')}"
-                  f"  p50={_r(lat.get('50_0', lat.get('100_0')))} p90={_r(lat.get('90_0'))} err={o.get('error_rate', '')}", flush=True)
+                  f"  service p50={_r(service.get('50_0', service.get('100_0')))} p90={_r(service.get('90_0'))}"
+                  + (f" latency p95={_r(lat['95_0'])}" if '95_0' in lat else "")
+                  + f" err={o.get('error_rate', '')}", flush=True)
         for c in self.res.get("calls", []):
             if c["errors"]:
                 for e, info in c["errors"].items():
@@ -393,7 +412,7 @@ def run_meta(a, names, targets, extra=None) -> dict:
     return m
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--targets", default="ref,go,rust")
     ap.add_argument("--workload", default="geonames")
@@ -409,6 +428,7 @@ def main():
     ap.add_argument("--task-timeout", type=float, default=600, help="kill OSB when one query task runs longer (s)")
     ap.add_argument("--index-timeout", type=float, default=3600, help="limit for one setup task (s)")
     ap.add_argument("--request-timeout", type=float, default=120, help="OSB client timeout per request (s)")
+    ap.add_argument("--latency-percentiles", help="OSB percentile list, for example 50,90,95,99,100")
     ap.add_argument("--startup-timeout", type=float, default=3600,
                     help="limit until OSB starts the first task (includes downloading and decompressing the corpus)")
     ap.add_argument("--target-budget", type=float, default=0,
@@ -425,6 +445,8 @@ def main():
     ap.add_argument("--heap", default=os.environ.get("BENCH_HEAP", "4g"))
     ap.add_argument("--memory-check", type=int, metavar="DOCUMENTS",
                     help="run geonames index setup, verify the document count and measure idle memory")
+    ap.add_argument("--verify-geonames", type=int, metavar="DOCUMENTS",
+                    help="verify the primary document count and measure fixed geonames search probes")
     ap.add_argument("--out", type=Path, help="results directory (default bench/results/<timestamp>)")
     ap.add_argument("--level", default="adhoc", help="label stored in the scorecard (quick/full/adhoc)")
     ap.add_argument("--profile", action="store_true",
@@ -432,7 +454,8 @@ def main():
     ap.add_argument("--no-build", action="store_true")
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--offline", action="store_true", help="OSB --offline (workloads and corpora already cached)")
-    a = ap.parse_args()
+    invocation_args = sys.argv[1:] if argv is None else argv
+    a = ap.parse_args(invocation_args)
     if not OSB_BIN.exists():
         ap.error(f"{OSB_BIN} not found: make bench-osb-setup (or set OSB_BIN)")
 
@@ -447,6 +470,10 @@ def main():
         a.memory_check <= 0 or a.workload != "geonames" or a.include_tasks or a.exclude_tasks
     ):
         ap.error("--memory-check requires geonames, a positive document count and the complete setup")
+    if a.verify_geonames is not None and (
+        a.verify_geonames <= 0 or a.workload != "geonames" or a.preset == "test" or a.memory_check
+    ):
+        ap.error("--verify-geonames requires a positive geonames document count and a sample or full run")
     if not a.no_build:
         build_images({targets[n].image for n in names if targets[n].kind == "slop"})
     out = a.out or BENCH / "results" / dt.datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -472,6 +499,10 @@ def main():
         meta["cpuset_cpus"] = a.cpuset_cpus
     if a.memory_check:
         meta["memory_check"] = a.memory_check
+    if a.verify_geonames:
+        meta["verify_geonames"] = a.verify_geonames
+    if a.latency_percentiles:
+        meta["latency_percentiles"] = a.latency_percentiles
     mf = out / f"osb-run-{a.workload}.json"
     if mf.exists():
         # another osb.py call with the same workload into this directory (e.g. one target
@@ -481,9 +512,9 @@ def main():
         meta["loadavg_start"] = old.get("loadavg_start", meta["loadavg_start"])
         meta["date"] = old.get("date", meta["date"])
         meta["images"] = {**old.get("images", {}), **meta["images"]}
-        meta["invocation_args"] = old.get("invocation_args", []) + [sys.argv[1:]]
+        meta["invocation_args"] = old.get("invocation_args", []) + [invocation_args]
     else:
-        meta["invocation_args"] = [sys.argv[1:]]
+        meta["invocation_args"] = [invocation_args]
     mf.write_text(json.dumps(meta, indent=1))
     for n in names:
         r.target(targets[n], setup, queries)
