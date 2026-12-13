@@ -829,6 +829,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 				}
 				continue
 			}
+			allLive := !hasPending && len(idx.Docs) == len(idx.Order)
 			for pos, id := range search.CandidateDocs(idx, q) {
 				if pos&255 == 0 && ctx.Err() != nil {
 					return
@@ -836,13 +837,17 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 				if !sf.allows(idx, id) {
 					continue
 				}
-				doc, live := idx.Docs[id]
-				if !live {
-					continue
-				}
-				if hasPending {
-					if _, pending := idx.Pending[id]; pending {
+				var doc map[string]any
+				if !allLive {
+					var live bool
+					doc, live = idx.Docs[id]
+					if !live {
 						continue
+					}
+					if hasPending {
+						if _, pending := idx.Pending[id]; pending {
+							continue
+						}
 					}
 				}
 				var ok bool
@@ -1374,9 +1379,6 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 	}
 	hits := make([]any, 0, len(page))
 	for _, h := range page {
-		if h.Doc == nil {
-			h.Doc, _ = h.Idx.DocSource(h.Id)
-		}
 		hitIncludes, hitExcludes, hitOmit := srcIncludes, srcExcludes, omitSource
 		if !requestSourceExplicit {
 			mInc, mExc, mEnabled := mappingSourceSpec(h.Idx)
@@ -1385,7 +1387,23 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 				hitOmit = true
 			}
 		}
-		src := search.FilterSource(h.Doc, hitIncludes, hitExcludes)
+		var rawSource json.RawMessage
+		if !hitOmit && len(hitIncludes) == 0 && len(hitExcludes) == 0 && h.Doc == nil {
+			if raw := h.Idx.CompactDocs[h.Id]; len(raw) > 0 {
+				rawSource = json.RawMessage(raw)
+			}
+		}
+		var src any
+		if !hitOmit {
+			if rawSource != nil {
+				src = rawSource
+			} else {
+				if h.Doc == nil {
+					h.Doc, _ = h.Idx.DocSource(h.Id)
+				}
+				src = search.FilterSource(h.Doc, hitIncludes, hitExcludes)
+			}
+		}
 		var scoreVal any = h.Score
 		if omitScores {
 			scoreVal = nil
@@ -1444,6 +1462,10 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		}
 		hitCtx := search.NewQueryCtxForDoc(h.Idx, h.Id, h.Doc)
 		if hlCfg != nil && h.Idx.SourceEnabled() {
+			if h.Doc == nil {
+				h.Doc, _ = h.Idx.DocSource(h.Id)
+				hitCtx.Doc = h.Doc
+			}
 			if hlErr := hlCfg.Validate(h.Idx); hlErr != nil {
 				writeError(w, hlErr)
 				return
