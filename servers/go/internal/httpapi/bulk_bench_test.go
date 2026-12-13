@@ -138,3 +138,33 @@ func BenchmarkTermsAggGeonames(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkCardinalityAggGeonames(b *testing.B) {
+	s := NewServer()
+	s.SetMemoryLimit(0, true)
+	setupGeonamesIndex(b, s)
+	for i := 0; i < 20; i++ {
+		payload := buildGeonamesBulkPayload(500, i*500+1)
+		req := httptest.NewRequest(http.MethodPost, "/_bulk", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/x-ndjson")
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			b.Fatalf("bulk failed: %d", rec.Code)
+		}
+	}
+	s.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/geonames/_refresh", nil))
+
+	query := []byte(`{"size":0,"aggs":{"unique_ids":{"cardinality":{"field":"geonameid","precision_threshold":40000}}}}`)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/geonames/_search?request_cache=false", bytes.NewReader(query))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			b.Fatalf("search failed: %d %s", rec.Code, rec.Body.String())
+		}
+	}
+}

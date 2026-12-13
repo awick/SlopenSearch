@@ -49,6 +49,19 @@ func (c *NumericSortColumn) FloatValue(ordinal int) (float64, bool, bool) {
 	return float64(int64(c.values[ordinal])), true, true
 }
 
+// RawBits returns the raw uint64 representation (int64 bits when !floating,
+// IEEE-754 float64 bits when floating), whether a value is present, and whether
+// the column handled this document.
+func (c *NumericSortColumn) RawBits(ordinal int) (uint64, bool, bool) {
+	if ordinal < 0 || ordinal >= len(c.values) || c.status[ordinal] == sortFallback {
+		return 0, false, false
+	}
+	if c.status[ordinal] == sortMissing {
+		return 0, false, true
+	}
+	return c.values[ordinal], true, true
+}
+
 type numericSortKey struct {
 	field    string
 	floating bool

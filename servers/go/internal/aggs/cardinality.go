@@ -2,9 +2,11 @@ package aggs
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/netip"
 	"strconv"
+	"strings"
 
 	"slopensearch/internal/apierr"
 	"slopensearch/internal/dates"
@@ -14,6 +16,105 @@ import (
 	"slopensearch/internal/painless"
 	"slopensearch/internal/search"
 )
+
+func canDirectCardinality(aggs map[string]any, hits []Hit, idx *model.Index, pathPrefix string) bool {
+	if len(aggs) == 0 || pathPrefix != "" || idx == nil {
+		return false
+	}
+	if derived, _ := idx.Mappings["derived"].(map[string]any); len(derived) != 0 {
+		return false
+	}
+	for _, raw := range aggs {
+		def, ok := raw.(map[string]any)
+		if !ok || len(def) == 0 || aggTypeOf(def) != "cardinality" || len(subAggsOf(def)) > 0 {
+			return false
+		}
+		if len(aggDefinitionTypes(def)) > 1 {
+			return false
+		}
+		spec, ok := def["cardinality"].(map[string]any)
+		if !ok {
+			return false
+		}
+		if _, scripted := spec["script"]; scripted {
+			return false
+		}
+		field, _ := jsonv.ToString(spec["field"])
+		if field == "" || strings.Contains(field, ".") || strings.HasPrefix(field, "_") {
+			return false
+		}
+	}
+	for _, hit := range hits {
+		if _, nested := hit.Doc["__slop_nested_ctx"]; nested {
+			return false
+		}
+		if _, prepared := hit.Doc["__slop_id"]; prepared || hit.Idx != idx || hit.ID == "" {
+			return false
+		}
+	}
+	return true
+}
+
+func cardinalityAggDirect(spec map[string]any, hits []Hit, idx *model.Index) (any, *apierr.Error) {
+	allowed := map[string]bool{"field": true, "missing": true, "script": true, "precision_threshold": true, "format": true}
+	if err := validateMetricParams("cardinality", spec, allowed); err != nil {
+		return nil, err
+	}
+	if v, ok := jsonv.ToFloat(spec["precision_threshold"]); ok && v < 0 {
+		return nil, &apierr.Error{Type: "x_content_parse_exception", Status: 400,
+			Reason: "Failed to parse aggregation [a]",
+			CausedBy: &apierr.Error{Type: "illegal_argument_exception",
+				Reason: fmt.Sprintf("[precisionThreshold] must be greater than or equal to 0. Found [%s] in [a]", jsonv.FormatNumber(v))}}
+	}
+	precision, specified := jsonv.ToFloat(spec["precision_threshold"])
+	sketch := newCardinalitySketch(precision, specified)
+	field, _ := jsonv.ToString(spec["field"])
+	def, _ := mapping.FieldDef(idx, field)
+	fieldType, _ := def["type"].(string)
+	missing, hasMissing := metricMissingValue(spec)
+
+	var numCol *model.NumericSortColumn
+	if len(hits) > 0 && hits[0].Ordinal > 0 {
+		switch fieldType {
+		case "date", "date_nanos", "byte", "short", "integer", "long":
+			numCol = idx.SortNumericColumn(field, false)
+		case "double", "float", "half_float", "scaled_float":
+			numCol = idx.SortNumericColumn(field, true)
+		}
+	}
+
+	if numCol != nil {
+		for _, hit := range hits {
+			if bits, present, ok := numCol.RawBits(hit.Ordinal - 1); ok {
+				if present {
+					sketch.add(cardinalityNumericHash(bits))
+				} else if hasMissing {
+					addCardinalityValue(&sketch, fieldType, def, missing)
+				}
+				continue
+			}
+			raw, _ := rootAggValue(hit.Doc, idx.DocValues[hit.ID], field)
+			if raw == nil && hasMissing {
+				raw = missing
+			}
+			if !addCardinalityValue(&sketch, fieldType, def, raw) && hasMissing && raw != nil {
+				addCardinalityValue(&sketch, fieldType, def, missing)
+			}
+		}
+		return map[string]any{"value": sketch.count()}, nil
+	}
+
+	for _, hit := range hits {
+		raw, _ := rootAggValue(hit.Doc, idx.DocValues[hit.ID], field)
+		if raw == nil && hasMissing {
+			raw = missing
+		}
+		if !addCardinalityValue(&sketch, fieldType, def, raw) && hasMissing && raw != nil {
+			addCardinalityValue(&sketch, fieldType, def, missing)
+		}
+	}
+	return map[string]any{"value": sketch.count()}, nil
+}
 
 func cardinalityAgg(spec map[string]any, docs []map[string]any, idx *model.Index, pathPrefix string) (any, *apierr.Error) {
 	precision, specified := jsonv.ToFloat(spec["precision_threshold"])
