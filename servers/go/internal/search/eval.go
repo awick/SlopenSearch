@@ -94,7 +94,7 @@ func (c *QueryCtx) rawValues() (map[string][]any, bool) {
 }
 
 func (c *QueryCtx) Values(field string) ([]any, bool) {
-	return c.valuesResolved(field, mapping.ResolveAliasField(c.Idx, field))
+	return c.valuesResolved(field, c.fieldInfo(field).resolved)
 }
 
 func (c *QueryCtx) valuesResolved(field, resolved string) ([]any, bool) {
@@ -768,8 +768,8 @@ func (c *QueryCtx) evalTerm(field string, raw any, boost float64) (bool, float64
 		}
 		return false, 0, nil
 	}
-	if def, ok := mapping.FieldDef(c.Idx, field); ok {
-		t, _ := def["type"].(string)
+	if info := c.fieldInfo(field); info.exists {
+		t := info.typ
 		if t == "rank_feature" || t == "rank_features" {
 			return false, 0, AllShardsFailed("query_shard_exception", "failed to create query: Queries on [rank_feature] fields are not supported")
 		}
@@ -779,15 +779,7 @@ func (c *QueryCtx) evalTerm(field string, raw any, boost float64) (bool, float64
 		if t == "binary" {
 			return false, 0, AllShardsFailed("query_shard_exception", "Binary fields do not support searching")
 		}
-		notIndexed := false
-		if iv, ok := def["index"].(bool); ok && !iv {
-			notIndexed = true
-		}
-		noDocValues := false
-		if dv, ok := def["doc_values"].(bool); ok && !dv {
-			noDocValues = true
-		}
-		if notIndexed && noDocValues {
+		if info.notIdx && info.noDV {
 			textField := t == "text" || t == "match_only_text" || t == "search_as_you_type"
 			reason := "failed to create query: Cannot search on field [" + field + "] since it is both not indexed, and does not have doc_values enabled."
 			if textField {
@@ -795,7 +787,7 @@ func (c *QueryCtx) evalTerm(field string, raw any, boost float64) (bool, float64
 			}
 			return false, 0, AllShardsFailed("query_shard_exception", reason)
 		}
-		if notIndexed && (t == "text" || t == "match_only_text" || t == "search_as_you_type") {
+		if info.notIdx && (t == "text" || t == "match_only_text" || t == "search_as_you_type") {
 			return false, 0, AllShardsFailed("query_shard_exception",
 				"failed to create query: Cannot search on field ["+field+"] since it is not indexed.")
 		}

@@ -27,7 +27,8 @@ func CanCollectTopScores(query map[string]any) bool {
 			_, value, _ := singleEntry(body)
 			_, scalar := value.(string)
 			return scalar
-		case "terms":
+		case "terms", "function_score", "bool", "range", "geo_distance", "geo_bounding_box",
+			"constant_score", "multi_match", "dis_max":
 			return true
 		case "script_score":
 			script, _ := body["script"].(map[string]any)

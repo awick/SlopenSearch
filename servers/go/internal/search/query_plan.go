@@ -20,7 +20,71 @@ type QueryPlan struct {
 	geoDecay     map[geoDecayKey]*geoFunctionDecay
 	fieldFactors map[fieldFactorKey]*preparedFieldFactor
 	knnResults   map[knnPlanKey]knnPlanResult
+	fieldInfos   map[fieldInfoKey]cachedFieldInfo
 	docCtx       QueryCtx
+}
+
+type fieldInfoKey struct {
+	index *model.Index
+	field string
+}
+
+type cachedFieldInfo struct {
+	resolved string
+	def      map[string]any
+	exists   bool
+	typ      string
+	notIdx   bool
+	noDV     bool
+}
+
+func (c *QueryCtx) fieldInfo(field string) cachedFieldInfo {
+	if c.plan != nil {
+		key := fieldInfoKey{c.Idx, field}
+		if info, ok := c.plan.fieldInfos[key]; ok {
+			return info
+		}
+		def, exists := mapping.FieldDef(c.Idx, field)
+		resolved := field
+		if exists {
+			if t, _ := def["type"].(string); t == "alias" {
+				resolved = mapping.ResolveAliasField(c.Idx, field)
+			}
+		}
+		info := cachedFieldInfo{resolved: resolved, def: def, exists: exists}
+		if exists {
+			info.typ, _ = def["type"].(string)
+			if iv, ok := def["index"].(bool); ok && !iv {
+				info.notIdx = true
+			}
+			if dv, ok := def["doc_values"].(bool); ok && !dv {
+				info.noDV = true
+			}
+		}
+		if c.plan.fieldInfos == nil {
+			c.plan.fieldInfos = make(map[fieldInfoKey]cachedFieldInfo, 4)
+		}
+		c.plan.fieldInfos[key] = info
+		return info
+	}
+	def, exists := mapping.FieldDef(c.Idx, field)
+	resolved := field
+	if exists {
+		if t, _ := def["type"].(string); t == "alias" {
+			resolved = mapping.ResolveAliasField(c.Idx, field)
+		}
+	}
+	info := cachedFieldInfo{resolved: resolved, def: def, exists: exists}
+	if exists {
+		info.typ, _ = def["type"].(string)
+		if iv, ok := def["index"].(bool); ok && !iv {
+			info.notIdx = true
+		}
+		if dv, ok := def["doc_values"].(bool); ok && !dv {
+			info.noDV = true
+		}
+	}
+	return info
 }
 
 type phraseKey struct {
