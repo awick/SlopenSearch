@@ -97,8 +97,10 @@ func (s *Script) HasScoreExpression() bool { return s.fastScore != nil }
 // RunScoreExpression executes a supported read-only score expression with its
 // usual per-document bindings. Callers check HasScoreExpression first.
 func (s *Script) RunScoreExpression(doc *DocMap, params *Map, score float64) (any, *RuntimeError) {
-	in := &plInterp{prog: s.prog, info: s.info}
-	v, err := s.fastScore(in, scoreBindings{doc, params, score})
+	var in plInterp
+	in.prog = s.prog
+	in.info = s.info
+	v, err := s.fastScore(&in, scoreBindings{doc: doc, params: params, score: score})
 	if err != nil {
 		return nil, err
 	}

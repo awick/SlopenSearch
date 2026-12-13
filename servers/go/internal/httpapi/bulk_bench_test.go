@@ -316,6 +316,9 @@ func BenchmarkGeonamesQueries(b *testing.B) {
 		{"field_value_func", `{"size":10,"query":{"function_score":{"query":{"match_all":{}},"field_value_factor":{"field":"population","modifier":"log1p","missing":1}}}}`},
 		{"histogram_agg", `{"size":0,"aggs":{"pop_hist":{"histogram":{"field":"population","interval":100000}}}}`},
 		{"range_agg", `{"size":0,"aggs":{"pop_ranges":{"range":{"field":"population","ranges":[{"to":100000},{"from":100000,"to":500000},{"from":500000}]}}}}`},
+		{"decay_geo_gauss", `{"size":10,"query":{"function_score":{"query":{"match_all":{}},"gauss":{"location":{"origin":"36.0,-109.0","scale":"50km","offset":"5km","decay":0.5}}}}}`},
+		{"painless_static", `{"size":10,"query":{"match_all":{}},"script_fields":{"calc":{"script":{"lang":"painless","source":"doc['population'].value * 2 + 1"}}}}`},
+		{"field_value_script", `{"size":10,"query":{"script_score":{"query":{"match_all":{}},"script":{"lang":"painless","source":"Math.log1p(doc['population'].value)"}}}}`},
 	}
 	for _, tc := range cases {
 		q := []byte(tc.query)

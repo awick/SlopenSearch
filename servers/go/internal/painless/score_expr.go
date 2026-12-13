@@ -1,11 +1,17 @@
 package painless
 
+import "math"
+
 // Score expressions with one read-only arithmetic statement can bind docs,
 // params and the incoming score directly. The regular evaluator remains the
 // source of numeric promotion, casts, accessors and runtime errors.
 type scoreExpr func(*plInterp, scoreBindings) (any, *RuntimeError)
 
-type scoreBindings struct{ doc, params, score any }
+type scoreBindings struct {
+	doc    *DocMap
+	params *Map
+	score  float64
+}
 
 func (s *Script) compileScoreExpr() scoreExpr {
 	if len(s.prog.funcs) != 0 || len(s.prog.body.stmts) != 1 {
@@ -58,6 +64,27 @@ func (s *Script) scoreExpression(x plNode) scoreExpr {
 			return plIndexGet(value, idx.val, n.pos)
 		}
 	case *plEField:
+		// Fast path for doc['field'].value (the dominant score-script pattern).
+		if n.name == "value" && !n.nullSafe {
+			if idxNode, ok := n.obj.(*plEIndex); ok {
+				if vNode, ok := idxNode.obj.(*plEVar); ok && vNode.name == "doc" {
+					if lit, ok := idxNode.idx.(*plELit); ok {
+						if field, ok := lit.val.(string); ok {
+							return func(_ *plInterp, b scoreBindings) (any, *RuntimeError) {
+								dvAny, err := b.doc.Get(field, idxNode.pos)
+								if err != nil {
+									return nil, err
+								}
+								if dv, ok := dvAny.(*DocValues); ok && len(dv.Values) > 0 {
+									return dv.Values[0], nil
+								}
+								return plGetField(dvAny, n.name, n.pos)
+							}
+						}
+					}
+				}
+			}
+		}
 		obj := s.scoreExpression(n.obj)
 		if obj == nil {
 			return nil
@@ -145,6 +172,68 @@ func (s *Script) scoreMathCall(n *plECall) scoreExpr {
 		evals[i] = s.scoreExpression(arg)
 		if evals[i] == nil {
 			return nil
+		}
+	}
+	// Fast path for 1-arg double->double Math functions (avoids args slice +
+	// plCastNum + callStatic dispatch on every document).
+	if len(evals) == 1 {
+		var fn func(float64) float64
+		switch n.name {
+		case "sqrt":
+			fn = math.Sqrt
+		case "log":
+			fn = math.Log
+		case "log10":
+			fn = math.Log10
+		case "log1p":
+			fn = math.Log1p
+		case "exp":
+			fn = math.Exp
+		case "floor":
+			fn = math.Floor
+		case "ceil":
+			fn = math.Ceil
+		case "sin":
+			fn = math.Sin
+		case "cos":
+			fn = math.Cos
+		case "tan":
+			fn = math.Tan
+		}
+		if fn != nil {
+			argEval := evals[0]
+			pos := n.args[0].nodePos()
+			return func(in *plInterp, b scoreBindings) (any, *RuntimeError) {
+				v, err := argEval(in, b)
+				if err != nil {
+					return nil, err
+				}
+				if v == nil {
+					return nil, plNPE(pos)
+				}
+				return fn(F64(v)), nil
+			}
+		}
+	}
+	if len(evals) == 2 && n.name == "pow" {
+		a0, a1 := evals[0], evals[1]
+		p0, p1 := n.args[0].nodePos(), n.args[1].nodePos()
+		return func(in *plInterp, b scoreBindings) (any, *RuntimeError) {
+			v0, err := a0(in, b)
+			if err != nil {
+				return nil, err
+			}
+			if v0 == nil {
+				return nil, plNPE(p0)
+			}
+			v1, err := a1(in, b)
+			if err != nil {
+				return nil, err
+			}
+			if v1 == nil {
+				return nil, plNPE(p1)
+			}
+			return math.Pow(F64(v0), F64(v1)), nil
 		}
 	}
 	sig := s.info.sigs[n]

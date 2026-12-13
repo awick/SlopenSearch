@@ -9,6 +9,7 @@ import (
 	"slopensearch/internal/jsonv"
 	"slopensearch/internal/mapping"
 	"slopensearch/internal/model"
+	"slopensearch/internal/painless"
 )
 
 // QueryPlan reuses query data across documents within one search request.
@@ -21,7 +22,15 @@ type QueryPlan struct {
 	fieldFactors map[fieldFactorKey]*preparedFieldFactor
 	knnResults   map[knnPlanKey]knnPlanResult
 	fieldInfos   map[fieldInfoKey]cachedFieldInfo
+	plLookup     *reusableDocLookup
 	docCtx       QueryCtx
+}
+
+func (p *QueryPlan) docLookupFor(qc *QueryCtx) *painless.DocMap {
+	if p.plLookup == nil {
+		p.plLookup = newReusableDocLookup()
+	}
+	return p.plLookup.reset(qc)
 }
 
 type fieldInfoKey struct {

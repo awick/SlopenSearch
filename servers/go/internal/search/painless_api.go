@@ -162,51 +162,102 @@ func (s *Script) result(v any, rerr *painless.RuntimeError, name string) (any, *
 var plTextFielddataReason = "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [%s] in order to load field data by uninverting the inverted index. Note that this can use significant memory."
 
 // DocLookup builds the doc variable for one document.
-func DocLookup(qc *QueryCtx) *painless.DocMap {
-	type entry struct {
-		field string
-		value *painless.DocValues
+type docValueStorage struct {
+	dv     painless.DocValues
+	inline [1]any
+}
+
+type docLookupEntry struct {
+	field string
+	value *painless.DocValues
+}
+
+type reusableDocLookup struct {
+	qc     *QueryCtx
+	docMap painless.DocMap
+	first  docLookupEntry
+	second docLookupEntry
+	extra  map[string]*painless.DocValues
+	bufs   [2]docValueStorage
+}
+
+func newReusableDocLookup() *reusableDocLookup {
+	r := &reusableDocLookup{}
+	r.docMap = painless.DocMap{
+		Has: r.has,
+		Get: r.get,
 	}
-	var first, second entry
-	var extra map[string]*painless.DocValues
-	has := func(field string) bool {
-		if field == "_id" || field == "_index" || field == "_seq_no" || field == "_version" {
-			return true
-		}
-		_, ok := mapping.FieldDef(qc.Idx, field)
-		return ok
+	return r
+}
+
+func (r *reusableDocLookup) reset(qc *QueryCtx) *painless.DocMap {
+	r.qc = qc
+	r.first = docLookupEntry{}
+	r.second = docLookupEntry{}
+	if len(r.extra) > 0 {
+		clear(r.extra)
 	}
-	get := func(field string, off int) (any, *painless.RuntimeError) {
-		if first.value != nil && first.field == field {
-			return first.value, nil
-		}
-		if second.value != nil && second.field == field {
-			return second.value, nil
-		}
-		if dv, ok := extra[field]; ok {
-			return dv, nil
-		}
-		dv, err := plDocValuesFor(qc, field, off)
-		if err != nil {
-			return nil, err
-		}
-		switch {
-		case first.value == nil:
-			first = entry{field, dv}
-		case second.value == nil:
-			second = entry{field, dv}
-		default:
-			if extra == nil {
-				extra = make(map[string]*painless.DocValues)
-			}
-			extra[field] = dv
-		}
+	return &r.docMap
+}
+
+func (r *reusableDocLookup) has(field string) bool {
+	if field == "_id" || field == "_index" || field == "_seq_no" || field == "_version" {
+		return true
+	}
+	return r.qc.fieldInfo(field).exists
+}
+
+func (r *reusableDocLookup) get(field string, off int) (any, *painless.RuntimeError) {
+	if r.first.value != nil && r.first.field == field {
+		return r.first.value, nil
+	}
+	if r.second.value != nil && r.second.field == field {
+		return r.second.value, nil
+	}
+	if dv, ok := r.extra[field]; ok {
 		return dv, nil
 	}
-	return &painless.DocMap{Get: get, Has: has}
+	var dst *docValueStorage
+	slot := 0
+	switch {
+	case r.first.value == nil:
+		dst = &r.bufs[0]
+		slot = 1
+	case r.second.value == nil:
+		dst = &r.bufs[1]
+		slot = 2
+	}
+	dv, err := plDocValuesForInto(r.qc, field, off, dst)
+	if err != nil {
+		return nil, err
+	}
+	switch slot {
+	case 1:
+		r.first = docLookupEntry{field, dv}
+	case 2:
+		r.second = docLookupEntry{field, dv}
+	default:
+		if r.extra == nil {
+			r.extra = make(map[string]*painless.DocValues)
+		}
+		r.extra[field] = dv
+	}
+	return dv, nil
+}
+
+func DocLookup(qc *QueryCtx) *painless.DocMap {
+	if qc != nil && qc.plan != nil {
+		return qc.plan.docLookupFor(qc)
+	}
+	r := newReusableDocLookup()
+	return r.reset(qc)
 }
 
 func plDocValuesFor(qc *QueryCtx, field string, off int) (*painless.DocValues, *painless.RuntimeError) {
+	return plDocValuesForInto(qc, field, off, nil)
+}
+
+func plDocValuesForInto(qc *QueryCtx, field string, off int, dst *docValueStorage) (*painless.DocValues, *painless.RuntimeError) {
 	switch field {
 	case "_id":
 		return &painless.DocValues{Kind: "Strings", Field: field, Values: []any{qc.ID}}, nil
@@ -215,28 +266,29 @@ func plDocValuesFor(qc *QueryCtx, field string, off int) (*painless.DocValues, *
 	case "_seq_no":
 		return &painless.DocValues{Kind: "Longs", Field: field, Values: []any{qc.Idx.SeqNos[qc.ID]}}, nil
 	}
-	def, ok := mapping.FieldDef(qc.Idx, field)
-	if !ok {
+	info := qc.fieldInfo(field)
+	if !info.exists {
 		return nil, &painless.RuntimeError{Type: "illegal_argument_exception", Offset: off,
 			Reason: "No field found for [" + field + "] in mapping",
 			Frames: []string{"org.opensearch.search.lookup.LeafDocLookup.get(LeafDocLookup.java:89)",
 				"org.opensearch.search.lookup.LeafDocLookup.get(LeafDocLookup.java:55)"}}
 	}
-	ft, _ := def["type"].(string)
+	def := info.def
+	ft := info.typ
 	if ft == "alias" {
-		return plDocValuesFor(qc, mapping.ResolveAliasField(qc.Idx, field), off)
+		return plDocValuesForInto(qc, info.resolved, off, dst)
 	}
 	vals, _ := qc.valuesResolved(field, field)
 	if ft == "knn_vector" {
 		return plKnnDocValues(field, vals), nil
 	}
-	storage := struct {
-		painless.DocValues
-		inline [1]any
-	}{DocValues: painless.DocValues{Field: field}}
-	dv := &storage.DocValues
+	if dst == nil {
+		dst = &docValueStorage{}
+	}
+	dst.dv = painless.DocValues{Field: field}
+	dv := &dst.dv
 	if len(vals) == 1 {
-		dv.Values = storage.inline[:0]
+		dv.Values = dst.inline[:0]
 	}
 	switch ft {
 	case "text", "match_only_text", "search_as_you_type":
@@ -274,14 +326,18 @@ func plDocValuesFor(qc *QueryCtx, field string, off int) (*painless.DocValues, *
 	case "integer", "long", "short", "byte", "unsigned_long", "token_count":
 		dv.Kind = "Longs"
 		for _, v := range vals {
-			if f, ok := jsonv.ToFloat(v); ok {
+			if n, ok := v.(int64); ok {
+				dv.Values = append(dv.Values, n)
+			} else if f, ok := jsonv.ToFloat(v); ok {
 				dv.Values = append(dv.Values, int64(f))
 			}
 		}
 	case "float", "double", "half_float", "scaled_float":
 		dv.Kind = "Doubles"
 		for _, v := range vals {
-			if f, ok := jsonv.ToFloat(v); ok {
+			if f, ok := v.(float64); ok {
+				dv.Values = append(dv.Values, f)
+			} else if f, ok := jsonv.ToFloat(v); ok {
 				dv.Values = append(dv.Values, f)
 			}
 		}
