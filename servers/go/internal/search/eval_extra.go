@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"reflect"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"unsafe"
 
 	"slopensearch/internal/analysis"
 	"slopensearch/internal/apierr"
@@ -1486,14 +1488,43 @@ func geoFloatString(f float64) string {
 	return s
 }
 
-func (c *QueryCtx) evalGeoDistance(body any) (bool, float64, *apierr.Error) {
-	bm, ok := body.(map[string]any)
-	if !ok {
-		return false, 0, apierr.Parsing("[geo_distance] query malformed")
+type geoDistKey struct {
+	index *model.Index
+	body  unsafe.Pointer
+}
+
+type preparedGeoDistance struct {
+	field     string
+	resolved  string
+	distance  float64
+	plat      float64
+	plon      float64
+	cosPlat   float64
+	boost     float64
+	empty     bool
+	err       *apierr.Error
+}
+
+func (p *QueryPlan) geoDistance(idx *model.Index, bm map[string]any) *preparedGeoDistance {
+	if p != nil {
+		key := geoDistKey{idx, reflect.ValueOf(bm).UnsafePointer()}
+		if prepared := p.geoDists[key]; prepared != nil {
+			return prepared
+		}
+		prepared := prepareGeoDistance(idx, bm)
+		if p.geoDists == nil {
+			p.geoDists = make(map[geoDistKey]*preparedGeoDistance, 2)
+		}
+		p.geoDists[key] = prepared
+		return prepared
 	}
+	return prepareGeoDistance(idx, bm)
+}
+
+func prepareGeoDistance(idx *model.Index, bm map[string]any) *preparedGeoDistance {
 	distance, hasDist := parseDistanceMeters(bm["distance"])
 	if !hasDist {
-		return false, 0, apierr.Parsing("[geo_distance] requires 'distance'")
+		return &preparedGeoDistance{err: apierr.Parsing("[geo_distance] requires 'distance'")}
 	}
 	field := ""
 	var pointRaw any
@@ -1507,23 +1538,23 @@ func (c *QueryCtx) evalGeoDistance(body any) (bool, float64, *apierr.Error) {
 		break
 	}
 	if field == "" {
-		return false, 0, apierr.Parsing("[geo_distance] requires a field")
+		return &preparedGeoDistance{err: apierr.Parsing("[geo_distance] requires a field")}
 	}
 	ignoreUnmapped, _ := bm["ignore_unmapped"].(bool)
-	ftype, mapped := geoFieldTypeOf(c.Idx, field)
+	ftype, mapped := geoFieldTypeOf(idx, field)
 	if !mapped {
 		if ignoreUnmapped {
-			return false, 0, nil
+			return &preparedGeoDistance{empty: true}
 		}
-		return false, 0, geoQueryShardError("failed to find geo field [" + field + "]")
+		return &preparedGeoDistance{err: geoQueryShardError("failed to find geo field [" + field + "]")}
 	}
 	if ftype != "geo_point" && ftype != "geo_shape" {
-		return false, 0, geoQueryShardError("type [" + ftype + "] for field [" + field +
-			"] is not supported for [geo_distance] queries. Must be one of [geo_point] or [geo_shape]")
+		return &preparedGeoDistance{err: geoQueryShardError("type [" + ftype + "] for field [" + field +
+			"] is not supported for [geo_distance] queries. Must be one of [geo_point] or [geo_shape]")}
 	}
 	plat, plon, ok := GeoPointOf(pointRaw)
 	if !ok {
-		return false, 0, apierr.Parsing("failed to parse geo_distance point")
+		return &preparedGeoDistance{err: apierr.Parsing("failed to parse geo_distance point")}
 	}
 	validationMethod, _ := bm["validation_method"].(string)
 	if plat < -90 || plat > 90 {
@@ -1534,7 +1565,7 @@ func (c *QueryCtx) evalGeoDistance(body any) (bool, float64, *apierr.Error) {
 			e := geoQueryShardError(reason)
 			e.CausedBy = &apierr.Error{Type: "illegal_argument_exception", Status: 400,
 				Reason: "invalid latitude " + latText + "; must be between -90.0 and 90.0"}
-			return false, 0, e
+			return &preparedGeoDistance{err: e}
 		}
 		e := geoQueryShardError("couldn't validate latitude/ longitude values")
 		e.CausedBy = &apierr.Error{Type: "query_shard_exception", Status: 400,
@@ -1542,26 +1573,64 @@ func (c *QueryCtx) evalGeoDistance(body any) (bool, float64, *apierr.Error) {
 			CausedBy: &apierr.Error{Type: "query_validation_exception", Status: 400,
 				Reason: "Validation Failed: 1: [geo_distance] center point latitude is invalid: " +
 					latText + ";"}}
-		return false, 0, e
+		return &preparedGeoDistance{err: e}
 	}
 	boost := 1.0
 	if b, ok := jsonv.ToFloat(bm["boost"]); ok {
 		boost = b
 	}
-	vals, present := c.Values(field)
+	return &preparedGeoDistance{
+		field:    field,
+		resolved: mapping.ResolveAliasField(idx, field),
+		distance: distance,
+		plat:     plat,
+		plon:     plon,
+		cosPlat:  math.Cos(plat * (math.Pi / 180)),
+		boost:    boost,
+	}
+}
+
+func (p *preparedGeoDistance) eval(c *QueryCtx) (bool, float64, *apierr.Error) {
+	if p.err != nil {
+		return false, 0, p.err
+	}
+	if p.empty {
+		return false, 0, nil
+	}
+	vals, present := c.valuesResolved(p.field, p.resolved)
 	if !present {
 		return false, 0, nil
 	}
+	const rad = math.Pi / 180
 	for _, v := range vals {
-		lat, lon, ok := GeoPointOf(v)
-		if !ok {
-			continue
+		var lat, lon float64
+		if gp, ok := v.(model.GeoPoint); ok {
+			lat, lon = gp.Lat, gp.Lon
+		} else {
+			var ok bool
+			lat, lon, ok = GeoPointOf(v)
+			if !ok {
+				continue
+			}
 		}
-		if HaversineMeters(plat, plon, lat, lon) <= distance {
-			return true, boost, nil
+		dLat := (lat - p.plat) * (rad / 2)
+		dLon := (lon - p.plon) * (rad / 2)
+		sinLat := math.Sin(dLat)
+		sinLon := math.Sin(dLon)
+		a := sinLat*sinLat + p.cosPlat*math.Cos(lat*rad)*sinLon*sinLon
+		if 2*6371008.8*math.Asin(math.Sqrt(a)) <= p.distance {
+			return true, p.boost, nil
 		}
 	}
 	return false, 0, nil
+}
+
+func (c *QueryCtx) evalGeoDistance(body any) (bool, float64, *apierr.Error) {
+	bm, ok := body.(map[string]any)
+	if !ok {
+		return false, 0, apierr.Parsing("[geo_distance] query malformed")
+	}
+	return c.plan.geoDistance(c.Idx, bm).eval(c)
 }
 
 func (c *QueryCtx) evalGeoBoundingBox(body any) (bool, float64, *apierr.Error) {

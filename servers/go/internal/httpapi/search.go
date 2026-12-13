@@ -272,7 +272,8 @@ func validateSearchURLParams(r *http.Request) *apierr.Error {
 }
 
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name string) {
-	if _, has := r.URL.Query()["source"]; has && r.URL.Query().Get("source_content_type") == "" {
+	urlQuery := r.URL.Query()
+	if _, has := urlQuery["source"]; has && urlQuery.Get("source_content_type") == "" {
 		writeError(w, &apierr.Error{Type: "illegal_state_exception", Status: 500,
 			Reason: "source and source_content_type parameters are required"})
 		return
@@ -350,7 +351,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		}
 	}
 
-	if st := r.URL.Query().Get("search_type"); st != "" {
+	if st := urlQuery.Get("search_type"); st != "" {
 		switch st {
 		case "query_then_fetch", "dfs_query_then_fetch":
 		case "query_and_fetch", "fetch_by_query":
@@ -363,7 +364,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 			return
 		}
 	}
-	if rc := r.URL.Query().Get("request_cache"); rc != "" && rc != "true" && rc != "false" {
+	if rc := urlQuery.Get("request_cache"); rc != "" && rc != "true" && rc != "false" {
 		writeError(w, &apierr.Error{Type: "illegal_argument_exception", Status: 400,
 			Reason: "Failed to parse value [" + rc + "] as only [true] or [false] are allowed."})
 		return
@@ -377,7 +378,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		{"pre_filter_shard_size", 1, "preFilterShardSize must be >= 1"},
 		{"max_concurrent_shard_requests", 1, "maxConcurrentShardRequests must be >= 1"},
 	} {
-		if v := r.URL.Query().Get(spec.key); v != "" {
+		if v := urlQuery.Get(spec.key); v != "" {
 			n, err := strconv.Atoi(v)
 			if err != nil || n < spec.min {
 				writeError(w, &apierr.Error{Type: "illegal_argument_exception", Status: 400, Reason: spec.msg})
@@ -385,7 +386,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 			}
 		}
 	}
-	for _, tv := range []string{r.URL.Query().Get("timeout")} {
+	for _, tv := range []string{urlQuery.Get("timeout")} {
 		if tv == "" {
 			continue
 		}
@@ -399,9 +400,9 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		return
 	}
 	query, _ := body["query"].(map[string]any)
-	if vals, has := r.URL.Query()["q"]; has {
+	if vals, has := urlQuery["q"]; has {
 		var qerr *apierr.Error
-		query, qerr = parseQParamOpts(vals[0], r.URL.Query().Get("df"), r.URL.Query().Get("default_operator"))
+		query, qerr = parseQParamOpts(vals[0], urlQuery.Get("df"), urlQuery.Get("default_operator"))
 		if qerr != nil {
 			writeError(w, qerr)
 			return
@@ -464,7 +465,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 	}
 	from := jsonv.Int(body, "from", 0)
 	size := jsonv.Int(body, "size", 10)
-	if v := r.URL.Query().Get("from"); v != "" {
+	if v := urlQuery.Get("from"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil {
 			writeError(w, &apierr.Error{Type: "illegal_argument_exception", Status: 400,
@@ -473,7 +474,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		}
 		from = n
 	}
-	if v := r.URL.Query().Get("size"); v != "" {
+	if v := urlQuery.Get("size"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil {
 			writeError(w, &apierr.Error{Type: "illegal_argument_exception", Status: 400,
@@ -490,8 +491,8 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		writeError(w, apierr.BadRequest(fmt.Sprintf("[size] parameter cannot be negative, found [%d]", size)))
 		return
 	}
-	scrollParam := r.URL.Query().Get("scroll")
-	restInt := r.URL.Query().Get("rest_total_hits_as_int") == "true"
+	scrollParam := urlQuery.Get("scroll")
+	restInt := urlQuery.Get("rest_total_hits_as_int") == "true"
 	if scrollParam != "" {
 		if verr := validateScrollParams(r, body, from, size); verr != nil {
 			writeError(w, verr)
@@ -535,7 +536,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		}
 		if from+size > window {
 			reason := fmt.Sprintf("Result window is too large, from + size must be less than or equal to: [%d] but was [%d]. See the scroll api for a more efficient way to request large data sets. This limit can be set by changing the [index.max_result_window] index level setting.", window, from+size)
-			if r.URL.Query().Get("scroll") != "" {
+			if urlQuery.Get("scroll") != "" {
 				reason = fmt.Sprintf("Batch size is too large, size must be less than or equal to: [%d] but was [%d].", window, size)
 			}
 			writeError(w, &apierr.Error{Type: "search_phase_execution_exception", Status: 400,
@@ -574,9 +575,9 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 	postFilter, _ := body["post_filter"].(map[string]any)
 	minScore, hasMinScore := jsonv.ToFloat(body["min_score"])
 	plainWindow := scrollParam == "" && sliceMax == 0 && pitCtx == nil &&
-		body["sort"] == nil && r.URL.Query().Get("sort") == "" && body["search_after"] == nil &&
+		body["sort"] == nil && urlQuery.Get("sort") == "" && body["search_after"] == nil &&
 		body["rescore"] == nil && body["collapse"] == nil && body["terminate_after"] == nil &&
-		r.URL.Query().Get("terminate_after") == ""
+		urlQuery.Get("terminate_after") == ""
 	collectTotal := plainWindow && size == 0 && (len(postFilter) == 0 || hasAggs)
 	var matched []search.MultiHit
 	var aggHits []aggs.Hit
@@ -594,11 +595,11 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 	trackScoresPre, _ := body["track_scores"].(bool)
 	if topScores == nil && !hasAggs && len(postFilter) == 0 && scrollParam == "" && sliceMax == 0 &&
 		pitCtx == nil && body["collapse"] == nil && body["rescore"] == nil &&
-		body["terminate_after"] == nil && r.URL.Query().Get("terminate_after") == "" &&
+		body["terminate_after"] == nil && urlQuery.Get("terminate_after") == "" &&
 		!trackScoresPre && len(indices) == 1 && indices[0].Name == name &&
-		(body["sort"] != nil || r.URL.Query().Get("sort") != "") &&
+		(body["sort"] != nil || urlQuery.Get("sort") != "") &&
 		from+size <= len(indices[0].Docs)/4 {
-		if specs, serr := search.ParseSortSpecs(body["sort"], r.URL.Query().Get("sort")); serr == nil && search.CheckSortClauses(bodyRaw) == nil && search.CanStreamTopSort(specs) {
+		if specs, serr := search.ParseSortSpecs(body["sort"], urlQuery.Get("sort")); serr == nil && search.CheckSortClauses(bodyRaw) == nil && search.CanStreamTopSort(specs) {
 			hasScore := false
 			hasShardDoc := false
 			for _, sp := range specs {
@@ -657,7 +658,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 	var plan search.QueryPlan
 	shards := 0
 	sf := newShardFilter(r, indices)
-	typedAggs := r.URL.Query().Get("typed_keys") != "" && r.URL.Query().Get("typed_keys") != "false"
+	typedAggs := urlQuery.Get("typed_keys") != "" && urlQuery.Get("typed_keys") != "false"
 	allDocsDirectAggs := collectTotal && hasAggs && !hasMinScore && len(postFilter) == 0 &&
 		len(indices) == 1 && indices[0].Name == name && sf == nil &&
 		len(query) == 1 && query["match_all"] != nil &&
@@ -667,7 +668,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		sf == nil && len(query) == 1 && query["match_all"] != nil {
 		aggHits = make([]aggs.Hit, 0, len(indices[0].Docs))
 	}
-	dfsSearch := r.URL.Query().Get("search_type") == "dfs_query_then_fetch"
+	dfsSearch := urlQuery.Get("search_type") == "dfs_query_then_fetch"
 	matchAllPage := plainWindow && sf == nil && len(indices) == 1 && indices[0].Name == name &&
 		!hasAggs && !hasMinScore && len(postFilter) == 0 && len(query) == 1 && query["match_all"] != nil
 	matchAllScore := 0.0
@@ -966,7 +967,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		searchSortSpecs = preSortSpecs
 	} else {
 		var sortErr *apierr.Error
-		searchSortSpecs, sortErr = search.ParseSortSpecs(body["sort"], r.URL.Query().Get("sort"))
+		searchSortSpecs, sortErr = search.ParseSortSpecs(body["sort"], urlQuery.Get("sort"))
 		if serr := search.CheckSortClauses(bodyRaw); serr != nil {
 			sortErr = serr
 		}
@@ -1007,7 +1008,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 				RootCause: &apierr.Error{Type: "illegal_argument_exception", Reason: reason}})
 			return
 		}
-		if r.URL.Query().Get("scroll") != "" {
+		if urlQuery.Get("scroll") != "" {
 			reason := "`search_after` cannot be used in a scroll context."
 			writeError(w, &apierr.Error{Type: "search_phase_execution_exception", Status: 500,
 				Reason: reason, Phase: "query",
@@ -1095,7 +1096,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		if v, ok := body["allow_partial_search_results"].(bool); ok {
 			allowPartial = v
 		}
-		if vals, has := r.URL.Query()["allow_partial_search_results"]; has {
+		if vals, has := urlQuery["allow_partial_search_results"]; has {
 			allowPartial = vals[0] != "false"
 		}
 		if !allowPartial {
@@ -1122,7 +1123,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 	if n, ok := jsonv.ToFloat(body["terminate_after"]); ok {
 		terminateAfter = int(n)
 	}
-	if v := r.URL.Query().Get("terminate_after"); v != "" {
+	if v := urlQuery.Get("terminate_after"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
 			terminateAfter = n
 		}
@@ -1211,18 +1212,18 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 	page := matched[from:end]
 
 	srcIncludes, srcExcludes, omitSource, bodyHasSource := search.ParseSourceFilter(body)
-	qIncludes, qExcludes, qOmit, qHas := sourceFilterFromQuery(r.URL.Query())
+	qIncludes, qExcludes, qOmit, qHas := sourceFilterFromQuery(urlQuery)
 	if qHas || qOmit {
 		srcIncludes, srcExcludes, omitSource = qIncludes, qExcludes, qOmit
 	}
 	requestSourceExplicit := bodyHasSource || qHas || qOmit
 	if _, hasSF := body["script_fields"].(map[string]any); hasSF {
-		if _, hasSrc := body["_source"]; !hasSrc && r.URL.Query().Get("_source") == "" {
+		if _, hasSrc := body["_source"]; !hasSrc && urlQuery.Get("_source") == "" {
 			omitSource = true
 		}
 	}
 	storedRaw, hasStored := body["stored_fields"]
-	storedURL := r.URL.Query().Get("stored_fields")
+	storedURL := urlQuery.Get("stored_fields")
 	if storedURL != "" {
 		storedRaw, hasStored = storedURL, true
 	}
@@ -1246,7 +1247,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 				storedNames = append(storedNames, name)
 			}
 		}
-		if _, hasSrc := body["_source"]; !hasSrc && r.URL.Query().Get("_source") == "" {
+		if _, hasSrc := body["_source"]; !hasSrc && urlQuery.Get("_source") == "" {
 			omitSource = true
 		}
 	}
@@ -1255,7 +1256,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		if v, ok := body["_source"].(bool); ok && v {
 			srcTrue = true
 		}
-		if qv := r.URL.Query().Get("_source"); qv == "true" {
+		if qv := urlQuery.Get("_source"); qv == "true" {
 			srcTrue = true
 		}
 		if srcTrue {
@@ -1283,14 +1284,14 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 	}
 	dvFields := parseFieldSpecs(body["docvalue_fields"])
 	paramFields := parseFieldSpecs(body["fields"])
-	if v := r.URL.Query().Get("docvalue_fields"); v != "" {
+	if v := urlQuery.Get("docvalue_fields"); v != "" {
 		items := []any{}
 		for _, part := range strings.Split(v, ",") {
 			items = append(items, strings.TrimSpace(part))
 		}
 		dvFields = parseFieldSpecs(items)
 	}
-	if v := r.URL.Query().Get("fields"); v != "" {
+	if v := urlQuery.Get("fields"); v != "" {
 		items := []any{}
 		for _, part := range strings.Split(v, ",") {
 			items = append(items, strings.TrimSpace(part))
@@ -1302,21 +1303,21 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 	if v, ok := body["version"].(bool); ok {
 		versionFlag = v
 	}
-	if vals, has := r.URL.Query()["version"]; has {
+	if vals, has := urlQuery["version"]; has {
 		versionFlag = vals[0] == "true"
 	}
 	explainFlag := false
 	if v, ok := body["explain"].(bool); ok {
 		explainFlag = v
 	}
-	if r.URL.Query().Get("explain") == "true" {
+	if urlQuery.Get("explain") == "true" {
 		explainFlag = true
 	}
 	seqNoTermFlag := false
 	if v, ok := body["seq_no_primary_term"].(bool); ok {
 		seqNoTermFlag = v
 	}
-	if vals, has := r.URL.Query()["seq_no_primary_term"]; has {
+	if vals, has := urlQuery["seq_no_primary_term"]; has {
 		seqNoTermFlag = vals[0] == "true"
 	}
 	var maxScore any
@@ -1378,7 +1379,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 			trackExplicit = true
 		}
 	}
-	if vals, has := r.URL.Query()["track_total_hits"]; has {
+	if vals, has := urlQuery["track_total_hits"]; has {
 		v := vals[0]
 		if v == "false" {
 			trackTotal = false
@@ -1398,7 +1399,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 			trackExplicit = true
 		}
 	}
-	restInt = r.URL.Query().Get("rest_total_hits_as_int") == "true"
+	restInt = urlQuery.Get("rest_total_hits_as_int") == "true"
 	if restInt && trackExplicit && trackTotalVal >= 0 && trackTotalVal < total {
 		writeError(w, &apierr.Error{Type: "illegal_argument_exception", Status: 400,
 			Reason: fmt.Sprintf("[rest_total_hits_as_int] cannot be used if the tracking of total hits is not accurate, got %d", trackTotalVal)})
@@ -1653,7 +1654,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 			search.CollectNamedQueries(pf, qcNamed, named)
 		}
 		if len(named) > 0 {
-			if r.URL.Query().Get("include_named_queries_score") == "true" {
+			if urlQuery.Get("include_named_queries_score") == "true" {
 				scored := map[string]any{}
 				for n, sc := range named {
 					scored[n] = search.ScoreJSON(sc)
@@ -1705,7 +1706,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 			resp["aggregations"] = out
 		}
 		if suggestSpec, ok := body["suggest"].(map[string]any); ok {
-			typed := r.URL.Query().Get("typed_keys") != "" && r.URL.Query().Get("typed_keys") != "false"
+			typed := urlQuery.Get("typed_keys") != "" && urlQuery.Get("typed_keys") != "false"
 			sres, serr := suggest.Evaluate(suggestSpec, indices, typed, body)
 			if serr != nil {
 				writeError(w, serr)

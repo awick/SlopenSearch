@@ -22,6 +22,7 @@ type QueryPlan struct {
 	fieldFactors   map[fieldFactorKey]*preparedFieldFactor
 	functionScores map[functionScoreKey]*preparedFunctionScore
 	scriptScores   map[scriptScoreKey]*preparedScriptScore
+	geoDists       map[geoDistKey]*preparedGeoDistance
 	knnResults     map[knnPlanKey]knnPlanResult
 	fieldInfos   map[fieldInfoKey]cachedFieldInfo
 	plLookup     *reusableDocLookup
@@ -194,6 +195,13 @@ func (p *QueryPlan) PrepareTopQuery(idx *model.Index, q map[string]any) (func(*Q
 			return nil, err
 		}
 		return ps.eval, nil
+	}
+	if body, ok := q["geo_distance"]; ok {
+		bm, ok := body.(map[string]any)
+		if !ok {
+			return nil, nil
+		}
+		return p.geoDistance(idx, bm).eval, nil
 	}
 	return nil, nil
 }
