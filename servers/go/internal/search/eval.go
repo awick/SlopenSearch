@@ -9,10 +9,12 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"reflect"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"unsafe"
 
 	"slopensearch/internal/analysis"
 	"slopensearch/internal/apierr"
@@ -1468,39 +1470,79 @@ func rangeCompareValue(ftype string, candidate, bound any) int {
 	return numericLess(candidate, bound)
 }
 
-func (c *QueryCtx) evalRange(field string, cond map[string]any, boost float64) (bool, float64, *apierr.Error) {
-	def, _ := mapping.FieldDef(c.Idx, field)
+type rangeKey struct {
+	index *model.Index
+	cond  unsafe.Pointer
+	field string
+}
+
+type preparedRange struct {
+	field      string
+	resolved   string
+	ftype      string
+	relation   string
+	boost      float64
+	lower      rangeBound
+	upper      rangeBound
+	qLower     any
+	qUpper     any
+	isInt64    bool
+	lowerI     int64
+	upperI     int64
+	isNum      bool
+	lowerF     float64
+	upperF     float64
+	isRangeTyp bool
+	isTextTyp  bool
+	err        *apierr.Error
+}
+
+func (p *QueryPlan) rangeClause(idx *model.Index, field string, cond map[string]any) *preparedRange {
+	if p != nil {
+		key := rangeKey{idx, reflect.ValueOf(cond).UnsafePointer(), field}
+		if prepared := p.ranges[key]; prepared != nil {
+			return prepared
+		}
+		prepared := prepareRange(idx, field, cond)
+		if p.ranges == nil {
+			p.ranges = make(map[rangeKey]*preparedRange, 4)
+		}
+		p.ranges[key] = prepared
+		return prepared
+	}
+	return prepareRange(idx, field, cond)
+}
+
+func prepareRange(idx *model.Index, field string, cond map[string]any) *preparedRange {
+	def, _ := mapping.FieldDef(idx, field)
 	ftype, _ := def["type"].(string)
 	if ftype == "wildcard" {
 		reason := "failed to create query: TODO"
-		return false, 0, &apierr.Error{Type: "search_phase_execution_exception", Status: 400, Reason: "all shards failed",
+		return &preparedRange{ftype: ftype, err: &apierr.Error{Type: "search_phase_execution_exception", Status: 400, Reason: "all shards failed",
 			RootCause: &apierr.Error{Type: "query_shard_exception", Reason: reason},
 			CausedBy: &apierr.Error{Type: "query_shard_exception", Reason: reason,
-				CausedBy: &apierr.Error{Type: "unsupported_operation_exception", Reason: "TODO"}}}
-	}
-	vals, present := c.Values(field)
-	if !present {
-		return false, 0, nil
+				CausedBy: &apierr.Error{Type: "unsupported_operation_exception", Reason: "TODO"}}}}
 	}
 	relation, _ := cond["relation"].(string)
 	timeZone, _ := cond["time_zone"].(string)
 	format, _ := cond["format"].(string)
+	boost := 1.0
 	if b, ok := jsonv.ToFloat(cond["boost"]); ok {
-		boost *= b
+		boost = b
 	}
 	lower, upper := rangeQueryBounds(cond)
 	var qLower, qUpper any
 	if lower.Present {
 		v, err := rangeBoundValue(def, ftype, field, lower.Value, timeZone, format, !lower.Incl)
 		if err != nil {
-			return false, 0, err
+			return &preparedRange{err: err}
 		}
 		qLower = v
 	}
 	if upper.Present {
 		v, err := rangeBoundValue(def, ftype, field, upper.Value, timeZone, format, upper.Incl)
 		if err != nil {
-			return false, 0, err
+			return &preparedRange{err: err}
 		}
 		qUpper = v
 	}
@@ -1508,44 +1550,176 @@ func (c *QueryCtx) evalRange(field string, cond map[string]any, boost float64) (
 	case "keyword", "constant_keyword", "wildcard":
 		if lower.Present {
 			if s, ok := jsonv.ScalarString(qLower); ok {
-				qLower = mapping.NormalizeQueryValue(c.Idx, field, s)
+				qLower = mapping.NormalizeQueryValue(idx, field, s)
 			}
 		}
 		if upper.Present {
 			if s, ok := jsonv.ScalarString(qUpper); ok {
-				qUpper = mapping.NormalizeQueryValue(c.Idx, field, s)
+				qUpper = mapping.NormalizeQueryValue(idx, field, s)
 			}
 		}
 	}
-	if IsRangeFieldType(ftype) {
+	pr := &preparedRange{
+		field:      field,
+		resolved:   mapping.ResolveAliasField(idx, field),
+		ftype:      ftype,
+		relation:   relation,
+		boost:      boost,
+		lower:      lower,
+		upper:      upper,
+		qLower:     qLower,
+		qUpper:     qUpper,
+		isRangeTyp: IsRangeFieldType(ftype),
+		isTextTyp:  isTextRangeType(ftype),
+	}
+	switch ftype {
+	case "byte", "short", "integer", "long", "date", "date_nanos":
+		okL, okU := true, true
+		if lower.Present {
+			pr.lowerI, okL = qLower.(int64)
+		}
+		if upper.Present {
+			pr.upperI, okU = qUpper.(int64)
+		}
+		pr.isInt64 = okL && okU
+	case "float", "double", "half_float", "scaled_float":
+		okL, okU := true, true
+		if lower.Present {
+			pr.lowerF, okL = jsonv.ToFloat(qLower)
+		}
+		if upper.Present {
+			pr.upperF, okU = jsonv.ToFloat(qUpper)
+		}
+		pr.isNum = okL && okU
+	}
+	return pr
+}
+
+func (c *QueryCtx) evalRange(field string, cond map[string]any, boost float64) (bool, float64, *apierr.Error) {
+	pr := c.plan.rangeClause(c.Idx, field, cond)
+	if pr.ftype == "wildcard" && pr.err != nil {
+		return false, 0, pr.err
+	}
+	vals, present := c.valuesResolved(pr.field, pr.resolved)
+	if !present {
+		return false, 0, nil
+	}
+	if pr.err != nil {
+		return false, 0, pr.err
+	}
+	totalBoost := boost * pr.boost
+	if pr.isInt64 {
+		for _, v := range vals {
+			if v == nil {
+				continue
+			}
+			i, ok := v.(int64)
+			if !ok {
+				if pr.lower.Present {
+					cmp := rangeCompareValue(pr.ftype, v, pr.qLower)
+					if (pr.lower.Incl && cmp < 0) || (!pr.lower.Incl && cmp <= 0) {
+						continue
+					}
+				}
+				if pr.upper.Present {
+					cmp := rangeCompareValue(pr.ftype, v, pr.qUpper)
+					if (pr.upper.Incl && cmp > 0) || (!pr.upper.Incl && cmp >= 0) {
+						continue
+					}
+				}
+				return true, totalBoost, nil
+			}
+			if pr.lower.Present {
+				if pr.lower.Incl {
+					if i < pr.lowerI {
+						continue
+					}
+				} else if i <= pr.lowerI {
+					continue
+				}
+			}
+			if pr.upper.Present {
+				if pr.upper.Incl {
+					if i > pr.upperI {
+						continue
+					}
+				} else if i >= pr.upperI {
+					continue
+				}
+			}
+			return true, totalBoost, nil
+		}
+		return false, 0, nil
+	}
+	if pr.isNum {
+		for _, v := range vals {
+			if v == nil {
+				continue
+			}
+			var f float64
+			switch t := v.(type) {
+			case int64:
+				f = float64(t)
+			case float64:
+				f = t
+			default:
+				var ok bool
+				f, ok = jsonv.ToFloat(v)
+				if !ok {
+					continue
+				}
+			}
+			if pr.lower.Present {
+				if pr.lower.Incl {
+					if f < pr.lowerF {
+						continue
+					}
+				} else if f <= pr.lowerF {
+					continue
+				}
+			}
+			if pr.upper.Present {
+				if pr.upper.Incl {
+					if f > pr.upperF {
+						continue
+					}
+				} else if f >= pr.upperF {
+					continue
+				}
+			}
+			return true, totalBoost, nil
+		}
+		return false, 0, nil
+	}
+	if pr.isRangeTyp {
 		for _, v := range vals {
 			rng, ok := v.(map[string]any)
 			if !ok {
 				continue
 			}
-			if rangeRelation(relation, qLower, qUpper, lower.Present, lower.Incl,
-				upper.Present, upper.Incl, rng) {
-				return true, boost, nil
+			if rangeRelation(pr.relation, pr.qLower, pr.qUpper, pr.lower.Present, pr.lower.Incl,
+				pr.upper.Present, pr.upper.Incl, rng) {
+				return true, totalBoost, nil
 			}
 		}
 		return false, 0, nil
 	}
 	check := func(candidate any) bool {
-		if lower.Present {
-			cmp := rangeCompareValue(ftype, candidate, qLower)
-			if lower.Incl && cmp < 0 {
+		if pr.lower.Present {
+			cmp := rangeCompareValue(pr.ftype, candidate, pr.qLower)
+			if pr.lower.Incl && cmp < 0 {
 				return false
 			}
-			if !lower.Incl && cmp <= 0 {
+			if !pr.lower.Incl && cmp <= 0 {
 				return false
 			}
 		}
-		if upper.Present {
-			cmp := rangeCompareValue(ftype, candidate, qUpper)
-			if upper.Incl && cmp > 0 {
+		if pr.upper.Present {
+			cmp := rangeCompareValue(pr.ftype, candidate, pr.qUpper)
+			if pr.upper.Incl && cmp > 0 {
 				return false
 			}
-			if !upper.Incl && cmp >= 0 {
+			if !pr.upper.Incl && cmp >= 0 {
 				return false
 			}
 		}
@@ -1555,17 +1729,17 @@ func (c *QueryCtx) evalRange(field string, cond map[string]any, boost float64) (
 		if v == nil {
 			continue
 		}
-		if isTextRangeType(ftype) {
+		if pr.isTextTyp {
 			s, _ := jsonv.ScalarString(v)
 			for _, tok := range mapping.Analyze(s) {
 				if check(tok) {
-					return true, boost, nil
+					return true, totalBoost, nil
 				}
 			}
 			continue
 		}
 		if check(v) {
-			return true, boost, nil
+			return true, totalBoost, nil
 		}
 	}
 	return false, 0, nil
@@ -3068,38 +3242,33 @@ func (c *QueryCtx) evalBool(raw map[string]any, boost float64) (bool, float64, *
 	should := AsQueryList(raw["should"])
 	mustNot := AsQueryList(raw["must_not"])
 	score := 0.0
-	for _, list := range [][]any{must, filter} {
-		for _, q := range list {
-			qm, ok := q.(map[string]any)
-			if !ok {
-				return false, 0, apierr.Parsing("malformed bool clause")
-			}
-			matched, sc, err := c.Eval(qm)
-			if err != nil {
-				return false, 0, err
-			}
-			if !matched {
-				return false, 0, nil
-			}
-			if len(must) > 0 {
-				_ = sc
-			}
-			score += sc
+	for _, q := range must {
+		qm, ok := q.(map[string]any)
+		if !ok {
+			return false, 0, apierr.Parsing("malformed bool clause")
 		}
+		matched, sc, err := c.Eval(qm)
+		if err != nil {
+			return false, 0, err
+		}
+		if !matched {
+			return false, 0, nil
+		}
+		score += sc
 	}
-	// filter clauses contribute zero
-	if len(filter) > 0 {
-		for _, q := range filter {
-			qm, _ := q.(map[string]any)
-			_, _, _ = c.Eval(qm)
+	// filter clauses contribute zero to the score
+	for _, q := range filter {
+		qm, ok := q.(map[string]any)
+		if !ok {
+			return false, 0, apierr.Parsing("malformed bool clause")
 		}
-		var fscore float64
-		for _, q := range filter {
-			qm, _ := q.(map[string]any)
-			_, sc, _ := c.Eval(qm)
-			fscore += sc
+		matched, _, err := c.Eval(qm)
+		if err != nil {
+			return false, 0, err
 		}
-		score -= fscore
+		if !matched {
+			return false, 0, nil
+		}
 	}
 	shouldMatched := 0
 	for _, q := range should {

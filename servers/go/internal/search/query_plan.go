@@ -23,6 +23,7 @@ type QueryPlan struct {
 	functionScores map[functionScoreKey]*preparedFunctionScore
 	scriptScores   map[scriptScoreKey]*preparedScriptScore
 	geoDists       map[geoDistKey]*preparedGeoDistance
+	ranges         map[rangeKey]*preparedRange
 	knnResults     map[knnPlanKey]knnPlanResult
 	fieldInfos   map[fieldInfoKey]cachedFieldInfo
 	plLookup     *reusableDocLookup
