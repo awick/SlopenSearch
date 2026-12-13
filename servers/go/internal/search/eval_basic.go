@@ -24,6 +24,18 @@ type MultiHit struct {
 	DocOrdinal int // One-based position in Idx.Order, or zero if unavailable.
 }
 
+// SourceDoc returns h.Doc, lazily decoding from h.Idx.CompactDocs if needed.
+func (h MultiHit) SourceDoc() map[string]any {
+	if h.Doc != nil {
+		return h.Doc
+	}
+	if h.Idx != nil && h.Id != "" {
+		doc, _ := h.Idx.DocSource(h.Id)
+		return doc
+	}
+	return nil
+}
+
 func CheckDocValuesLoadable(idx *model.Index, field string) *apierr.Error {
 	def, ok := mapping.FieldDef(idx, field)
 	if !ok {

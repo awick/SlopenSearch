@@ -112,7 +112,7 @@ func (s *Server) handleMget(w http.ResponseWriter, r *http.Request, pathIndex st
 			docs = append(docs, doc)
 			continue
 		}
-		src, found := idx.Docs[id]
+		src, found := idx.DocSource(id)
 		if !found || !idx.RoutingMatches(id, routing) {
 			doc["found"] = false
 			docs = append(docs, doc)

@@ -99,7 +99,7 @@ func phraseFieldTerms(idx *model.Index, field string) *phTerms {
 	}
 	t := &phTerms{stats: map[string]phTermStats{}}
 	for _, id := range idx.Order {
-		doc, live := idx.Docs[id]
+		doc, live := idx.DocSource(id)
 		if !live {
 			continue
 		}
@@ -1538,7 +1538,7 @@ func phCollateMatches(idx *model.Index, req *phraseRequest, suggestion string) (
 		return false, &apierr.Error{Type: "parsing_exception", Status: 400, Reason: "Failed to parse collate query"}
 	}
 	for _, id := range idx.Order {
-		doc, live := idx.Docs[id]
+		doc, live := idx.DocSource(id)
 		if !live {
 			continue
 		}

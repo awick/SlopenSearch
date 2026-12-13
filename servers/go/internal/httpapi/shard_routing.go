@@ -133,7 +133,7 @@ func shardScoreMultipliers(idx *model.Index, field string, tokens []string, shar
 	type counts struct{ docs, matches int }
 	groups := make([]counts, shards)
 	for _, did := range idx.Order {
-		doc, live := idx.Docs[did]
+		doc, live := idx.DocSource(did)
 		if !live {
 			continue
 		}

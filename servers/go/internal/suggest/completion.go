@@ -645,7 +645,7 @@ func completionSuggest(spec, body map[string]any, indices []*model.Index, global
 		}
 
 		for docPos, id := range ix.Order {
-			doc, live := ix.Docs[id]
+			doc, live := ix.DocSource(id)
 			if !live {
 				continue
 			}
@@ -759,7 +759,7 @@ func completionSuggest(spec, body map[string]any, indices []*model.Index, global
 		opt := ojson.Object{{"text", h.text}, {"_index", h.idx.Name}, {"_id", h.id},
 			{"_score", search.ScoreJSON(float64(float32(h.score)))}}
 		if !omitSource {
-			src := h.idx.Docs[h.id]
+			src, _ := h.idx.DocSource(h.id)
 			if len(includes) > 0 || len(excludes) > 0 {
 				src = search.FilterSource(src, includes, excludes)
 			}

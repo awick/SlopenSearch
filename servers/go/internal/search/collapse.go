@@ -146,7 +146,7 @@ func ApplyCollapse(matched []MultiHit, body map[string]any) ([]MultiHit, map[str
 						e["sort"] = sv
 					}
 					if !srcFalse {
-						e["_source"] = ih.Doc
+						e["_source"] = ih.SourceDoc()
 					}
 					innerHits = append(innerHits, e)
 				}

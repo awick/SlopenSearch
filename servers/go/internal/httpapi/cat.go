@@ -772,7 +772,8 @@ func (s *Server) catCount(r *http.Request, spec string) ([]catCol, []catRow, *ap
 			for aliasName, def := range idx.Aliases {
 				if aliasName == spec {
 					filtered := 0
-					for _, doc := range idx.Docs {
+					for id := range idx.Docs {
+						doc, _ := idx.DocSource(id)
 						if matchesAliasFilter(doc, def) {
 							filtered++
 						}

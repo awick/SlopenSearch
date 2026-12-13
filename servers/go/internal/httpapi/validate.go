@@ -63,7 +63,7 @@ func (s *Server) handleValidateQuery(w http.ResponseWriter, r *http.Request, nam
 	id := ""
 	var doc map[string]any
 	for _, did := range idx.Order {
-		if d, live := idx.Docs[did]; live {
+		if d, live := idx.DocSource(did); live {
 			id, doc = did, d
 			break
 		}

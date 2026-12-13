@@ -14,7 +14,7 @@ func (s *Server) handleExplain(w http.ResponseWriter, r *http.Request, name, id 
 		writeError(w, apiErr)
 		return
 	}
-	doc, found := idx.Docs[id]
+	doc, found := idx.DocSource(id)
 	if !found {
 		writeJSON(w, 404, map[string]any{"_index": idx.Name, "_id": id, "matched": false})
 		return

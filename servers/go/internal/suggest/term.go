@@ -165,7 +165,7 @@ func termSuggester(spec, body map[string]any, indices []*model.Index, globalText
 	for _, ix := range indices {
 		fa := mapping.FieldAnalyzer(ix, field, "")
 		for _, id := range ix.Order {
-			doc, live := ix.Docs[id]
+			doc, live := ix.DocSource(id)
 			if !live {
 				continue
 			}

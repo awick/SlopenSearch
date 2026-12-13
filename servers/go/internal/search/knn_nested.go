@@ -66,7 +66,7 @@ func (c *QueryCtx) knnNestedHits(p map[string]any, k int, filter map[string]any,
 	}
 	var cands []cand
 	for ord, id := range c.Idx.Order {
-		doc, ok := c.Idx.Docs[id]
+		doc, ok := c.Idx.DocSource(id)
 		if !ok {
 			continue
 		}

@@ -317,7 +317,13 @@ func (p *Store) diffLocked(buf *pbuf) bool {
 			delIDs := make([]string, 0)
 			for id := range dirtyDocs {
 				if doc, ok := idx.Docs[id]; ok {
-					fp := docFP{seq: idx.SeqNos[id], ver: idx.CurrentVersion(id), term: idx.PrimaryTerm(id), ptr: mapPtr(doc)}
+					ptr := mapPtr(doc)
+					if ptr == 0 {
+						if raw := idx.CompactDocs[id]; len(raw) > 0 {
+							ptr = reflect.ValueOf(raw).Pointer()
+						}
+					}
+					fp := docFP{seq: idx.SeqNos[id], ver: idx.CurrentVersion(id), term: idx.PrimaryTerm(id), ptr: ptr}
 					if old, had := st.docs[id]; !had || old != fp {
 						st.docs[id] = fp
 						putIDs = append(putIDs, id)
@@ -341,7 +347,13 @@ func (p *Store) diffLocked(buf *pbuf) bool {
 			// Full-index diff fallback (initial snapshot, compaction, or untracked mutation).
 			ids := make([]string, 0)
 			for id, doc := range idx.Docs {
-				fp := docFP{seq: idx.SeqNos[id], ver: idx.CurrentVersion(id), term: idx.PrimaryTerm(id), ptr: mapPtr(doc)}
+				ptr := mapPtr(doc)
+				if ptr == 0 {
+					if raw := idx.CompactDocs[id]; len(raw) > 0 {
+						ptr = reflect.ValueOf(raw).Pointer()
+					}
+				}
+				fp := docFP{seq: idx.SeqNos[id], ver: idx.CurrentVersion(id), term: idx.PrimaryTerm(id), ptr: ptr}
 				if old, ok := st.docs[id]; ok && old == fp {
 					continue
 				}
@@ -451,7 +463,8 @@ func encodeDocPut(buf *pbuf, idx *model.Index, name, id string) {
 	} else {
 		buf.byte(0)
 	}
-	buf.val(idx.Docs[id])
+	doc, _ := idx.DocSource(id)
+	buf.val(doc)
 }
 
 func encodeGlobal(s *model.State) []byte {
@@ -642,12 +655,12 @@ func applyFrame(s *model.State, data []byte) error {
 			} else {
 				delete(idx.RawDocs, id)
 			}
-			idx.Docs[id] = persistMap(r.val())
+			idx.SetDoc(id, persistMap(r.val()))
 			idx.SetVersion(id, ver, true)
 		case recDocDel:
 			idx := get(r.str())
 			id := r.str()
-			delete(idx.Docs, id)
+			idx.DeleteDoc(id)
 			delete(idx.RawDocs, id)
 			delete(idx.Versions, id)
 			delete(idx.SeqNos, id)

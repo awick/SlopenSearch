@@ -1536,7 +1536,7 @@ func RecomputeAllDocValues(idx *model.Index) {
 	idx.DocValues = map[string]model.DocFieldValues{}
 	idx.DocIgnored = map[string][]string{}
 	for _, id := range idx.Order {
-		doc, live := idx.Docs[id]
+		doc, live := idx.DocSource(id)
 		if !live {
 			continue
 		}

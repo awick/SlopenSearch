@@ -48,7 +48,7 @@ func (s *Server) openPit(w http.ResponseWriter, r *http.Request, name string) {
 	hits := make([]search.MultiHit, 0, len(idx.Order))
 	var ids []string
 	for _, id := range idx.Order {
-		doc, live := idx.Docs[id]
+		doc, live := idx.DocSource(id)
 		if !live {
 			continue
 		}

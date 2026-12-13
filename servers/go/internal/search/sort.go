@@ -333,7 +333,7 @@ func nestedSortValues(h MultiHit, sp SortSpec) []any {
 		rel = fieldParts[len(pathParts):]
 	}
 	var elems []any
-	cur := any(h.Doc)
+	cur := any(h.SourceDoc())
 	for _, part := range pathParts {
 		m, ok := cur.(map[string]any)
 		if !ok {
@@ -437,7 +437,7 @@ func geoSortDistance(h MultiHit, sp SortSpec) any {
 	if len(origins) == 0 {
 		return math.Inf(1)
 	}
-	raw := docRawValue(h.Doc, sp.GeoField)
+	raw := docRawValue(h.SourceDoc(), sp.GeoField)
 	if raw == nil {
 		return math.Inf(1)
 	}

@@ -13,7 +13,7 @@ func EvalScriptFields(hit MultiHit, specs map[string]any) (map[string]any, *apie
 	out := map[string]any{}
 	qc := NewQueryCtxForDoc(hit.Idx, hit.Id, hit.Doc)
 	src := map[string]any{}
-	for k, v := range hit.Doc {
+	for k, v := range hit.SourceDoc() {
 		if k != "_ignored" {
 			src[k] = v
 		}

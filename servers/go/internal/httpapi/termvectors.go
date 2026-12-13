@@ -74,7 +74,7 @@ func tvFieldStats(idx *model.Index, field string) map[string]any {
 	docCount, sumDocFreq, sumTTF := 0, 0, 0
 	analyzer := mapping.FieldAnalyzer(idx, field, "")
 	for _, id := range idx.Order {
-		doc, live := idx.Docs[id]
+		doc, live := idx.DocSource(id)
 		if !live {
 			continue
 		}
@@ -100,7 +100,7 @@ func tvIndexTermStats(idx *model.Index, field string) map[string]map[string]int 
 	out := map[string]map[string]int{}
 	analyzer := mapping.FieldAnalyzer(idx, field, "")
 	for _, id := range idx.Order {
-		doc, live := idx.Docs[id]
+		doc, live := idx.DocSource(id)
 		if !live {
 			continue
 		}
@@ -276,7 +276,7 @@ func (s *Server) handleTermVectors(w http.ResponseWriter, r *http.Request, name,
 		return
 	}
 	if id != "" {
-		doc, ok := idx.Docs[id]
+		doc, ok := idx.DocSource(id)
 		if !ok {
 			writeJSON(w, 200, map[string]any{"_index": idx.Name, "_id": id, "found": false})
 			return
@@ -365,7 +365,7 @@ func (s *Server) handleMTermVectors(w http.ResponseWriter, r *http.Request, name
 				continue
 			}
 			id, _ := valueToScriptString(m["_id"])
-			doc, found := idx.Docs[id]
+			doc, found := idx.DocSource(id)
 			if !found {
 				docs = append(docs, map[string]any{"_index": idx.Name, "_id": id, "found": false})
 				continue
@@ -375,7 +375,7 @@ func (s *Server) handleMTermVectors(w http.ResponseWriter, r *http.Request, name
 	} else if raw, ok := body["ids"].([]any); ok {
 		for _, e := range raw {
 			id, _ := valueToScriptString(e)
-			doc, found := idx.Docs[id]
+			doc, found := idx.DocSource(id)
 			if !found {
 				docs = append(docs, map[string]any{"_index": idx.Name, "_id": id, "found": false})
 				continue

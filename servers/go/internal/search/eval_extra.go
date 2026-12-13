@@ -558,7 +558,7 @@ func nestedObjectsForCtx(c *QueryCtx, path string) ([]map[string]any, bool) {
 		}
 		return nestedObjectsAt(c.NestedRoot, lookup), true
 	}
-	return nestedObjectsAt(c.Doc, path), true
+	return nestedObjectsAt(c.sourceDoc(), path), true
 }
 
 func nestedSourceFilter(obj map[string]any, path string, spec any) any {
@@ -895,7 +895,7 @@ func (c *QueryCtx) joinChildContexts(childType string, inner map[string]any) ([]
 	var ctxs []*QueryCtx
 	var scores []float64
 	for _, id := range c.Idx.Order {
-		doc, live := c.Idx.Docs[id]
+		doc, live := c.Idx.DocSource(id)
 		if !live {
 			continue
 		}
@@ -1024,12 +1024,12 @@ func (c *QueryCtx) evalHasParent(body any) (bool, float64, *apierr.Error) {
 	}
 	parentID := c.Idx.Routing[c.ID]
 	if parentID == "" {
-		_, parentID = JoinParts(c.Doc[field])
+		_, parentID = JoinParts(c.sourceDoc()[field])
 	}
 	if parentID == "" {
 		return false, 0, nil
 	}
-	doc, live := c.Idx.Docs[parentID]
+	doc, live := c.Idx.DocSource(parentID)
 	if !live {
 		return false, 0, nil
 	}
@@ -1066,7 +1066,7 @@ func (c *QueryCtx) evalParentId(body any) (bool, float64, *apierr.Error) {
 		}
 		return false, 0, joinError("parent_id", "no join field has been configured")
 	}
-	name, parent := JoinParts(c.Doc[field])
+	name, parent := JoinParts(c.sourceDoc()[field])
 	if name != childType || parent != parentID {
 		return false, 0, nil
 	}
@@ -1074,7 +1074,7 @@ func (c *QueryCtx) evalParentId(body any) (bool, float64, *apierr.Error) {
 	df := 0
 	total := 0
 	for _, id := range c.Idx.Order {
-		doc, live := c.Idx.Docs[id]
+		doc, live := c.Idx.DocSource(id)
 		if !live {
 			continue
 		}
@@ -1287,7 +1287,7 @@ func collectOneJoinInnerHits(c *QueryCtx, clause string, bm map[string]any, spec
 			return
 		}
 		for i, ctx := range ctxs {
-			entry, sv := joinInnerHitEntry(c, ctx, ctx.Doc, specMap, sortSpecs, cscores[i], true)
+			entry, sv := joinInnerHitEntry(c, ctx, ctx.sourceDoc(), specMap, sortSpecs, cscores[i], true)
 			hits = append(hits, entry)
 			sortVals = append(sortVals, sv)
 			scores = append(scores, cscores[i])
@@ -1305,12 +1305,12 @@ func collectOneJoinInnerHits(c *QueryCtx, clause string, bm map[string]any, spec
 		}
 		parentID := c.Idx.Routing[c.ID]
 		if parentID == "" {
-			_, parentID = JoinParts(c.Doc[field])
+			_, parentID = JoinParts(c.sourceDoc()[field])
 		}
 		if parentID == "" {
 			return
 		}
-		doc, live := c.Idx.Docs[parentID]
+		doc, live := c.Idx.DocSource(parentID)
 		if !live {
 			return
 		}
@@ -1993,7 +1993,7 @@ func lookupIndexedShape(spec map[string]any) (any, bool) {
 	if !ok {
 		return nil, false
 	}
-	doc, ok := idx.Docs[id]
+	doc, ok := idx.DocSource(id)
 	if !ok {
 		return nil, false
 	}
@@ -2420,7 +2420,7 @@ func percolateInputDocs(idx *model.Index, bm map[string]any) ([]map[string]any, 
 		}
 		var doc map[string]any
 		if target != nil {
-			doc = target.Docs[id]
+			doc, _ = target.DocSource(id)
 		}
 		if doc == nil {
 			return nil, &apierr.Error{Type: "resource_not_found_exception", Status: 404,
@@ -2462,7 +2462,7 @@ func (c *QueryCtx) evalPercolate(body any) (bool, float64, *apierr.Error) {
 	if derr != nil {
 		return false, 0, derr
 	}
-	stored, ok := c.Doc[field].(map[string]any)
+	stored, ok := c.sourceDoc()[field].(map[string]any)
 	if !ok {
 		return false, 0, nil
 	}
@@ -2541,7 +2541,7 @@ func PercolateSlots(c *QueryCtx, query map[string]any) []any {
 		if err != nil {
 			continue
 		}
-		stored, ok := c.Doc[field].(map[string]any)
+		stored, ok := c.sourceDoc()[field].(map[string]any)
 		if !ok {
 			continue
 		}
@@ -2576,7 +2576,7 @@ func PercolateHighlights(c *QueryCtx, query map[string]any, cfg *highlightConfig
 	}
 	bm := clauses[0]
 	field := percolateFieldName(bm)
-	stored, ok := c.Doc[field].(map[string]any)
+	stored, ok := c.sourceDoc()[field].(map[string]any)
 	if !ok {
 		return nil
 	}
@@ -3551,7 +3551,7 @@ func mltLikeTexts(c *QueryCtx, raw any, fields []string, include bool, excluded 
 				return
 			}
 			if id, ok := jsonv.ToString(t["_id"]); ok {
-				if sd, live := c.Idx.Docs[id]; live {
+				if sd, live := c.Idx.DocSource(id); live {
 					texts = append(texts, collectDocTexts(sd, fields)...)
 					if !include {
 						excluded[id] = true
@@ -3708,7 +3708,7 @@ func (c *QueryCtx) evalMoreLikeThis(bm map[string]any) (bool, float64, *apierr.E
 		}
 		df := 0
 		for _, id := range c.Idx.Order {
-			doc, live := c.Idx.Docs[id]
+			doc, live := c.Idx.DocSource(id)
 			if !live {
 				continue
 			}
@@ -3735,7 +3735,7 @@ func (c *QueryCtx) evalMoreLikeThis(bm map[string]any) (bool, float64, *apierr.E
 	}
 	matched := 0
 	for term := range terms {
-		if mltDocHasTerm(c.Idx, c.Doc, targets, term) {
+		if mltDocHasTerm(c.Idx, c.sourceDoc(), targets, term) {
 			matched++
 		}
 	}

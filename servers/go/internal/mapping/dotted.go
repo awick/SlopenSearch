@@ -459,15 +459,32 @@ func nestedObjectsLimitError(limit int) *apierr.Error {
 	return &apierr.Error{Type: "mapper_parsing_exception", Status: 400, Reason: reason}
 }
 
+func hasNestedProps(props map[string]any) bool {
+	for _, raw := range props {
+		def, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if t, _ := def["type"].(string); t == "nested" {
+			return true
+		}
+		if sub, ok := def["properties"].(map[string]any); ok && hasNestedProps(sub) {
+			return true
+		}
+	}
+	return false
+}
+
 // IndexDocCount returns the number of documents including nested documents,
 // which is what _cat/indices reports as docs.count.
 func IndexDocCount(idx *model.Index) int {
 	count := len(idx.Docs)
 	props, _ := idx.Mappings["properties"].(map[string]any)
-	if props == nil {
+	if props == nil || !hasNestedProps(props) {
 		return count
 	}
-	for _, doc := range idx.Docs {
+	for id := range idx.Docs {
+		doc, _ := idx.DocSource(id)
 		count += countNestedDocuments(props, doc)
 	}
 	return count

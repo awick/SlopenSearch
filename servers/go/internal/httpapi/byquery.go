@@ -149,7 +149,7 @@ func (s *Server) runByQuery(w http.ResponseWriter, r *http.Request, name string,
 		for _, hit := range hits {
 			id := hit.id
 			total++
-			doc, live := idx.Docs[id]
+			doc, live := idx.DocSource(id)
 			if !live || idx.SeqNos[id] != hit.seq {
 				// the search hit carries the refreshed version: if_seq_no fails
 				versionConflicts++
@@ -167,7 +167,7 @@ func (s *Server) runByQuery(w http.ResponseWriter, r *http.Request, name string,
 				idx.NoteWrite(id)
 				base := idx.CurrentVersion(id)
 				seq := idx.AllocSeqNo()
-				delete(idx.Docs, id)
+				idx.DeleteDoc(id)
 				s.markWalDoc(idx, id)
 				delete(idx.Pending, id)
 				mapping.RemoveDocValues(idx, id)
@@ -208,7 +208,7 @@ func (s *Server) runByQuery(w http.ResponseWriter, r *http.Request, name string,
 				idx.NoteWrite(id)
 				base := idx.CurrentVersion(id)
 				seq := idx.AllocSeqNo()
-				delete(idx.Docs, id)
+				idx.DeleteDoc(id)
 				s.markWalDoc(idx, id)
 				delete(idx.Pending, id)
 				mapping.RemoveDocValues(idx, id)
@@ -254,7 +254,7 @@ func (s *Server) runByQuery(w http.ResponseWriter, r *http.Request, name string,
 				continue
 			}
 			seq := idx.AllocSeqNo()
-			idx.Docs[id] = newDoc
+			idx.SetDoc(id, newDoc)
 			s.markWalDoc(idx, id)
 			idx.SetVersion(id, idx.CurrentVersion(id)+1, true)
 			idx.SeqNos[id] = seq
@@ -376,7 +376,7 @@ func byQueryHits(idx *model.Index, query map[string]any, maxDocs int64) ([]byQue
 		if maxDocs >= 0 && int64(len(hits)) >= maxDocs {
 			break
 		}
-		doc, live := idx.Docs[id]
+		doc, live := idx.DocSource(id)
 		if !live {
 			continue
 		}

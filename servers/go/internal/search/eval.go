@@ -85,6 +85,19 @@ func NewQueryCtxForDoc(idx *model.Index, id string, doc map[string]any) *QueryCt
 	return &QueryCtx{Idx: idx, ID: id, Doc: doc, vals: c.Values}
 }
 
+func (c *QueryCtx) sourceDoc() map[string]any {
+	if c.Doc != nil {
+		return c.Doc
+	}
+	if c.Idx != nil && c.ID != "" {
+		if doc, ok := c.Idx.DocSource(c.ID); ok {
+			c.Doc = doc
+			return doc
+		}
+	}
+	return nil
+}
+
 func (c *QueryCtx) rawValues() (model.DocFieldValues, bool) {
 	if !c.vals.IsNil() {
 		return c.vals, true
@@ -92,13 +105,15 @@ func (c *QueryCtx) rawValues() (model.DocFieldValues, bool) {
 	if dv, ok := c.Idx.DocValues[c.ID]; ok {
 		return dv, true
 	}
-	if c.Doc != nil && !c.valsBuilt {
+	if !c.valsBuilt {
 		c.valsBuilt = true
-		pc := mapping.NewParseContext(c.Idx, c.ID)
-		pc.Doc = c.Doc
-		if err := pc.BuildDocValues(); err == nil {
-			c.vals = pc.Values
-			return c.vals, true
+		if doc := c.sourceDoc(); doc != nil {
+			pc := mapping.NewParseContext(c.Idx, c.ID)
+			pc.Doc = doc
+			if err := pc.BuildDocValues(); err == nil {
+				c.vals = pc.Values
+				return c.vals, true
+			}
 		}
 	}
 	return model.DocFieldValues{}, false
@@ -1280,7 +1295,7 @@ func resolveTermsLookup(spec map[string]any) ([]any, *apierr.Error) {
 				"index_uuid":    "_na_",
 			}}
 	}
-	doc, ok := idx.Docs[id]
+	doc, ok := idx.DocSource(id)
 	if !ok {
 		return nil, nil
 	}

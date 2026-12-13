@@ -316,7 +316,7 @@ func (s *Server) handleDataStreamStats(w http.ResponseWriter, r *http.Request, s
 				continue
 			}
 			for _, id := range idx.Order {
-				doc := idx.Docs[id]
+				doc, _ := idx.DocSource(id)
 				if v, ok := mapping.FieldValue(doc, ds.TimestampField); ok {
 					if t, ok := dates.ParseMillis(v); ok {
 						if int64(t) > maxTs {

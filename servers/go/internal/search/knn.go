@@ -328,7 +328,7 @@ func (c *QueryCtx) knnTopK(p map[string]any, k int, filter map[string]any,
 		candidates = CandidateDocs(c.Idx, filter)
 	}
 	for position, id := range candidates {
-		doc, ok := c.Idx.Docs[id]
+		doc, ok := c.Idx.DocSource(id)
 		if !ok {
 			continue
 		}

@@ -39,8 +39,9 @@ type Index struct {
 	DeleteTotal    int64
 	ForceMerged    bool
 	DocValues      map[string]DocFieldValues // doc id -> compact field path -> indexed values
-	DocIgnored     map[string][]string         // doc id -> ignored (malformed) fields
-	RawDocs        map[string][]byte           // doc id -> original _source bytes
+	DocIgnored     map[string][]string       // doc id -> ignored (malformed) fields
+	RawDocs        map[string][]byte         // doc id -> original _source bytes
+	CompactDocs    map[string][]byte         // doc id -> compact JSON _source bytes when Docs[id] is nil
 	Versions       map[string]int64
 	SeqNos         map[string]int64
 	PrimaryTerms   map[string]int64

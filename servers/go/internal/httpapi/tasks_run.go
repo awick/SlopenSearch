@@ -278,7 +278,7 @@ func (s *Server) bbsMatches(action string, segs []string, q url.Values, body map
 			if maxDocs >= 0 && int64(len(refs)) >= maxDocs {
 				return true
 			}
-			doc, live := idx.Docs[id]
+			doc, live := idx.DocSource(id)
 			if !live {
 				continue
 			}

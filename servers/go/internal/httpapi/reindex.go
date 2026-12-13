@@ -173,7 +173,7 @@ func (s *Server) handleReindex(w http.ResponseWriter, r *http.Request) {
 	var items []item
 	for _, sidx := range srcIndices {
 		for _, id := range sidx.Order {
-			doc := sidx.Docs[id]
+			doc, _ := sidx.DocSource(id)
 			if query != nil {
 				qc := search.NewQueryCtxForDoc(sidx, id, doc)
 				ok, _, qerr := qc.Eval(query)
@@ -334,7 +334,7 @@ func (s *Server) handleReindex(w http.ResponseWriter, r *http.Request) {
 				typ: derr.Type, rex: derr.Reason, code: derr.Status}.json(destUUID))
 			continue
 		}
-		destIdx.Docs[id] = doc
+		destIdx.SetDoc(id, doc)
 		s.markWalDoc(destIdx, id)
 		destIdx.IndexTotal++
 	}

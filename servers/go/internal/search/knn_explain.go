@@ -36,7 +36,8 @@ func KnnExplain(idx *model.Index, query map[string]any, id string, score float64
 				{"description", fmt.Sprintf("within top %d docs", int(k))}, {"details", []any{}}}
 		}
 		qv, _ := floatList(p["vector"])
-		qc := &QueryCtx{Idx: idx, ID: id, Doc: idx.Docs[id]}
+		doc, _ := idx.DocSource(id)
+		qc := &QueryCtx{Idx: idx, ID: id, Doc: doc}
 		dv, _ := qc.docVector(field)
 		raw := 0.0
 		formula := "`1 / (1 + rawScore)`"

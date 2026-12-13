@@ -161,8 +161,15 @@ func (p *termsMetricsPlan) termValue(doc map[string]any, dv model.DocFieldValues
 			}
 		}
 		return tokens, len(tokens) != 0
-	} else {
+	} else if doc != nil {
 		raw, present = doc[p.termRoot]
+	} else {
+		if p.termChild != "" {
+			if v, ok := rootAggValue(nil, dv, p.termRoot+"."+p.termChild); ok {
+				return v, true
+			}
+		}
+		raw, present = rootAggValue(nil, dv, p.termRoot)
 	}
 	// FieldValue first tries a nested path on the injected root value, then
 	// falls back to that root. Multifields use the same rule here.

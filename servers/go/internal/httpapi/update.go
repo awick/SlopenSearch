@@ -100,7 +100,7 @@ func (s *Server) handleUpdateDoc(w http.ResponseWriter, r *http.Request, name, i
 		writeError(w, err)
 		return
 	}
-	old, exists := idx.Docs[id]
+	old, exists := idx.DocSource(id)
 	if exists && !idx.RoutingMatches(id, routing) {
 		exists = false
 	}
@@ -173,7 +173,7 @@ func (s *Server) handleUpdateDoc(w http.ResponseWriter, r *http.Request, name, i
 			return
 		}
 		idx.AppendOrder(id)
-		idx.Docs[id] = src
+		idx.SetDoc(id, src)
 		s.markWalDoc(idx, id)
 		delete(idx.RawDocs, id)
 		idx.SetVersion(id, 1, true)
@@ -223,7 +223,7 @@ func (s *Server) handleUpdateDoc(w http.ResponseWriter, r *http.Request, name, i
 		}
 		ver := idx.CurrentVersion(id) + 1
 		seq := idx.AllocSeqNo()
-		delete(idx.Docs, id)
+		idx.DeleteDoc(id)
 		s.markWalDoc(idx, id)
 		delete(idx.Pending, id)
 		mapping.RemoveDocValues(idx, id)
@@ -278,7 +278,7 @@ func (s *Server) handleUpdateDoc(w http.ResponseWriter, r *http.Request, name, i
 	}
 	ver := idx.CurrentVersion(id) + 1
 	seq := idx.AllocSeqNo()
-	idx.Docs[id] = newDoc
+	idx.SetDoc(id, newDoc)
 	s.markWalDoc(idx, id)
 	delete(idx.RawDocs, id)
 	idx.SetVersion(id, ver, true)

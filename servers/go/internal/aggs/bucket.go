@@ -26,7 +26,7 @@ import (
 func allIndexDocs(idx *model.Index) []map[string]any {
 	out := []map[string]any{}
 	for _, id := range idx.Order {
-		doc, ok := idx.Docs[id]
+		doc, ok := idx.DocSource(id)
 		if !ok {
 			continue
 		}
@@ -2055,7 +2055,7 @@ func childrenAgg(typ string, docs []map[string]any, idx *model.Index, sub map[st
 	}
 	kids := []map[string]any{}
 	for _, id := range idx.Order {
-		doc := idx.Docs[id]
+		doc, _ := idx.DocSource(id)
 		if doc == nil {
 			continue
 		}
@@ -2090,7 +2090,7 @@ func parentAgg(typ string, docs []map[string]any, idx *model.Index, sub map[stri
 		if id == "" {
 			continue
 		}
-		src := idx.Docs[id]
+		src, _ := idx.DocSource(id)
 		if src == nil {
 			continue
 		}
@@ -2104,7 +2104,7 @@ func parentAgg(typ string, docs []map[string]any, idx *model.Index, sub map[stri
 		if parent == "" || seen[parent] {
 			continue
 		}
-		pdoc := idx.Docs[parent]
+		pdoc, _ := idx.DocSource(parent)
 		if pdoc == nil {
 			continue
 		}

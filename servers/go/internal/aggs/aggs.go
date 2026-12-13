@@ -170,11 +170,15 @@ func aggDocs(hits []Hit, idx *model.Index, field string) []map[string]any {
 				continue
 			}
 		}
-		d := jsonv.DeepCopy(h.Doc).(map[string]any)
+		hDoc := h.Doc
+		if hDoc == nil && h.Idx != nil && h.ID != "" {
+			hDoc, _ = h.Idx.DocSource(h.ID)
+		}
+		d := jsonv.DeepCopy(hDoc).(map[string]any)
 		// only root documents read their indexed values; nested elements
 		// (and documents already prepared by an outer aggregation) keep theirs
-		if _, nested := h.Doc["__slop_nested_ctx"]; !nested {
-			if _, prepared := h.Doc["__slop_id"]; !prepared {
+		if _, nested := hDoc["__slop_nested_ctx"]; !nested {
+			if _, prepared := hDoc["__slop_id"]; !prepared {
 				fields := fieldsByIndex[h.Idx]
 				if fields == nil {
 					fields = map[string]aggField{}
@@ -236,7 +240,11 @@ func projectTermDoc(h Hit, field string) (map[string]any, bool) {
 			return map[string]any{field: vals}, true
 		}
 	}
-	if v, ok := mapping.FieldValue(h.Doc, field); ok {
+	hDoc := h.Doc
+	if hDoc == nil && h.Idx != nil && h.ID != "" {
+		hDoc, _ = h.Idx.DocSource(h.ID)
+	}
+	if v, ok := mapping.FieldValue(hDoc, field); ok {
 		return map[string]any{field: v}, true
 	}
 	return nil, true
@@ -920,7 +928,7 @@ func termsAgg(name string, spec map[string]any, docs []map[string]any, idx *mode
 	for _, d := range docs {
 		if isJoinField {
 			id, _ := d["__slop_id"].(string)
-			src := idx.Docs[id]
+			src, _ := idx.DocSource(id)
 			if src == nil {
 				src = d
 			}
@@ -2232,7 +2240,7 @@ func reverseNestedAgg(name, path string, docs []map[string]any, idx *model.Index
 			if ctx.rootID == "" || seen["r:"+ctx.rootID] {
 				continue
 			}
-			rootDoc, ok := idx.Docs[ctx.rootID]
+			rootDoc, ok := idx.DocSource(ctx.rootID)
 			if !ok {
 				continue
 			}

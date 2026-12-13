@@ -699,7 +699,7 @@ func (s *Server) handleIndexDoc(w http.ResponseWriter, r *http.Request, name, id
 	if !existing {
 		idx.AppendOrder(id)
 	}
-	idx.Docs[id] = body
+	idx.SetDoc(id, body)
 	s.markWalDoc(idx, id)
 	if mapping.KnnDeriveSource(idx, body) {
 		rawBody = nil
@@ -795,7 +795,7 @@ func (s *Server) handleGetDoc(w http.ResponseWriter, r *http.Request, name, id s
 		writeError(w, routingMissing(idx, id))
 		return
 	}
-	doc, ok := idx.Docs[id]
+	doc, ok := idx.DocSource(id)
 	if !ok || !idx.RoutingMatches(id, routing) {
 		writeJSON(w, 404, map[string]any{"_index": idx.Name, "_id": id, "found": false})
 		return
@@ -896,7 +896,7 @@ func (s *Server) handleGetSource(w http.ResponseWriter, r *http.Request, name, i
 		writeError(w, routingMissing(idx, id))
 		return
 	}
-	doc, ok := idx.Docs[id]
+	doc, ok := idx.DocSource(id)
 	if !ok || !idx.RoutingMatches(id, routing) {
 		writeError(w, &apierr.Error{Type: "resource_not_found_exception", Status: 404,
 			Reason: "Document not found [" + idx.Name + "]/[" + id + "]"})
@@ -987,7 +987,7 @@ func (s *Server) handleDeleteDoc(w http.ResponseWriter, r *http.Request, name, i
 		writeJSON(w, 404, resp)
 		return
 	}
-	delete(idx.Docs, id)
+	idx.DeleteDoc(id)
 	s.markWalDoc(idx, id)
 	delete(idx.Pending, id)
 	delete(idx.RawDocs, id)

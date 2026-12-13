@@ -37,6 +37,7 @@ type bulkAction struct {
 	id         string
 	idGiven    bool
 	source     map[string]any
+	sourceRaw  []byte
 	sourceErr  *apierr.Error
 	updateBody map[string]any
 	updateErr  *apierr.Error
@@ -216,6 +217,7 @@ func (s *Server) handleBulk(w http.ResponseWriter, r *http.Request, pathIndex st
 					}
 				} else {
 					a.source = src
+					a.sourceRaw = srcTrimmed
 				}
 			}
 		}
@@ -497,7 +499,7 @@ func (s *Server) runBulkAction(a bulkAction, rv string, requireAliasURL bool, ur
 		if !exists {
 			return bulkOKItem("delete", bulkItem("delete", idx.Name, id, ver, seq, 1, "not_found", 404, false)), false
 		}
-		delete(idx.Docs, id)
+		idx.DeleteDoc(id)
 		s.markWalDoc(idx, id)
 		delete(idx.Pending, id)
 		delete(idx.RawDocs, id)
@@ -575,7 +577,16 @@ func (s *Server) runBulkIndex(idx *model.Index, a bulkAction, id, routing, rv, u
 	if !exists {
 		idx.AppendOrder(id)
 	}
-	idx.Docs[id] = src
+	defaultPipe, _ := idx.Settings["index.default_pipeline"].(string)
+	finalPipe, _ := idx.Settings["index.final_pipeline"].(string)
+	noPipeline := (pipeline == "" || pipeline == "_none") &&
+		(defaultPipe == "" || defaultPipe == "_none") &&
+		(finalPipe == "" || finalPipe == "_none")
+	if noPipeline && len(a.sourceRaw) > 0 && !mapping.IndexKnnEnabled(idx) && len(idx.DocIgnored[id]) == 0 {
+		idx.SetCompactDoc(id, append([]byte(nil), a.sourceRaw...))
+	} else {
+		idx.SetDoc(id, src)
+	}
 	s.markWalDoc(idx, id)
 	delete(idx.RawDocs, id)
 	idx.SetVersion(id, ver, true)
@@ -613,7 +624,7 @@ func (s *Server) runBulkUpdate(idx *model.Index, a bulkAction, id, routing, rv, 
 	if b, ok := body["detect_noop"].(bool); ok {
 		detectNoop = b
 	}
-	old, exists := idx.Docs[id]
+	old, exists := idx.DocSource(id)
 	if exists && !idx.RoutingMatches(id, routing) {
 		exists = false
 	}
@@ -651,7 +662,7 @@ func (s *Server) runBulkUpdate(idx *model.Index, a bulkAction, id, routing, rv, 
 			return bulkErrItem("update", idx.Name, id, derr), true
 		}
 		idx.AppendOrder(id)
-		idx.Docs[id] = src
+		idx.SetDoc(id, src)
 		s.markWalDoc(idx, id)
 		delete(idx.RawDocs, id)
 		idx.SetVersion(id, 1, true)
@@ -691,7 +702,7 @@ func (s *Server) runBulkUpdate(idx *model.Index, a bulkAction, id, routing, rv, 
 		}
 		ver := idx.CurrentVersion(id) + 1
 		seq := idx.AllocSeqNo()
-		delete(idx.Docs, id)
+		idx.DeleteDoc(id)
 		s.markWalDoc(idx, id)
 		delete(idx.Pending, id)
 		delete(idx.RawDocs, id)
@@ -720,7 +731,7 @@ func (s *Server) runBulkUpdate(idx *model.Index, a bulkAction, id, routing, rv, 
 	}
 	ver := idx.CurrentVersion(id) + 1
 	seq := idx.AllocSeqNo()
-	idx.Docs[id] = newDoc
+	idx.SetDoc(id, newDoc)
 	s.markWalDoc(idx, id)
 	delete(idx.RawDocs, id)
 	idx.SetVersion(id, ver, true)

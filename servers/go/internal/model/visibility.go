@@ -15,19 +15,21 @@ type DocState struct {
 	DV      DocFieldValues
 	Ignored []string
 	Raw     []byte
+	Compact []byte
 	Version int64
 	Seq     int64
 	Term    int64
 	Routing string
-	has     uint8  // which of the fields above the version has
+	has     uint16 // which of the fields above the version has
 	gen     uint64 // refresh generation it was recorded in
 }
 
 const (
-	hasDoc uint8 = 1 << iota
+	hasDoc uint16 = 1 << iota
 	hasDV
 	hasIgnored
 	hasRaw
+	hasCompact
 	hasVersion
 	hasSeq
 	hasTerm
@@ -40,7 +42,7 @@ const (
 )
 
 // swapEntry exchanges (*v, bit of *has) with the entry id of *m.
-func swapEntry[V any](m *map[string]V, id string, v *V, has *uint8, bit uint8) {
+func swapEntry[V any](m *map[string]V, id string, v *V, has *uint16, bit uint16) {
 	cur, ok := (*m)[id]
 	if *has&bit != 0 {
 		if *m == nil {
@@ -64,13 +66,14 @@ func (idx *Index) swapDoc(id string, st *DocState) {
 	swapEntry(&idx.DocValues, id, &st.DV, &st.has, hasDV)
 	swapEntry(&idx.DocIgnored, id, &st.Ignored, &st.has, hasIgnored)
 	swapEntry(&idx.RawDocs, id, &st.Raw, &st.has, hasRaw)
+	swapEntry(&idx.CompactDocs, id, &st.Compact, &st.has, hasCompact)
 	swapEntry(&idx.Versions, id, &st.Version, &st.has, hasVersion)
 	swapEntry(&idx.SeqNos, id, &st.Seq, &st.has, hasSeq)
 	swapEntry(&idx.PrimaryTerms, id, &st.Term, &st.has, hasTerm)
 	swapEntry(&idx.Routing, id, &st.Routing, &st.has, hasRouting)
 }
 
-func readEntry[V any](m map[string]V, id string, v *V, has *uint8, bit uint8) {
+func readEntry[V any](m map[string]V, id string, v *V, has *uint16, bit uint16) {
 	if x, ok := m[id]; ok {
 		*v = x
 		*has |= bit
@@ -84,6 +87,7 @@ func (idx *Index) captureDoc(id string) *DocState {
 	readEntry(idx.DocValues, id, &st.DV, &st.has, hasDV)
 	readEntry(idx.DocIgnored, id, &st.Ignored, &st.has, hasIgnored)
 	readEntry(idx.RawDocs, id, &st.Raw, &st.has, hasRaw)
+	readEntry(idx.CompactDocs, id, &st.Compact, &st.has, hasCompact)
 	readEntry(idx.Versions, id, &st.Version, &st.has, hasVersion)
 	readEntry(idx.SeqNos, id, &st.Seq, &st.has, hasSeq)
 	readEntry(idx.PrimaryTerms, id, &st.Term, &st.has, hasTerm)

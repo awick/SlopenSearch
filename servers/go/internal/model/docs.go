@@ -1,7 +1,56 @@
 package model
 
+import "slopensearch/internal/jsonv"
+
 // Document state of an index: sequence numbers, versions, routing and the
 // unrefreshed (pending) writes.
+
+// DocSource returns the parsed _source map for document id, decoding it on
+// demand from CompactDocs when Docs[id] is nil. Returns (nil, false) if id
+// does not exist in the index.
+func (idx *Index) DocSource(id string) (map[string]any, bool) {
+	doc, live := idx.Docs[id]
+	if !live {
+		return nil, false
+	}
+	if doc != nil {
+		return doc, true
+	}
+	if raw := idx.CompactDocs[id]; len(raw) > 0 {
+		var m map[string]any
+		if err := jsonv.Unmarshal(raw, &m); err == nil && m != nil {
+			return m, true
+		}
+	}
+	return map[string]any{}, true
+}
+
+// SetDoc stores a parsed _source map for id and clears any compact representation.
+func (idx *Index) SetDoc(id string, doc map[string]any) {
+	idx.Docs[id] = doc
+	if len(idx.CompactDocs) > 0 {
+		delete(idx.CompactDocs, id)
+	}
+}
+
+// SetCompactDoc stores compact JSON _source bytes for id while setting
+// Docs[id] = nil so existence checks and len(Docs) stay exact without retaining
+// the parsed map[string]any tree in memory.
+func (idx *Index) SetCompactDoc(id string, raw []byte) {
+	if idx.CompactDocs == nil {
+		idx.CompactDocs = map[string][]byte{}
+	}
+	idx.Docs[id] = nil
+	idx.CompactDocs[id] = raw
+}
+
+// DeleteDoc removes id from both Docs and CompactDocs.
+func (idx *Index) DeleteDoc(id string) {
+	delete(idx.Docs, id)
+	if len(idx.CompactDocs) > 0 {
+		delete(idx.CompactDocs, id)
+	}
+}
 
 // AllocSeqNo returns the next sequence number of the index.
 func (idx *Index) AllocSeqNo() int64 {
@@ -105,5 +154,5 @@ func (idx *Index) MarkPending(id string, doc map[string]any, existed bool) {
 			return
 		}
 	}
-	idx.Pending[id] = doc
+	idx.Pending[id] = nil
 }

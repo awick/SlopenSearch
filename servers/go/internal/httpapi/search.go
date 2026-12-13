@@ -57,7 +57,8 @@ func docValuesOutput(idx *model.Index, id, field string, spec fieldSpec, fallbac
 		base := field[:i]
 		if bdef, ok := mapping.FieldDef(idx, base); ok {
 			if bt, _ := bdef["type"].(string); bt == "join" {
-				name, parent := search.JoinParts(idx.Docs[id][base])
+				docSrc, _ := idx.DocSource(id)
+				name, parent := search.JoinParts(docSrc[base])
 				relations, _ := bdef["relations"].(map[string]any)
 				if name != "" && parent != "" && search.JoinParentRelation(relations, name) == field[i+1:] {
 					return []any{parent}, true, nil
@@ -141,7 +142,8 @@ func docValuesOutput(idx *model.Index, id, field string, spec fieldSpec, fallbac
 			return nil, false, nil
 		}
 		// fall back to _source values
-		if v, ok := mapping.FieldValue(idx.Docs[id], field); ok {
+		docSrc, _ := idx.DocSource(id)
+		if v, ok := mapping.FieldValue(docSrc, field); ok {
 			list := flattenAny(v)
 			return formatted(list), true, nil
 		}
@@ -152,7 +154,8 @@ func docValuesOutput(idx *model.Index, id, field string, spec fieldSpec, fallbac
 	}
 	res := formatted(vals)
 	if spec.format == "" || spec.format == "use_field_mapping" {
-		res = search.JavaFieldValues(idx.Docs[id], field, ftype, res, fallbackSource)
+		docSrc, _ := idx.DocSource(id)
+		res = search.JavaFieldValues(docSrc, field, ftype, res, fallbackSource)
 	}
 	if ftype == "geo_point" && spec.format == "" {
 		for i, v := range res {
@@ -1371,6 +1374,9 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 	}
 	hits := make([]any, 0, len(page))
 	for _, h := range page {
+		if h.Doc == nil {
+			h.Doc, _ = h.Idx.DocSource(h.Id)
+		}
 		hitIncludes, hitExcludes, hitOmit := srcIncludes, srcExcludes, omitSource
 		if !requestSourceExplicit {
 			mInc, mExc, mEnabled := mappingSourceSpec(h.Idx)
@@ -1675,6 +1681,11 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 	}
 	orderSearchHits(resp)
 	if scrollParam != "" {
+		for i := end; i < len(matched); i++ {
+			if matched[i].Doc == nil {
+				matched[i].Doc, _ = matched[i].Idx.DocSource(matched[i].Id)
+			}
+		}
 		ctx := &scrollContext{
 			hits: matched, pos: end, size: size, total: total, restInt: restInt,
 			omitScores: omitScores, maxScore: maxScore, shards: shardStatusObject(shards, failedShards, shardFailures),
