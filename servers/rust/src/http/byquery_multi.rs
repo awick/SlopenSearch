@@ -53,9 +53,39 @@ fn run(store: &mut Store, req: &Req, name: &str, delete: bool) -> Response {
     }
     let mut names = match resolve_targets(store, req, name) {
         Ok(v) => v,
-        Err(e) => return err_response(e),
+        Err(e) => {
+            if let Some(access) = &req.index_access {
+                let write_action = if delete {
+                    crate::http::security::DELETE
+                } else {
+                    crate::http::security::UPDATE
+                };
+                if !name.is_empty() {
+                    if !access.allowed(crate::http::security::SEARCH, name) {
+                        return err_response(access.denied(crate::http::security::SEARCH));
+                    }
+                    if !access.allowed(write_action, name) {
+                        return err_response(access.denied(write_action));
+                    }
+                }
+            }
+            return err_response(e);
+        }
     };
     names.retain(|name| !store.indices[name].closed);
+    if let Some(access) = &req.index_access {
+        let write_action = if delete {
+            crate::http::security::DELETE
+        } else {
+            crate::http::security::UPDATE
+        };
+        if let Err(e) = access.check_indices(&names) {
+            return err_response(e);
+        }
+        if let Err(e) = access.check_index_names(&names, write_action) {
+            return err_response(e);
+        }
+    }
     if names.len() == 1 {
         return finish(one(store, &names[0]));
     }

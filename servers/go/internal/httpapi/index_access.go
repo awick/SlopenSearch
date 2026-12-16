@@ -2,6 +2,8 @@ package httpapi
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"net/http"
 
 	"slopensearch/internal/apierr"
@@ -9,6 +11,10 @@ import (
 )
 
 const searchReadAction = "indices:data/read/search"
+const pitCreateAction = "indices:data/read/point_in_time/create"
+const pitDeleteAction = "indices:data/read/point_in_time/delete"
+const scrollAction = "indices:data/read/scroll"
+const scrollClearAction = "indices:data/read/scroll/clear"
 const documentReadAction = "indices:data/read/get"
 const documentIndexAction = "indices:data/write/index"
 const documentUpdateAction = "indices:data/write/update"
@@ -95,16 +101,37 @@ func (a *indexAccess) checkIndices(indices []*model.Index) *apierr.Error {
 	return nil
 }
 
+func (a *indexAccess) checkIndexNames(names []string, action string) *apierr.Error {
+	for _, name := range names {
+		if !a.allowed(action, name) {
+			return a.denied(action)
+		}
+	}
+	return nil
+}
+
 // checkLookups validates cross-index reads in the effective query, including
-// queries introduced by a search pipeline or an alias filter.
+// queries introduced by a search pipeline, alias filter, wrapper, or percolator.
 func (a *indexAccess) checkLookups(value any) *apierr.Error {
 	switch v := value.(type) {
 	case map[string]any:
-		// These query types can evaluate opaque or stored query bodies. Keep them
-		// unavailable to scoped roles until the evaluator also carries the policy.
-		for _, name := range []string{"wrapper", "percolate"} {
-			if _, ok := v[name].(map[string]any); ok {
-				return a.denied(searchReadAction)
+		if wrapper, ok := v["wrapper"].(map[string]any); ok {
+			if raw, ok := wrapper["query"].(string); ok {
+				decoded, err := base64.StdEncoding.DecodeString(raw)
+				if err != nil {
+					decoded = []byte(raw)
+				}
+				var inner map[string]any
+				if json.Unmarshal(decoded, &inner) == nil && inner != nil {
+					if err := a.checkLookups(inner); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		if perc, ok := v["percolate"].(map[string]any); ok {
+			if name, _ := perc["index"].(string); name != "" && !a.allowed(documentReadAction, name) {
+				return a.denied(documentReadAction)
 			}
 		}
 		if terms, ok := v["terms"].(map[string]any); ok {

@@ -25,6 +25,7 @@ type scrollContext struct {
 	sortWidth  int
 	sortStart  int
 	sortValues []any
+	indexNames []string
 }
 
 type scrollSource struct {
@@ -175,6 +176,7 @@ func (s *Server) handleScroll(w http.ResponseWriter, r *http.Request, rest []str
 			return
 		}
 	}
+	access := scopedIndexAccess(r)
 	s.scrollMu.Lock()
 	ctx, ok := s.scrolls[sid]
 	if !ok {
@@ -183,6 +185,13 @@ func (s *Server) handleScroll(w http.ResponseWriter, r *http.Request, rest []str
 		writeError(w, &apierr.Error{Type: "search_phase_execution_exception", Status: 404, Reason: reason,
 			RootCause: &apierr.Error{Type: "search_context_missing_exception", Reason: reason}})
 		return
+	}
+	if access != nil {
+		if err := access.checkIndexNames(ctx.indexNames, scrollAction); err != nil {
+			s.scrollMu.Unlock()
+			writeError(w, err)
+			return
+		}
 	}
 	start := ctx.pos
 	end := start + ctx.size
@@ -261,8 +270,20 @@ func (s *Server) clearScroll(w http.ResponseWriter, r *http.Request, rest []stri
 			return
 		}
 	}
+	access := scopedIndexAccess(r)
 	freed := 0
 	s.scrollMu.Lock()
+	if access != nil {
+		for _, id := range ids {
+			if ctx, ok := s.scrolls[id]; ok {
+				if err := access.checkIndexNames(ctx.indexNames, scrollClearAction); err != nil {
+					s.scrollMu.Unlock()
+					writeError(w, err)
+					return
+				}
+			}
+		}
+	}
 	for _, id := range ids {
 		if _, ok := s.scrolls[id]; ok {
 			delete(s.scrolls, id)

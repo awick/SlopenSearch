@@ -65,10 +65,22 @@ pub fn eval_doc(
     extra: &HashMap<String, Map<String, Value>>,
     query: &Map<String, Value>,
 ) -> Result<(bool, f64), ApiError> {
-    match extra.get(id) {
-        Some(vals) => QueryCtx::with_values(idx, id, doc, vals.clone()).eval(query),
-        None => QueryCtx::new(idx, id, doc).eval(query),
-    }
+    eval_doc_with_access(idx, id, doc, extra, query, None)
+}
+
+pub(crate) fn eval_doc_with_access(
+    idx: &Index,
+    id: &str,
+    doc: &Value,
+    extra: &HashMap<String, Map<String, Value>>,
+    query: &Map<String, Value>,
+    access: Option<&std::sync::Arc<crate::http::security::IndexAccess>>,
+) -> Result<(bool, f64), ApiError> {
+    let ctx = match extra.get(id) {
+        Some(vals) => QueryCtx::with_values(idx, id, doc, vals.clone()),
+        None => QueryCtx::new(idx, id, doc),
+    };
+    ctx.with_access(access.cloned()).eval(query)
 }
 
 pub(crate) fn search_phase_error(reason: &str) -> ApiError {

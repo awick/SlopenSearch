@@ -909,6 +909,7 @@ func (c *QueryCtx) joinChildContexts(childType string, inner map[string]any) ([]
 			continue
 		}
 		cc := NewQueryCtxForDoc(c.Idx, id, doc)
+		cc.CheckQuery = c.CheckQuery
 		ok, sc, err := cc.Eval(inner)
 		if err != nil {
 			return nil, nil, err
@@ -1040,6 +1041,7 @@ func (c *QueryCtx) evalHasParent(body any) (bool, float64, *apierr.Error) {
 		return false, 0, nil
 	}
 	cc := NewQueryCtxForDoc(c.Idx, parentID, doc)
+	cc.CheckQuery = c.CheckQuery
 	ok, sc, err := cc.Eval(inner)
 	if err != nil {
 		return false, 0, err
@@ -1317,6 +1319,7 @@ func collectOneJoinInnerHits(c *QueryCtx, clause string, bm map[string]any, spec
 			return
 		}
 		pctx := NewQueryCtxForDoc(c.Idx, parentID, doc)
+		pctx.CheckQuery = c.CheckQuery
 		ok, sc, err := pctx.Eval(inner)
 		if err != nil || !ok {
 			return
@@ -2412,8 +2415,18 @@ func (c *QueryCtx) evalWrapper(body any) (bool, float64, *apierr.Error) {
 		if err := json.Unmarshal(decoded, &inner); err != nil {
 			return false, 0, apierr.Parsing("failed to parse wrapper query")
 		}
+		if c.CheckQuery != nil {
+			if err := c.CheckQuery(inner); err != nil {
+				return false, 0, err
+			}
+		}
 		return c.Eval(inner)
 	case map[string]any:
+		if c.CheckQuery != nil {
+			if err := c.CheckQuery(t); err != nil {
+				return false, 0, err
+			}
+		}
 		return c.Eval(t)
 	}
 	return false, 0, apierr.Parsing("failed to parse wrapper query")
@@ -2527,6 +2540,11 @@ func (c *QueryCtx) evalPercolate(body any) (bool, float64, *apierr.Error) {
 		return false, 0, matchShardError(
 			fmt.Sprintf("expected field [%s] to be of type [percolator], but is of type [%s]", field, ftype))
 	}
+	if c.CheckQuery != nil {
+		if err := c.CheckQuery(map[string]any{"percolate": bm}); err != nil {
+			return false, 0, err
+		}
+	}
 	docs, derr := percolateInputDocs(c.Idx, bm)
 	if derr != nil {
 		return false, 0, derr
@@ -2535,10 +2553,16 @@ func (c *QueryCtx) evalPercolate(body any) (bool, float64, *apierr.Error) {
 	if !ok {
 		return false, 0, nil
 	}
+	if c.CheckQuery != nil {
+		if err := c.CheckQuery(stored); err != nil {
+			return false, 0, err
+		}
+	}
 	best := 0.0
 	found := false
 	for _, docRaw := range docs {
 		inputQC := percolateInputCtx(c.Idx, docRaw)
+		inputQC.CheckQuery = c.CheckQuery
 		matched, sc, err := inputQC.Eval(stored)
 		if err != nil {
 			return false, 0, err

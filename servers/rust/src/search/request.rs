@@ -171,9 +171,27 @@ fn terms_lookup(value: &Value) -> Option<&Map<String, Value>> {
     value.as_object().filter(|lookup| lookup.contains_key("index") && lookup.contains_key("id"))
 }
 
+fn decode_wrapper_query(raw: &str) -> Option<Value> {
+    use base64::Engine;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(raw)
+        .unwrap_or_else(|_| raw.as_bytes().to_vec());
+    serde_json::from_slice::<Value>(&decoded).ok().filter(Value::is_object)
+}
+
 fn has_terms_lookup(value: &Value) -> bool {
     match value {
         Value::Object(map) => {
+            if let Some(raw) = map
+                .get("wrapper")
+                .and_then(Value::as_object)
+                .and_then(|w| w.get("query"))
+                .and_then(Value::as_str)
+            {
+                if decode_wrapper_query(raw).is_some_and(|inner| has_terms_lookup(&inner)) {
+                    return true;
+                }
+            }
             map.get("terms").and_then(Value::as_object)
                 .is_some_and(|terms| terms.values().any(|v| terms_lookup(v).is_some()))
                 || map.values().any(has_terms_lookup)
@@ -193,6 +211,16 @@ pub(crate) fn resolve_terms_lookups(store: &Store, query: &mut Cow<'_, Value>) -
 fn resolve_terms_lookups_in_place(store: &Store, v: &mut Value) -> Result<(), ApiError> {
     match v {
         Value::Object(m) => {
+            if let Some(w) = m.get_mut("wrapper").and_then(Value::as_object_mut) {
+                if let Some(raw) = w.get("query").and_then(Value::as_str) {
+                    if let Some(mut inner) = decode_wrapper_query(raw) {
+                        if has_terms_lookup(&inner) {
+                            resolve_terms_lookups_in_place(store, &mut inner)?;
+                            w.insert("query".to_string(), inner);
+                        }
+                    }
+                }
+            }
             if let Some(terms) = m.get_mut("terms").and_then(|t| t.as_object_mut()) {
                 let keys: Vec<String> = terms.keys().cloned().collect();
                 for field in keys {

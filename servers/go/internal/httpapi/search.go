@@ -284,10 +284,6 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		return
 	}
 	access := scopedIndexAccess(r)
-	if access != nil && (body["pit"] != nil || urlQuery.Has("scroll")) {
-		writeError(w, access.denied(searchReadAction))
-		return
-	}
 	pitID := ""
 	var pitCtx *pitContext
 	if rawPit, has := body["pit"]; has && rawPit != nil {
@@ -694,6 +690,9 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		matched = append(matched, hit)
 	}
 	var plan search.QueryPlan
+	if access != nil {
+		plan.CheckQuery = access.checkLookups
+	}
 	shards := 0
 	sf := newShardFilter(r, indices)
 	typedAggs := urlQuery.Get("typed_keys") != "" && urlQuery.Get("typed_keys") != "false"
@@ -1801,10 +1800,14 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 				matched[i].Doc, _ = matched[i].Idx.DocSource(matched[i].Id)
 			}
 		}
+		indexNames := make([]string, 0, len(indices))
+		for _, idx := range indices {
+			indexNames = append(indexNames, idx.Name)
+		}
 		ctx := &scrollContext{
 			hits: matched, pos: end, size: size, total: total, restInt: restInt,
 			omitScores: omitScores, maxScore: maxScore, shards: shardStatusObject(shards, failedShards, shardFailures),
-			source: make(map[*model.Index]scrollSource, len(indices)),
+			source: make(map[*model.Index]scrollSource, len(indices)), indexNames: indexNames,
 		}
 		for _, idx := range indices {
 			src := scrollSource{includes: srcIncludes, excludes: srcExcludes, omit: omitSource}

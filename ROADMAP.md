@@ -7,15 +7,14 @@ OpenSearch 3.9.0.
 ## Security: authentication and TLS
 
 Both servers support HTTPS with optional client certificates and Basic Auth with
-scoped roles for cluster monitoring, document reads, search, document writes
-and bulk. The [single-node deployment guide](docs/single-node.md) describes
-the supported grants and offline backup and restore.
+scoped roles for cluster monitoring, document reads, search (including PIT, scroll,
+search templates, wrapper and percolate queries), document writes, by-query writes,
+and bulk, plus `authinfo` attributes, tenants and `securitytenant` header support.
+The [single-node deployment guide](docs/single-node.md) describes the supported
+grants and offline backup and restore.
 
-- Extend scoped authorization to PIT and scroll, search templates and by-query
-  writes. Pass the requesting user's permissions into wrapper and stored query
-  evaluation.
-- Expand compatibility tests against the OpenSearch Security plugin to cover
-  richer authorization and `authinfo` fields.
+- Expand compatibility tests against the OpenSearch Security plugin as needed for
+  additional admin/index-management role scopes.
 
 ## Multiple nodes
 

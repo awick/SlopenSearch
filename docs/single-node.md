@@ -59,19 +59,20 @@ during a search.
 
 | Permission | Scope |
 |---|---|
-| `search_indices` | `_search` and `_msearch`. Each concrete index resolved from the request must match a pattern. A forbidden `_msearch` item returns its own error. |
-| `write_documents` | Index, create, update and delete documents in existing indices. The concrete write index and any destination set by an ingest pipeline must match a pattern. |
+| `search_indices` | `_search`, `_msearch`, PIT create/search/delete, scroll start/continue/clear, `_search/template`, `_msearch/template` and `_render/template`. Each concrete index resolved from the request (or stored in a PIT/scroll context) must match a pattern. Wrapper and percolate queries enforce the user's lookup permissions during evaluation. A forbidden `_msearch` or `_msearch/template` item returns its own error. |
+| `write_documents` | Index, create, update and delete documents in existing indices. The concrete write index and any destination set by an ingest pipeline must match a pattern. Combined with `search_indices`, also authorizes `_delete_by_query` and `_update_by_query` on matching indices. |
 | `bulk_indices` | `_bulk` on matching indices. Each item also needs its own `write_documents` grant. A forbidden item returns its own error. |
 
 Roles can combine these permissions. For example, `{"search_indices":["logs-*"],"write_documents":["logs-ingest-*"],"bulk_indices":["logs-ingest-*"]}`
 allows log searches and ingestion into existing `logs-ingest-*` indices.
-Index creation, administrative APIs, by-query writes, PIT and scroll, search
-templates, wrapper queries and percolation require `all_access`. User and role
+Index creation and administrative APIs require `all_access`. User and role
 changes take effect at the next restart.
 
-Query `GET /_plugins/_security/authinfo` to see the authenticated user and assigned
-roles. Missing or invalid credentials return `401` with the Basic Auth challenge.
-An authenticated request outside the user's grants returns `403 security_exception`.
+Query `GET /_plugins/_security/authinfo` to see the authenticated user,
+assigned roles, `backend_roles`, `custom_attribute_names`, `tenants`, and
+`user_requested_tenant` (from the `securitytenant` header). Missing or invalid
+credentials return `401` with the Basic Auth challenge. An authenticated
+request outside the user's grants returns `403 security_exception`.
 
 ## Offline backup and restore
 

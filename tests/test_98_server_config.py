@@ -109,10 +109,10 @@ def test_incomplete_tls_config_refuses_to_start(tmp_path):
     assert not data.exists()
 
 
-def auth_user(password, roles):
+def auth_user(password, roles, **extra):
     salt = os.urandom(16)
     digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 600_000)
-    return {"salt": salt.hex(), "hash": digest.hex(), "roles": roles}
+    return {"salt": salt.hex(), "hash": digest.hex(), "roles": roles, **extra}
 
 def test_basic_auth_authorizes_cluster_and_document_reads(tmp_path, certificates):
     auth_file = tmp_path / "users.json"
@@ -148,6 +148,137 @@ def test_basic_auth_authorizes_cluster_and_document_reads(tmp_path, certificates
             r = client.get("/_plugins/_security/authinfo", auth=support)
             assert r.status_code == 200, r.text
             assert (r.json()["user_name"], r.json()["roles"]) == ("support", ["support"])
+
+
+def test_scoped_pit_scroll_templates_wrapper_percolate_and_by_query(tmp_path, certificates):
+    import base64
+
+    auth_file = tmp_path / "users.json"
+    auth_file.write_text(json.dumps({
+        "roles": {
+            "analyst": {"search_indices": ["logs-allowed", "perc-allowed"], "read_documents": ["lookup-visible"]},
+            "writer_only": {"write_documents": ["logs-allowed"]},
+            "editor": {"search_indices": ["logs-allowed"], "write_documents": ["logs-allowed"],
+                       "read_documents": ["lookup-visible"]},
+        },
+        "users": {
+            "admin": auth_user("admin password", ["all_access"]),
+            "analyst": auth_user("analyst password", ["analyst"], backend_roles=["team-a"],
+                                 attributes={"dept": "eng", "level": "3"}, tenants={"global_tenant": True}),
+            "writer_only": auth_user("writer password", ["writer_only"]),
+            "editor": auth_user("editor password", ["editor"]),
+        },
+    }))
+    ctx = ssl.create_default_context(cafile=str(certificates / "ca.pem"))
+    admin = ("admin", "admin password")
+    analyst = ("analyst", "analyst password")
+    writer_only = ("writer_only", "writer password")
+    editor = ("editor", "editor password")
+    with server(tmp_path / "data", SLOP_AUTH_FILE=str(auth_file),
+                SLOP_TLS_CERT_FILE=str(certificates / "server.pem"),
+                SLOP_TLS_KEY_FILE=str(certificates / "server.key")) as port, httpx.Client(
+        base_url=f"https://127.0.0.1:{port}", verify=ctx, trust_env=False
+    ) as client:
+        # Richer authinfo fields
+        r = client.get("/_plugins/_security/authinfo", auth=analyst, headers={"securitytenant": "global_tenant"})
+        assert r.status_code == 200, r.text
+        info = r.json()
+        assert info["user_name"] == "analyst"
+        assert info["backend_roles"] == ["team-a"]
+        assert info["custom_attribute_names"] == ["dept", "level"]
+        assert info["tenants"] == {"global_tenant": True}
+        assert info["user_requested_tenant"] == "global_tenant"
+        assert "requestedTenant=global_tenant" in info["user"]
+
+        for name in ("logs-allowed", "logs-private"):
+            assert client.put(f"/{name}", auth=admin, json={"mappings": {"properties": {"tag": {"type": "keyword"}}}}).status_code == 200
+            for i in ("1", "2"):
+                assert client.put(f"/{name}/_doc/{i}?refresh=true", auth=admin, json={"tag": "red"}).status_code == 201
+        for name in ("lookup-visible", "lookup-private"):
+            assert client.put(f"/{name}/_doc/1?refresh=true", auth=admin, json={"tags": ["red"]}).status_code == 201
+
+        # PIT: create, search, delete on allowed; denied on private
+        r = client.post("/logs-allowed/_search/point_in_time?keep_alive=1m", auth=analyst)
+        assert r.status_code == 200, r.text
+        allowed_pit = r.json()["pit_id"]
+        assert client.post("/logs-private/_search/point_in_time?keep_alive=1m", auth=analyst).status_code == 403
+        r = client.post("/_search", auth=analyst, json={"pit": {"id": allowed_pit, "keep_alive": "1m"}})
+        assert r.status_code == 200 and len(r.json()["hits"]["hits"]) == 2, r.text
+        assert client.request("DELETE", "/_search/point_in_time", auth=analyst, json={"pit_id": [allowed_pit]}).status_code == 200
+
+        private_pit = client.post("/logs-private/_search/point_in_time?keep_alive=1m", auth=admin).json()["pit_id"]
+        assert client.post("/_search", auth=analyst, json={"pit": {"id": private_pit}}).status_code == 403
+        assert client.request("DELETE", "/_search/point_in_time", auth=analyst, json={"pit_id": [private_pit]}).status_code == 403
+
+        # Scroll: start, continue, clear on allowed; denied on private scroll
+        r = client.post("/logs-allowed/_search?scroll=1m", auth=analyst, json={"size": 1})
+        assert r.status_code == 200, r.text
+        allowed_scroll = r.json()["_scroll_id"]
+        r = client.post("/_search/scroll", auth=analyst, json={"scroll": "1m", "scroll_id": allowed_scroll})
+        assert r.status_code == 200 and len(r.json()["hits"]["hits"]) == 1, r.text
+        assert client.request("DELETE", "/_search/scroll", auth=analyst, json={"scroll_id": [allowed_scroll]}).status_code == 200
+
+        private_scroll = client.post("/logs-private/_search?scroll=1m", auth=admin, json={"size": 1}).json()["_scroll_id"]
+        assert client.post("/_search/scroll", auth=analyst, json={"scroll": "1m", "scroll_id": private_scroll}).status_code == 403
+        assert client.request("DELETE", "/_search/scroll", auth=analyst, json={"scroll_id": [private_scroll]}).status_code == 403
+
+        # Search templates and msearch/template
+        r = client.post("/logs-allowed/_search/template", auth=analyst, json={
+            "source": '{"query":{"term":{"tag":"{{t}}"}}}', "params": {"t": "red"},
+        })
+        assert r.status_code == 200 and len(r.json()["hits"]["hits"]) == 2, r.text
+        assert client.post("/logs-private/_search/template", auth=analyst, json={
+            "source": '{"query":{"match_all":{}}}',
+        }).status_code == 403
+        r = client.post("/_msearch/template", auth=analyst, headers={"Content-Type": "application/x-ndjson"}, content=(
+            '{"index":"logs-allowed"}\n{"source":"{\\"query\\":{\\"match_all\\":{}}}"}\n'
+            '{"index":"logs-private"}\n{"source":"{\\"query\\":{\\"match_all\\":{}}}"}\n'
+        ))
+        assert r.status_code == 200, r.text
+        first, second = r.json()["responses"]
+        assert first["status"] == 200 and second["status"] == 403
+
+        # Wrapper query: allowed vs private lookup
+        ok_wrapped = base64.b64encode(json.dumps({"terms": {"tag": {"index": "lookup-visible", "id": "1", "path": "tags"}}}).encode()).decode()
+        bad_wrapped = base64.b64encode(json.dumps({"terms": {"tag": {"index": "lookup-private", "id": "1", "path": "tags"}}}).encode()).decode()
+        r = client.post("/logs-allowed/_search", auth=analyst, json={"query": {"wrapper": {"query": ok_wrapped}}})
+        assert r.status_code == 200 and len(r.json()["hits"]["hits"]) == 2, r.text
+        assert client.post("/logs-allowed/_search", auth=analyst, json={"query": {"wrapper": {"query": bad_wrapped}}}).status_code == 403
+
+        # Percolate: allowed stored query vs stored query with private lookup
+        assert client.put("/perc-allowed", auth=admin, json={"mappings": {"properties": {
+            "query": {"type": "percolator"}, "tag": {"type": "keyword"},
+        }}}).status_code == 200
+        assert client.put("/perc-allowed/_doc/ok?refresh=true", auth=admin, json={
+            "query": {"term": {"tag": "red"}},
+        }).status_code == 201
+        r = client.post("/perc-allowed/_search", auth=analyst, json={
+            "query": {"percolate": {"field": "query", "document": {"tag": "red"}}},
+        })
+        assert r.status_code == 200 and len(r.json()["hits"]["hits"]) == 1, r.text
+        assert client.post("/perc-allowed/_search", auth=analyst, json={
+            "query": {"percolate": {"field": "query", "index": "lookup-private", "id": "1"}},
+        }).status_code == 403
+        assert client.put("/perc-allowed/_doc/bad?refresh=true", auth=admin, json={
+            "query": {"terms": {"tag": {"index": "lookup-private", "id": "1", "path": "tags"}}},
+        }).status_code == 201
+        assert client.post("/perc-allowed/_search", auth=analyst, json={
+            "query": {"percolate": {"field": "query", "document": {"tag": "red"}}},
+        }).status_code == 403
+
+        # By-query writes: require both search_indices and write_documents
+        assert client.post("/logs-allowed/_update_by_query", auth=analyst, json={"query": {"match_all": {}}}).status_code == 403
+        assert client.post("/logs-allowed/_update_by_query", auth=writer_only, json={"query": {"match_all": {}}}).status_code == 403
+        assert client.post("/logs-private/_update_by_query", auth=editor, json={"query": {"match_all": {}}}).status_code == 403
+        assert client.post("/logs-allowed/_delete_by_query", auth=editor, json={
+            "query": {"terms": {"tag": {"index": "lookup-private", "id": "1", "path": "tags"}}},
+        }).status_code == 403
+        r = client.post("/logs-allowed/_update_by_query?refresh=true", auth=editor, json={
+            "query": {"term": {"tag": "red"}}, "script": {"source": "ctx._source.tag = 'blue'"},
+        })
+        assert r.status_code == 200 and r.json()["updated"] == 2, r.text
+        r = client.post("/logs-allowed/_delete_by_query?refresh=true", auth=editor, json={"query": {"term": {"tag": "blue"}}})
+        assert r.status_code == 200 and r.json()["deleted"] == 2, r.text
 
 
 def test_search_grants_check_concrete_indices_and_lookup_documents(tmp_path, certificates):

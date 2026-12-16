@@ -28,6 +28,7 @@ type QueryPlan struct {
 	fieldInfos   map[fieldInfoKey]cachedFieldInfo
 	plLookup     *reusableDocLookup
 	docCtx       QueryCtx
+	CheckQuery   func(any) *apierr.Error
 }
 
 func (p *QueryPlan) docLookupFor(qc *QueryCtx) *painless.DocMap {
@@ -168,6 +169,7 @@ func (p *QueryPlan) ForDocOrdinal(idx *model.Index, id string, doc map[string]an
 		Doc:        doc,
 		plan:       p,
 		docOrdinal: ordinal,
+		CheckQuery: p.CheckQuery,
 	}
 	return &p.docCtx
 }

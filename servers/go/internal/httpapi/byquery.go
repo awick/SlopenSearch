@@ -68,10 +68,34 @@ func (s *Server) runByQuery(w http.ResponseWriter, r *http.Request, name string,
 		writeError(w, rerr)
 		return
 	}
+	access := scopedIndexAccess(r)
+	writeAction := documentUpdateAction
+	if isDelete {
+		writeAction = documentDeleteAction
+	}
 	targets, apiErr := s.byQueryTargets(r, name)
 	if apiErr != nil {
+		if access != nil && name != "" {
+			if !access.allowed(searchReadAction, name) {
+				apiErr = access.denied(searchReadAction)
+			} else if !access.allowed(writeAction, name) {
+				apiErr = access.denied(writeAction)
+			}
+		}
 		writeError(w, apiErr)
 		return
+	}
+	if access != nil {
+		for _, idx := range targets {
+			if !access.allowed(searchReadAction, idx.Name) {
+				writeError(w, access.denied(searchReadAction))
+				return
+			}
+			if !access.allowed(writeAction, idx.Name) {
+				writeError(w, access.denied(writeAction))
+				return
+			}
+		}
 	}
 	body, apiErr := readJSON(r)
 	if apiErr != nil {
@@ -95,6 +119,14 @@ func (s *Server) runByQuery(w http.ResponseWriter, r *http.Request, name string,
 	if !ok {
 		writeError(w, apierr.Parsing("[query] malformed"))
 		return
+	}
+	var checkQuery func(any) *apierr.Error
+	if access != nil {
+		if err := access.checkLookups(qmap); err != nil {
+			writeError(w, err)
+			return
+		}
+		checkQuery = access.checkLookups
 	}
 	maxDocs := int64(-1)
 	if v, ok := body["max_docs"]; ok {
@@ -141,7 +173,7 @@ func (s *Server) runByQuery(w http.ResponseWriter, r *http.Request, name string,
 				break
 			}
 		}
-		hits, qerr := byQueryHits(idx, qmap, left)
+		hits, qerr := byQueryHits(idx, qmap, left, checkQuery)
 		if qerr != nil {
 			writeError(w, qerr)
 			return
@@ -205,6 +237,10 @@ func (s *Server) runByQuery(w http.ResponseWriter, r *http.Request, name string,
 				newDoc = res.source
 			}
 			if op == "delete" {
+				if access != nil && !access.allowed(documentDeleteAction, idx.Name) {
+					writeError(w, access.denied(documentDeleteAction))
+					return
+				}
 				idx.NoteWrite(id)
 				base := idx.CurrentVersion(id)
 				seq := idx.AllocSeqNo()
@@ -368,7 +404,7 @@ type byQueryHit struct {
 
 // byQueryHits runs the search of a by-query operation: it reads the last
 // refreshed versions of the documents.
-func byQueryHits(idx *model.Index, query map[string]any, maxDocs int64) ([]byQueryHit, *apierr.Error) {
+func byQueryHits(idx *model.Index, query map[string]any, maxDocs int64, checkQuery func(any) *apierr.Error) ([]byQueryHit, *apierr.Error) {
 	view := idx.EnterSearchView()
 	defer view.Leave()
 	var hits []byQueryHit
@@ -384,6 +420,7 @@ func byQueryHits(idx *model.Index, query map[string]any, maxDocs int64) ([]byQue
 			continue
 		}
 		qc := search.NewQueryCtxForDoc(idx, id, doc)
+		qc.CheckQuery = checkQuery
 		match, _, qerr := qc.Eval(query)
 		if qerr != nil {
 			return nil, qerr

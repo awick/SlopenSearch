@@ -122,7 +122,7 @@ func (s *Server) executeSearchRaw(r *http.Request, name string, searchBody map[s
 	if name == "" {
 		target = "/_search"
 	}
-	req := httptest.NewRequest(http.MethodPost, target+"?"+r.URL.RawQuery, bytes.NewReader(bodyBytes))
+	req := httptest.NewRequest(http.MethodPost, target+"?"+r.URL.RawQuery, bytes.NewReader(bodyBytes)).WithContext(r.Context())
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	s.handleSearch(rec, req, name)

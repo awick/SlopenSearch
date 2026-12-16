@@ -38,6 +38,10 @@ struct UserFile {
     roles: Vec<String>,
     #[serde(default)]
     backend_roles: Vec<String>,
+    #[serde(default)]
+    attributes: HashMap<String, String>,
+    #[serde(default)]
+    tenants: HashMap<String, bool>,
 }
 
 struct User {
@@ -45,6 +49,8 @@ struct User {
     key: [u8; 32],
     roles: Vec<String>,
     backend_roles: Vec<String>,
+    attributes: HashMap<String, String>,
+    tenants: HashMap<String, bool>,
 }
 
 #[derive(Deserialize)]
@@ -63,10 +69,19 @@ pub(crate) struct Security {
 
 pub(super) const SEARCH: &str = "indices:data/read/search";
 const MSEARCH: &str = "indices:data/read/msearch";
+const SEARCH_TEMPLATE: &str = "indices:data/read/search/template";
+const MSEARCH_TEMPLATE: &str = "indices:data/read/msearch/template";
+const RENDER_TEMPLATE: &str = "indices:data/read/search/template/render";
+pub(super) const PIT_CREATE: &str = "indices:data/read/point_in_time/create";
+pub(super) const PIT_DELETE: &str = "indices:data/read/point_in_time/delete";
+pub(super) const SCROLL: &str = "indices:data/read/scroll";
+pub(super) const SCROLL_CLEAR: &str = "indices:data/read/scroll/clear";
 const GET: &str = "indices:data/read/get";
 pub(super) const INDEX: &str = "indices:data/write/index";
 pub(super) const UPDATE: &str = "indices:data/write/update";
 pub(super) const DELETE: &str = "indices:data/write/delete";
+const DELETE_BY_QUERY: &str = "indices:data/write/delete/byquery";
+const UPDATE_BY_QUERY: &str = "indices:data/write/update/byquery";
 const BULK: &str = "indices:data/write/bulk";
 
 pub(super) fn bulk_action(op: &str) -> &str {
@@ -77,7 +92,7 @@ pub(super) fn bulk_action(op: &str) -> &str {
     }
 }
 
-pub(super) struct IndexAccess {
+pub(crate) struct IndexAccess {
     config: Arc<Security>,
     user: String,
     description: String,
@@ -93,8 +108,12 @@ impl IndexAccess {
     }
 
     pub(super) fn check_indices(&self, names: &[String]) -> Result<(), ApiError> {
-        if names.iter().any(|name| !self.allowed(SEARCH, name)) {
-            return Err(self.denied(SEARCH));
+        self.check_index_names(names, SEARCH)
+    }
+
+    pub(super) fn check_index_names(&self, names: &[String], action: &str) -> Result<(), ApiError> {
+        if names.iter().any(|name| !self.allowed(action, name)) {
+            return Err(self.denied(action));
         }
         Ok(())
     }
@@ -117,12 +136,34 @@ impl IndexAccess {
         Err(self.denied("indices:admin/create"))
     }
 
-    pub(super) fn check_lookups(&self, value: &Value) -> Result<(), ApiError> {
+    pub(crate) fn check_lookups(&self, value: &Value) -> Result<(), ApiError> {
         match value {
             Value::Object(object) => {
-                // These evaluators can load opaque or stored query bodies.
-                if ["wrapper", "percolate"].iter().any(|key| object.get(*key).is_some_and(Value::is_object)) {
-                    return Err(self.denied(SEARCH));
+                if let Some(raw) = object
+                    .get("wrapper")
+                    .and_then(Value::as_object)
+                    .and_then(|w| w.get("query"))
+                    .and_then(Value::as_str)
+                {
+                    let decoded = STANDARD
+                        .decode(raw)
+                        .unwrap_or_else(|_| raw.as_bytes().to_vec());
+                    if let Ok(inner) = serde_json::from_slice::<Value>(&decoded) {
+                        if inner.is_object() {
+                            self.check_lookups(&inner)?;
+                        }
+                    }
+                }
+                if let Some(index) = object
+                    .get("percolate")
+                    .and_then(Value::as_object)
+                    .and_then(|p| p.get("index"))
+                    .and_then(Value::as_str)
+                    .filter(|index| !index.is_empty())
+                {
+                    if !self.allowed(GET, index) {
+                        return Err(self.denied(GET));
+                    }
                 }
                 let lookups = object.get("terms").and_then(Value::as_object)
                     .into_iter().flat_map(|terms| terms.values())
@@ -211,6 +252,8 @@ impl Security {
                     key,
                     roles: user.roles,
                     backend_roles: user.backend_roles,
+                    attributes: user.attributes,
+                    tenants: user.tenants,
                 },
             );
         }
@@ -254,19 +297,28 @@ impl Security {
             Err(()) => return Some(StatusCode::TOO_MANY_REQUESTS.into_response()),
         };
         let user = &self.users[&name];
+        let requested_tenant = request
+            .headers()
+            .get("securitytenant")
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
+        let tenant_label = requested_tenant.as_deref().unwrap_or("null");
         let description = format!(
-            "User [name={name}, backend_roles=[{}], requestedTenant=null]",
+            "User [name={name}, backend_roles=[{}], requestedTenant={tenant_label}]",
             user.backend_roles.join(", ")
         );
         let path = request.uri().path();
         let method = request.method().as_str();
         if path == "/_plugins/_security/authinfo" && matches!(method, "GET" | "POST") {
+            let mut attr_names: Vec<&str> = user.attributes.keys().map(String::as_str).collect();
+            attr_names.sort_unstable();
             return Some(json_response(
                 200,
                 json!({
-                    "user": description, "user_name": name, "user_requested_tenant": null,
+                    "user": description, "user_name": name, "user_requested_tenant": requested_tenant,
                     "remote_address": peer.address.to_string(), "backend_roles": user.backend_roles, "roles": user.roles,
-                    "custom_attribute_names": [], "tenants": {}, "principal": null,
+                    "custom_attribute_names": attr_names, "tenants": user.tenants, "principal": null,
                     "peer_certificates": peer.certificates.to_string(), "sso_logout_url": null
                 }),
             ));
@@ -295,6 +347,15 @@ impl Security {
     }
 
     fn allowed(&self, user: &User, action: &str, index: &str) -> bool {
+        match action {
+            DELETE_BY_QUERY => {
+                return self.allowed(user, SEARCH, index) && self.allowed(user, DELETE, index);
+            }
+            UPDATE_BY_QUERY => {
+                return self.allowed(user, SEARCH, index) && self.allowed(user, UPDATE, index);
+            }
+            _ => {}
+        }
         user.roles.iter().any(|role| {
             if role == "all_access" {
                 return true;
@@ -305,7 +366,8 @@ impl Security {
             }
             let patterns = match action {
                 GET => &role.read_documents,
-                SEARCH | MSEARCH => &role.search_indices,
+                SEARCH | MSEARCH | SEARCH_TEMPLATE | MSEARCH_TEMPLATE | RENDER_TEMPLATE
+                | PIT_CREATE | PIT_DELETE | SCROLL | SCROLL_CLEAR => &role.search_indices,
                 INDEX | UPDATE | DELETE => &role.write_documents,
                 BULK => &role.bulk_indices,
                 _ => return false,
@@ -361,12 +423,23 @@ fn security_action<'a>(method: &str, path: &'a str) -> (&'static str, &'a str) {
         ["_msearch"] if matches!(method, "GET" | "POST") => return (MSEARCH, ""),
         [i, "_search"] if (indexed(i) || *i == "_all") && matches!(method, "GET" | "POST") => return (SEARCH, ""),
         [i, "_msearch"] if (indexed(i) || *i == "_all") && matches!(method, "GET" | "POST") => return (MSEARCH, ""),
+        ["_search", "template"] if matches!(method, "GET" | "POST") => return (SEARCH_TEMPLATE, ""),
+        [i, "_search", "template"] if (indexed(i) || *i == "_all") && matches!(method, "GET" | "POST") => return (SEARCH_TEMPLATE, ""),
+        ["_msearch", "template"] if matches!(method, "GET" | "POST") => return (MSEARCH_TEMPLATE, ""),
+        [i, "_msearch", "template"] if (indexed(i) || *i == "_all") && matches!(method, "GET" | "POST") => return (MSEARCH_TEMPLATE, ""),
+        ["_render", "template"] | ["_render", "template", _] if matches!(method, "GET" | "POST") => return (RENDER_TEMPLATE, ""),
+        [i, "_search", "point_in_time"] if (indexed(i) || *i == "_all") && method == "POST" => return (PIT_CREATE, ""),
+        ["_search", "point_in_time"] if method == "DELETE" => return (PIT_DELETE, ""),
+        ["_search", "scroll"] | ["_search", "scroll", _] if matches!(method, "GET" | "POST") => return (SCROLL, ""),
+        ["_search", "scroll"] | ["_search", "scroll", _] if method == "DELETE" => return (SCROLL_CLEAR, ""),
         ["_bulk"] if matches!(method, "POST" | "PUT") => return (BULK, ""),
         [i, "_bulk"] if indexed(i) && matches!(method, "POST" | "PUT") => return (BULK, ""),
         [i, "_doc"] if indexed(i) && method == "POST" => return (INDEX, ""),
         [i, "_doc" | "_create", _] if indexed(i) && matches!(method, "POST" | "PUT") => return (INDEX, ""),
         [i, "_update", _] if indexed(i) && method == "POST" => return (UPDATE, ""),
         [i, "_doc", _] if indexed(i) && method == "DELETE" => return (DELETE, ""),
+        [i, "_delete_by_query"] if indexed(i) && method == "POST" => return (DELETE_BY_QUERY, ""),
+        [i, "_update_by_query"] if indexed(i) && method == "POST" => return (UPDATE_BY_QUERY, ""),
         _ => {}
     }
     if !matches!(method, "GET" | "HEAD") {

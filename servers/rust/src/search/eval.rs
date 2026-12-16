@@ -31,6 +31,7 @@ pub struct QueryCtx<'a> {
     pub vals: Option<Map<String, Value>>,
     pub scope_path: Option<String>,
     pub scope_obj: Option<Value>,
+    pub check_query: Option<Arc<crate::http::security::IndexAccess>>,
 }
 
 impl<'a> QueryCtx<'a> {
@@ -42,6 +43,7 @@ impl<'a> QueryCtx<'a> {
             vals: None,
             scope_path: None,
             scope_obj: None,
+            check_query: None,
         }
     }
 
@@ -58,7 +60,13 @@ impl<'a> QueryCtx<'a> {
             vals: Some(vals),
             scope_path: None,
             scope_obj: None,
+            check_query: None,
         }
+    }
+
+    pub fn with_access(mut self, access: Option<Arc<crate::http::security::IndexAccess>>) -> Self {
+        self.check_query = access;
+        self
     }
 
     fn raw_values(&self) -> Option<&Map<String, Value>> {

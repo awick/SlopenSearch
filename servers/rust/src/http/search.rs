@@ -10,7 +10,7 @@ use crate::errors::{err_response, json_response};
 use crate::search::eval::{wildcard_regex, QueryCtx};
 use crate::mapping::mapping_field_def;
 use crate::http::shared;
-use crate::http::security::SEARCH;
+use crate::http::security::{PIT_CREATE, PIT_DELETE, SCROLL, SCROLL_CLEAR, SEARCH};
 use crate::errors::ApiError;
 use crate::jsonv::{field_value, to_f64};
 use crate::model::{Index, PitState, ScrollState, Store, now_millis};
@@ -51,9 +51,6 @@ pub fn run_search(
     if let Some(access) = &req.index_access {
         access.check_indices(names)?;
         access.check_lookups(body)?;
-        if body.get("pit").is_some() || req.param("scroll").is_some() {
-            return Err(access.denied(SEARCH));
-        }
         for name in names {
             if let Some(filter) = search_alias_filter(&store.indices[name], url_name) {
                 access.check_lookups(&filter)?;
@@ -567,7 +564,7 @@ pub fn run_search(
             let (ok, score) = match direct {
                 Some(r) if !verify => r,
                 _ => {
-                    let r = eval_doc(idx, id, doc, &extra, qm)?;
+                    let r = eval_doc_with_access(idx, id, doc, &extra, qm, req.index_access.as_ref())?;
                     if verify && candidate {
                         if let Some(d) = direct {
                             if d != r && (d.0 || r.0) {
@@ -677,7 +674,7 @@ pub fn run_search(
             let idx = &store.indices[h.idx_name];
             let extra = precompute_doc_values(idx);
             let pm = pf.as_object().cloned().unwrap_or_default();
-            let (ok, _) = eval_doc(idx, &h.id, &h.doc, &extra, &pm)?;
+            let (ok, _) = eval_doc_with_access(idx, &h.id, &h.doc, &extra, &pm, req.index_access.as_ref())?;
             if ok {
                 walk_named_queries(&mut h.named, idx, &h.id, &h.doc, &extra, pf)?;
                 kept.push(h);
@@ -2108,8 +2105,20 @@ pub fn handle_pit_create(store: &mut Store, req: &Req, name: &str) -> Response {
     );
     let names = match shared::resolve_spec2(store, name, &o) {
         Ok(n) => n,
-        Err(e) => return err_response(e),
+        Err(e) => {
+            if let Some(access) = &req.index_access {
+                if !name.is_empty() && !access.allowed(SEARCH, name) {
+                    return err_response(access.denied(PIT_CREATE));
+                }
+            }
+            return err_response(e);
+        }
     };
+    if let Some(access) = &req.index_access {
+        if let Err(e) = access.check_index_names(&names, PIT_CREATE) {
+            return err_response(e);
+        }
+    }
     let mut indices = HashMap::new();
     let mut shards = 0i64;
     for n in &names {
@@ -2168,6 +2177,16 @@ pub fn handle_pit_route(store: &mut Store, req: &Req, rest: &[String]) -> Respon
         for id in &ids {
             if !pit_id_ok(id) {
                 return err_response(pit_invalid_id(id));
+            }
+        }
+        if let Some(access) = &req.index_access {
+            for id in &ids {
+                if let Some(p) = store.pits.get(id) {
+                    let pit_names: Vec<String> = p.indices.keys().cloned().collect();
+                    if let Err(e) = access.check_index_names(&pit_names, PIT_DELETE) {
+                        return err_response(e);
+                    }
+                }
             }
         }
         let pits: Vec<Value> = ids
@@ -2544,6 +2563,15 @@ pub fn handle_scroll(store: &mut Store, req: &Req, rest: &[String]) -> Response 
                 return err_response(e);
             }
         }
+        if let Some(access) = &req.index_access {
+            for id in &ids {
+                if let Some(state) = store.scrolls.get(id) {
+                    if let Err(e) = access.check_index_names(&state.names, SCROLL_CLEAR) {
+                        return err_response(e);
+                    }
+                }
+            }
+        }
         let mut freed = 0;
         for id in &ids {
             if store.scrolls.remove(id).is_some() {
@@ -2591,6 +2619,13 @@ pub fn handle_scroll(store: &mut Store, req: &Req, rest: &[String]) -> Response 
             &format!("Keep alive for request ({}) is too large. It must be less than (1d).", keep),
             400,
         ));
+    }
+    if let Some(access) = &req.index_access {
+        if let Some(state) = store.scrolls.get(&id) {
+            if let Err(e) = access.check_index_names(&state.names, SCROLL) {
+                return err_response(e);
+            }
+        }
     }
     let Some(mut state) = store.scrolls.remove(&id) else {
         return err_response(scroll_not_found(&id));
@@ -2897,11 +2932,6 @@ fn handle_search_in(st: &mut StoreRef, req: &Req, name: &str) -> Response {
             return err_response(e);
         }
     };
-    if let Some(access) = &req.index_access {
-        if let Err(e) = access.check_indices(&names) {
-            return err_response(e);
-        }
-    }
     let raw = String::from_utf8_lossy(&req.body);
     if raw.trim().is_empty()
         && req.param("source").is_some()
@@ -3035,15 +3065,17 @@ fn handle_search_in(st: &mut StoreRef, req: &Req, name: &str) -> Response {
         }
     }
     if body.contains_key("pit") {
-        if let Some(access) = &req.index_access {
-            return err_response(access.denied(SEARCH));
-        }
         if !name.is_empty() {
             return err_response(ApiError::validation(
                 "Validation Failed: 1: [indices] cannot be used with point in time;",
             ));
         }
         return handle_pit_search(st.get_mut(), req, Value::Object(body));
+    }
+    if let Some(access) = &req.index_access {
+        if let Err(e) = access.check_indices(&names) {
+            return err_response(e);
+        }
     }
     if body
         .get("sort")

@@ -482,7 +482,8 @@ impl<'a> QueryCtx<'a> {
             }
             let mut vals = Map::new();
             flatten_scope(&path, &child, &mut vals);
-            let mut cc = QueryCtx::with_values(self.idx, &self.id, self.doc, vals);
+            let mut cc = QueryCtx::with_values(self.idx, &self.id, self.doc, vals)
+                .with_access(self.check_query.clone());
             cc.scope_path = Some(path.clone());
             cc.scope_obj = Some(child);
             let (ok, sc) = cc.eval(inner)?;
@@ -598,7 +599,7 @@ impl<'a> QueryCtx<'a> {
             if !child_type.is_empty() && name != child_type {
                 continue;
             }
-            let cc = QueryCtx::new(self.idx, id, doc);
+            let cc = QueryCtx::new(self.idx, id, doc).with_access(self.check_query.clone());
             let (ok, sc) = cc.eval(inner)?;
             if ok {
                 count += 1;
@@ -716,7 +717,7 @@ impl<'a> QueryCtx<'a> {
         if !parent_type.is_empty() && name != parent_type {
             return Ok((false, 0.0));
         }
-        let cc = QueryCtx::new(self.idx, &parent_id, doc);
+        let cc = QueryCtx::new(self.idx, &parent_id, doc).with_access(self.check_query.clone());
         let (ok, sc) = cc.eval(inner)?;
         if ok {
             let score = if bm.get("score").and_then(|s| s.as_bool()).unwrap_or(false) {
@@ -1238,9 +1239,17 @@ impl<'a> QueryCtx<'a> {
                     Ok(i) => i,
                     Err(_) => return Err(err_parsing("failed to parse wrapper query")),
                 };
+                if let Some(access) = &self.check_query {
+                    access.check_lookups(&Value::Object(inner.clone()))?;
+                }
                 self.eval(&inner)
             }
-            Value::Object(m) => self.eval(m),
+            Value::Object(m) => {
+                if let Some(access) = &self.check_query {
+                    access.check_lookups(&Value::Object(m.clone()))?;
+                }
+                self.eval(m)
+            }
             _ => Err(err_parsing("failed to parse wrapper query")),
         }
     }
@@ -1305,6 +1314,9 @@ impl<'a> QueryCtx<'a> {
                 ),
             ));
         }
+        if let Some(access) = &self.check_query {
+            access.check_lookups(&json!({"percolate": bm}))?;
+        }
         let stored = match self.doc.as_object().and_then(|d| d.get(&field)) {
             Some(s) => s,
             None => return Ok((false, 0.0)),
@@ -1313,6 +1325,9 @@ impl<'a> QueryCtx<'a> {
             Some(q) => q,
             None => return Ok((false, 0.0)),
         };
+        if let Some(access) = &self.check_query {
+            access.check_lookups(stored)?;
+        }
         let inputs = match percolate_inputs(self.idx, bm)? {
             Some(v) => v,
             None => return Ok((false, 0.0)),
@@ -1324,9 +1339,13 @@ impl<'a> QueryCtx<'a> {
                 Err(_) => continue,
             };
             let input_qc =
-                QueryCtx::with_values(self.idx, "_percolate", &input_obj, btree_to_map(vals));
-            if let Ok((true, sc)) = input_qc.eval(qm) {
-                return Ok((true, sc));
+                QueryCtx::with_values(self.idx, "_percolate", &input_obj, btree_to_map(vals))
+                    .with_access(self.check_query.clone());
+            match input_qc.eval(qm) {
+                Ok((true, sc)) => return Ok((true, sc)),
+                Ok((false, _)) => {}
+                Err(e) if e.status == 403 => return Err(e),
+                Err(_) => {}
             }
         }
         Ok((false, 0.0))

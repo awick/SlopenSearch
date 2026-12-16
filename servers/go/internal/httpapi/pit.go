@@ -38,11 +38,21 @@ func (s *Server) openPit(w http.ResponseWriter, r *http.Request, name string) {
 		writeError(w, &apierr.Error{Type: "illegal_argument_exception", Status: 400, Reason: reason})
 		return
 	}
+	access := scopedIndexAccess(r)
 	unlock := s.lockSearchView()
 	idx, ok := s.Indices[name]
 	if !ok {
 		unlock()
+		if access != nil && !access.allowed(searchReadAction, name) {
+			writeError(w, access.denied(pitCreateAction))
+			return
+		}
 		writeError(w, apierr.IndexNotFound(name))
+		return
+	}
+	if access != nil && !access.allowed(searchReadAction, idx.Name) {
+		unlock()
+		writeError(w, access.denied(pitCreateAction))
 		return
 	}
 	hits := make([]search.MultiHit, 0, len(idx.Order))
@@ -126,8 +136,18 @@ func (s *Server) handlePitRoute(w http.ResponseWriter, r *http.Request, rest []s
 				return
 			}
 		}
+		access := scopedIndexAccess(r)
 		out := make([]any, 0, len(ids))
 		s.pitMu.Lock()
+		if access != nil {
+			for _, id := range ids {
+				if p, ok := s.pits[id]; ok && !access.allowed(searchReadAction, p.idx.Name) {
+					s.pitMu.Unlock()
+					writeError(w, access.denied(pitDeleteAction))
+					return
+				}
+			}
+		}
 		for _, id := range ids {
 			delete(s.pits, id)
 			out = append(out, map[string]any{"successful": true, "pit_id": id})

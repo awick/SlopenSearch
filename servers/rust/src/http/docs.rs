@@ -3911,6 +3911,9 @@ fn byq_max_docs(req: &Req, body: &Map<String, Value>) -> Option<usize> {
 
 fn byq_matched(store: &Store, target: &str, req: &Req, body: &Map<String, Value>, required: bool) -> Result<Vec<String>, ApiError> {
     let query = byq_query(req, body, required)?;
+    if let Some(access) = &req.index_access {
+        access.check_lookups(&query)?;
+    }
     let qm = query.as_object().cloned().unwrap_or_default();
     let idx = &store.indices[target];
     let extra = precompute_doc_values(idx);
@@ -3918,7 +3921,7 @@ fn byq_matched(store: &Store, target: &str, req: &Req, body: &Map<String, Value>
     for id in &idx.order {
         if idx.pending.contains(id) { continue; }
         let Some(doc) = idx.docs.get(id) else { continue; };
-        match crate::search::fetch::eval_doc(idx, id, doc, &extra, &qm) {
+        match crate::search::fetch::eval_doc_with_access(idx, id, doc, &extra, &qm, req.index_access.as_ref()) {
             Ok((true, _)) => ids.push(id.clone()),
             Ok(_) => {}
             Err(e) => return Err(e),
@@ -3942,8 +3945,26 @@ pub(crate) fn delete_by_query_one(store: &mut Store, req: &Req, name: &str) -> R
     }
     let target = match resolve_write_target(store, name) {
         Ok(t) => t.name.clone(),
-        Err(e) => return Err(err_response(e)),
+        Err(e) => {
+            if let Some(access) = &req.index_access {
+                if !access.allowed(security::SEARCH, name) {
+                    return Err(err_response(access.denied(security::SEARCH)));
+                }
+                if !access.allowed(DELETE, name) {
+                    return Err(err_response(access.denied(DELETE)));
+                }
+            }
+            return Err(err_response(e));
+        }
     };
+    if let Some(access) = &req.index_access {
+        if !access.allowed(security::SEARCH, &target) {
+            return Err(err_response(access.denied(security::SEARCH)));
+        }
+        if !access.allowed(DELETE, &target) {
+            return Err(err_response(access.denied(DELETE)));
+        }
+    }
     let body = match req.json_body() {
         Ok(b) => b,
         Err(e) => return Err(err_response(e)),
@@ -4021,8 +4042,26 @@ pub(crate) fn update_by_query_one(store: &mut Store, req: &Req, name: &str) -> R
     }
     let target = match resolve_write_target(store, name) {
         Ok(t) => t.name.clone(),
-        Err(e) => return Err(err_response(e)),
+        Err(e) => {
+            if let Some(access) = &req.index_access {
+                if !access.allowed(security::SEARCH, name) {
+                    return Err(err_response(access.denied(security::SEARCH)));
+                }
+                if !access.allowed(UPDATE, name) {
+                    return Err(err_response(access.denied(UPDATE)));
+                }
+            }
+            return Err(err_response(e));
+        }
     };
+    if let Some(access) = &req.index_access {
+        if !access.allowed(security::SEARCH, &target) {
+            return Err(err_response(access.denied(security::SEARCH)));
+        }
+        if !access.allowed(UPDATE, &target) {
+            return Err(err_response(access.denied(UPDATE)));
+        }
+    }
     let body = match req.json_body() {
         Ok(b) => b,
         Err(e) => return Err(err_response(e)),
@@ -4096,6 +4135,11 @@ pub(crate) fn update_by_query_one(store: &mut Store, req: &Req, name: &str) -> R
             cur = res.source;
         }
         if op == "delete" {
+            if let Some(access) = &req.index_access {
+                if !access.allowed(DELETE, &target) {
+                    return Err(err_response(access.denied(DELETE)));
+                }
+            }
             let idx = store.indices.get_mut(&target).unwrap();
             crate::model::visibility::before_write(idx, id);
             idx.docs.remove(id);
@@ -4121,6 +4165,11 @@ pub(crate) fn update_by_query_one(store: &mut Store, req: &Req, name: &str) -> R
             match crate::ingest::run_ingest_pipeline(store, pname, newdoc.clone(), meta) {
                 Ok(out) => {
                     if out.dropped {
+                        if let Some(access) = &req.index_access {
+                            if !access.allowed(DELETE, &target) {
+                                return Err(err_response(access.denied(DELETE)));
+                            }
+                        }
                         let idx = store.indices.get_mut(&target).unwrap();
                         crate::model::visibility::before_write(idx, id);
                         idx.docs.remove(id);

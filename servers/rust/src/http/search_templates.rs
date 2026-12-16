@@ -222,7 +222,14 @@ pub fn handle_search_template(store: &mut Store, req: &Req, name: &str) -> Respo
     let explain = body.get("explain").and_then(|v| v.as_bool()).unwrap_or(false);
     let names = match resolve_for_search(store, req, name) {
         Ok(n) => n,
-        Err(e) => return err_response(e),
+        Err(e) => {
+            if let Some(access) = &req.index_access {
+                if !name.is_empty() && !access.allowed(super::security::SEARCH, name) {
+                    return err_response(access.denied(super::security::SEARCH));
+                }
+            }
+            return err_response(e);
+        }
     };
     let view = crate::model::visibility::enter(store, &names);
     let result = crate::http::search::run_search(store, name, &names, &rendered_body, req);

@@ -44,6 +44,7 @@ type QueryCtx struct {
 	NestedRoot   map[string]any
 	nestedOffset int
 	nestedParent any
+	CheckQuery   func(any) *apierr.Error
 }
 
 func (c *QueryCtx) nestedMeta() map[string]any {
