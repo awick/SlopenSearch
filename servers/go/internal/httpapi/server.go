@@ -258,6 +258,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxContentLength)
+	if s.cluster != nil && s.cluster.Coordinate(w, r) {
+		return
+	}
 	cw := &captureWriter{h: w.Header()}
 	finish := func() {
 		status := cw.status

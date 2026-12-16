@@ -11,9 +11,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -86,13 +88,17 @@ type Snapshot struct {
 }
 
 func (s Snapshot) DataNodeCount() int {
-	n := 0
+	return len(s.DataNodes())
+}
+
+func (s Snapshot) DataNodes() []NodeInfo {
+	out := make([]NodeInfo, 0, len(s.Nodes))
 	for _, node := range s.Nodes {
 		if node.HasRole("data") {
-			n++
+			out = append(out, node)
 		}
 	}
-	return n
+	return out
 }
 
 func (s Snapshot) NodeByID(id string) (NodeInfo, bool) {
@@ -278,11 +284,12 @@ type persistedMeta struct {
 
 // Manager runs discovery, election, and transport for one node.
 type Manager struct {
-	cfg      Config
-	metaPath string
-	client   *http.Client
-	srv      *http.Server
-	cancel   context.CancelFunc
+	cfg          Config
+	metaPath     string
+	client       *http.Client
+	srv          *http.Server
+	cancel       context.CancelFunc
+	localHandler http.Handler
 
 	mu               sync.Mutex
 	local            NodeInfo
@@ -413,6 +420,12 @@ func (m *Manager) saveMetaLocked() error {
 	return os.Rename(tmp, m.metaPath)
 }
 
+// SetLocalHandler wires the node's REST handler so replicated and forwarded
+// writes from peers can execute locally.
+func (m *Manager) SetLocalHandler(h http.Handler) {
+	m.localHandler = h
+}
+
 // Start launches the transport listener and background discovery/election loop
 // when multi-node mode is enabled.
 func (m *Manager) Start() error {
@@ -427,6 +440,8 @@ func (m *Manager) Start() error {
 	mux.HandleFunc("/_transport/hello", m.authWrap(m.handleHello))
 	mux.HandleFunc("/_transport/vote", m.authWrap(m.handleVote))
 	mux.HandleFunc("/_transport/heartbeat", m.authWrap(m.handleHeartbeat))
+	mux.HandleFunc("/_transport/apply", m.authWrap(m.handleApply))
+	mux.HandleFunc("/_transport/forward", m.authWrap(m.handleForward))
 	m.srv = &http.Server{Handler: mux}
 	go func() { _ = m.srv.Serve(ln) }()
 
@@ -880,4 +895,153 @@ func (m *Manager) sendHeartbeats() {
 		}
 	}
 	m.mu.Unlock()
+}
+
+// IsMutatingRequest reports whether an HTTP request mutates cluster or index state.
+func IsMutatingRequest(method, path string) bool {
+	if method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions {
+		return false
+	}
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	if len(parts) == 0 || parts[0] == "" {
+		return false
+	}
+	op := parts[0]
+	if !strings.HasPrefix(op, "_") && len(parts) >= 2 {
+		op = parts[1]
+	}
+	switch op {
+	case "_search", "_msearch", "_count", "_mget", "_analyze", "_validate", "_explain",
+		"_field_caps", "_search_shards", "_render", "_termvectors", "_mtermvectors", "_rank_eval":
+		return false
+	}
+	if strings.HasPrefix(path, "/_cluster/allocation/explain") ||
+		strings.HasPrefix(path, "/_plugins/_security/authinfo") ||
+		strings.HasPrefix(path, "/_search/scroll") ||
+		strings.HasPrefix(path, "/_search/point_in_time") {
+		return false
+	}
+	return true
+}
+
+type forwardedReq struct {
+	Method      string `json:"method"`
+	RequestURI  string `json:"request_uri"`
+	ContentType string `json:"content_type"`
+	Body        []byte `json:"body"`
+}
+
+type forwardedResp struct {
+	Status      int    `json:"status"`
+	ContentType string `json:"content_type"`
+	Body        []byte `json:"body"`
+}
+
+func (m *Manager) execLocal(f forwardedReq) forwardedResp {
+	req := httptest.NewRequest(f.Method, f.RequestURI, bytes.NewReader(f.Body))
+	if f.ContentType != "" {
+		req.Header.Set("Content-Type", f.ContentType)
+	}
+	req.Header.Set("X-Slop-Internal", "1")
+	rec := httptest.NewRecorder()
+	m.localHandler.ServeHTTP(rec, req)
+	return forwardedResp{
+		Status:      rec.Code,
+		ContentType: rec.Header().Get("Content-Type"),
+		Body:        rec.Body.Bytes(),
+	}
+}
+
+func (m *Manager) handleApply(w http.ResponseWriter, r *http.Request) {
+	var f forwardedReq
+	if err := json.NewDecoder(r.Body).Decode(&f); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	resp := m.execLocal(f)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func (m *Manager) handleForward(w http.ResponseWriter, r *http.Request) {
+	var f forwardedReq
+	if err := json.NewDecoder(r.Body).Decode(&f); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	resp := m.coordinateAsManager(f)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func (m *Manager) coordinateAsManager(f forwardedReq) forwardedResp {
+	snap := m.Snapshot()
+	if snap.ManagerID == "" || !snap.HasQuorum {
+		return forwardedResp{
+			Status:      503,
+			ContentType: "application/json; charset=UTF-8",
+			Body:        []byte(`{"error":{"root_cause":[{"type":"master_not_discovered_exception","reason":"no cluster manager quorum"}],"type":"master_not_discovered_exception","reason":"no cluster manager quorum"},"status":503}`),
+		}
+	}
+	if snap.ManagerID != snap.Local.ID {
+		if mgr, ok := snap.NodeByID(snap.ManagerID); ok && mgr.TransportAddr != "" {
+			var out forwardedResp
+			if m.doRPC(http.MethodPost, mgr.TransportAddr, "/_transport/forward", f, &out) {
+				return out
+			}
+		}
+		return forwardedResp{
+			Status:      503,
+			ContentType: "application/json; charset=UTF-8",
+			Body:        []byte(`{"error":{"root_cause":[{"type":"master_not_discovered_exception","reason":"cluster manager unreachable"}],"type":"master_not_discovered_exception","reason":"cluster manager unreachable"},"status":503}`),
+		}
+	}
+	resp := m.execLocal(f)
+	if resp.Status < 400 {
+		var wg sync.WaitGroup
+		for _, p := range snap.Nodes {
+			if p.ID == snap.Local.ID || p.TransportAddr == "" {
+				continue
+			}
+			wg.Add(1)
+			go func(addr string) {
+				defer wg.Done()
+				var ack forwardedResp
+				m.doRPC(http.MethodPost, addr, "/_transport/apply", f, &ack)
+			}(p.TransportAddr)
+		}
+		wg.Wait()
+	}
+	return resp
+}
+
+// Coordinate routes mutating HTTP requests through the elected cluster manager
+// and replicates acknowledged changes to all live peers. Returns true if the
+// request was handled.
+func (m *Manager) Coordinate(w http.ResponseWriter, r *http.Request) bool {
+	if m == nil || m.cfg.TransportAddr == "" || m.localHandler == nil {
+		return false
+	}
+	if r.Header.Get("X-Slop-Internal") == "1" {
+		return false
+	}
+	if !IsMutatingRequest(r.Method, r.URL.Path) {
+		return false
+	}
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		return false
+	}
+	resp := m.coordinateAsManager(forwardedReq{
+		Method:      r.Method,
+		RequestURI:  r.URL.RequestURI(),
+		ContentType: r.Header.Get("Content-Type"),
+		Body:        body,
+	})
+	if resp.ContentType != "" {
+		w.Header().Set("Content-Type", resp.ContentType)
+	}
+	w.WriteHeader(resp.Status)
+	_, _ = w.Write(resp.Body)
+	return true
 }

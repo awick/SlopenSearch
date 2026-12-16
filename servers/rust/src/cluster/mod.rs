@@ -88,6 +88,10 @@ impl Snapshot {
         self.nodes.iter().filter(|n| n.has_role("data")).count()
     }
 
+    pub fn data_nodes(&self) -> Vec<NodeInfo> {
+        self.nodes.iter().filter(|n| n.has_role("data")).cloned().collect()
+    }
+
     pub fn node_by_id(&self, id: &str) -> Option<&NodeInfo> {
         self.nodes.iter().find(|n| n.id == id)
     }
@@ -297,6 +301,7 @@ pub struct ClusterManager {
     cfg: Config,
     meta_path: Option<PathBuf>,
     inner: Mutex<Inner>,
+    store: OnceLock<crate::http::Shared>,
 }
 
 fn random_node_id() -> String {
@@ -361,6 +366,7 @@ pub fn init(cfg: Config) -> Arc<ClusterManager> {
     let mgr = Arc::new(ClusterManager {
         cfg,
         meta_path,
+        store: OnceLock::new(),
         inner: Mutex::new(Inner {
             manager_id: if multi { String::new() } else { local.id.clone() },
             has_quorum: !multi,
@@ -479,7 +485,8 @@ impl ClusterManager {
         .is_ok()
     }
 
-    pub async fn start(self: &Arc<Self>) -> Result<(), String> {
+    pub async fn start(self: &Arc<Self>, store: crate::http::Shared) -> Result<(), String> {
+        let _ = self.store.set(store);
         if self.cfg.transport_addr.is_empty() {
             return Ok(());
         }
@@ -490,6 +497,8 @@ impl ClusterManager {
             .route("/_transport/hello", get(handle_hello))
             .route("/_transport/vote", post(handle_vote))
             .route("/_transport/heartbeat", post(handle_heartbeat))
+            .route("/_transport/apply", post(handle_apply))
+            .route("/_transport/forward", post(handle_forward))
             .with_state(self.clone());
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
@@ -872,4 +881,205 @@ async fn handle_heartbeat(
         mgr.save_meta_locked(&g);
     }
     Json(HeartbeatResp { ok: true, term: g.term, node: g.local.clone() }).into_response()
+}
+
+pub fn is_mutating_request(method: &str, path: &str) -> bool {
+    if matches!(method, "GET" | "HEAD" | "OPTIONS") {
+        return false;
+    }
+    let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+    if parts.is_empty() || parts[0].is_empty() {
+        return false;
+    }
+    let op = if !parts[0].starts_with('_') && parts.len() >= 2 {
+        parts[1]
+    } else {
+        parts[0]
+    };
+    if matches!(
+        op,
+        "_search"
+            | "_msearch"
+            | "_count"
+            | "_mget"
+            | "_analyze"
+            | "_validate"
+            | "_explain"
+            | "_field_caps"
+            | "_search_shards"
+            | "_render"
+            | "_termvectors"
+            | "_mtermvectors"
+            | "_rank_eval"
+    ) {
+        return false;
+    }
+    if path.starts_with("/_cluster/allocation/explain")
+        || path.starts_with("/_plugins/_security/authinfo")
+        || path.starts_with("/_search/scroll")
+        || path.starts_with("/_search/point_in_time")
+    {
+        return false;
+    }
+    true
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ForwardedReq {
+    method: String,
+    request_uri: String,
+    content_type: String,
+    body: Vec<u8>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ForwardedResp {
+    status: u16,
+    content_type: String,
+    body: Vec<u8>,
+}
+
+impl ClusterManager {
+    async fn exec_local(&self, f: ForwardedReq) -> ForwardedResp {
+        let Some(store) = self.store.get().cloned() else {
+            return ForwardedResp {
+                status: 503,
+                content_type: "application/json; charset=UTF-8".into(),
+                body: b"{\"error\":{\"type\":\"unavailable\",\"reason\":\"store not ready\"},\"status\":503}".to_vec(),
+            };
+        };
+        let mut builder = axum::http::Request::builder()
+            .method(f.method.as_str())
+            .uri(f.request_uri.as_str())
+            .header("x-slop-internal", "1");
+        if !f.content_type.is_empty() {
+            builder = builder.header("content-type", f.content_type.as_str());
+        }
+        let req = builder
+            .body(axum::body::Body::from(f.body))
+            .unwrap();
+        let resp = crate::http::handle_plain(store, req).await;
+        let status = resp.status().as_u16();
+        let content_type = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/json; charset=UTF-8")
+            .to_string();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap_or_default()
+            .to_vec();
+        ForwardedResp {
+            status,
+            content_type,
+            body,
+        }
+    }
+
+    async fn coordinate_as_manager(self: &Arc<Self>, f: ForwardedReq) -> ForwardedResp {
+        let snap = self.snapshot();
+        if snap.manager_id.is_empty() || !snap.has_quorum {
+            return ForwardedResp {
+                status: 503,
+                content_type: "application/json; charset=UTF-8".into(),
+                body: br#"{"error":{"root_cause":[{"type":"master_not_discovered_exception","reason":"no cluster manager quorum"}],"type":"master_not_discovered_exception","reason":"no cluster manager quorum"},"status":503}"#.to_vec(),
+            };
+        }
+        if snap.manager_id != snap.local.id {
+            if let Some(mgr) = snap.node_by_id(&snap.manager_id) {
+                if !mgr.transport_addr.is_empty() {
+                    let mgr_addr = mgr.transport_addr.clone();
+                    let raw = serde_json::to_vec(&f).unwrap_or_default();
+                    let me = self.clone();
+                    if let Ok(Some(out)) = tokio::task::spawn_blocking(move || {
+                        me.do_rpc::<ForwardedResp>("POST", &mgr_addr, "/_transport/forward", Some(&raw))
+                    })
+                    .await
+                    {
+                        return out;
+                    }
+                }
+            }
+            return ForwardedResp {
+                status: 503,
+                content_type: "application/json; charset=UTF-8".into(),
+                body: br#"{"error":{"root_cause":[{"type":"master_not_discovered_exception","reason":"cluster manager unreachable"}],"type":"master_not_discovered_exception","reason":"cluster manager unreachable"},"status":503}"#.to_vec(),
+            };
+        }
+        let resp = self.exec_local(f.clone()).await;
+        if resp.status < 400 {
+            let raw = serde_json::to_vec(&f).unwrap_or_default();
+            let mut handles = Vec::new();
+            for p in snap.nodes {
+                if p.id == snap.local.id || p.transport_addr.is_empty() {
+                    continue;
+                }
+                let me = self.clone();
+                let addr = p.transport_addr;
+                let payload = raw.clone();
+                handles.push(tokio::task::spawn_blocking(move || {
+                    let _ = me.do_rpc::<ForwardedResp>("POST", &addr, "/_transport/apply", Some(&payload));
+                }));
+            }
+            for h in handles {
+                let _ = h.await;
+            }
+        }
+        resp
+    }
+}
+
+async fn handle_apply(
+    State(mgr): State<Arc<ClusterManager>>,
+    headers: HeaderMap,
+    Json(req): Json<ForwardedReq>,
+) -> Response {
+    if !mgr.check_token(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    Json(mgr.exec_local(req).await).into_response()
+}
+
+async fn handle_forward(
+    State(mgr): State<Arc<ClusterManager>>,
+    headers: HeaderMap,
+    Json(req): Json<ForwardedReq>,
+) -> Response {
+    if !mgr.check_token(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    Json(mgr.coordinate_as_manager(req).await).into_response()
+}
+
+pub async fn coordinate_write(
+    method: &str,
+    request_uri: &str,
+    content_type: &str,
+    body: Vec<u8>,
+) -> Option<Response> {
+    let mgr = CLUSTER.get()?.clone();
+    if mgr.cfg.transport_addr.is_empty() {
+        return None;
+    }
+    let resp = mgr
+        .coordinate_as_manager(ForwardedReq {
+            method: method.to_string(),
+            request_uri: request_uri.to_string(),
+            content_type: content_type.to_string(),
+            body,
+        })
+        .await;
+    let mut out = Response::builder()
+        .status(StatusCode::from_u16(resp.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR))
+        .body(axum::body::Body::from(resp.body))
+        .unwrap();
+    if !resp.content_type.is_empty() {
+        if let Ok(hv) = resp.content_type.parse() {
+            out.headers_mut().insert("content-type", hv);
+        }
+    }
+    out.headers_mut()
+        .insert("x-opensearch-version", "OpenSearch/3.9.0 (opensearch)".parse().unwrap());
+    Some(out)
 }

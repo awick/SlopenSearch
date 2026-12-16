@@ -20,13 +20,15 @@ func (s *Server) maintenanceOp(w http.ResponseWriter, r *http.Request, spec, op 
 		writeError(w, apiErr2)
 		return
 	}
-	shards := 0
+	totalShards, succShards := 0, 0
 	for _, idx := range indices {
 		if idx.Closed {
 			writeError(w, errIndexClosed(idx))
 			return
 		}
-		shards += idx.NumShards()
+		t, su := s.refreshShardCounts(idx)
+		totalShards += t
+		succShards += su
 		switch op {
 		case "refresh":
 			idx.Refresh()
@@ -42,7 +44,7 @@ func (s *Server) maintenanceOp(w http.ResponseWriter, r *http.Request, spec, op 
 	}
 	s.bumpState()
 	writeJSON(w, 200, map[string]any{
-		"_shards": map[string]any{"total": shards, "successful": shards, "failed": 0},
+		"_shards": map[string]any{"total": totalShards, "successful": succShards, "failed": 0},
 	})
 }
 

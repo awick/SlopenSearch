@@ -94,12 +94,12 @@ async fn run() {
     };
     let (host, port) = parse_host_port();
     let addr = format!("{}:{}", host, port);
+    let store: http::Shared = Arc::new(RwLock::new(storage::open()));
     let cluster_mgr = cluster::init(cluster::Config::from_env(&addr));
-    if let Err(err) = cluster_mgr.start().await {
+    if let Err(err) = cluster_mgr.start(store.clone()).await {
         eprintln!("slopensearch (rust): {err}");
         std::process::exit(1);
     }
-    let store: http::Shared = Arc::new(RwLock::new(storage::open()));
     // Index every recovered document in the background (several indices and
     // fields at once) under a shared lock: the server answers meanwhile, a
     // search that needs an index still being built waits for it.

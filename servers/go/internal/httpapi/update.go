@@ -206,7 +206,7 @@ func (s *Server) handleUpdateDoc(w http.ResponseWriter, r *http.Request, name, i
 		if rv == "true" {
 			resp = append(resp, ojson.KV{"forced_refresh", true})
 		}
-		resp = append(resp, ojson.KV{"_shards", map[string]any{"total": idx.NumShards(), "successful": idx.NumShards(), "failed": 0}},
+		resp = append(resp, ojson.KV{"_shards", s.docWriteShards(idx)},
 			ojson.KV{"_seq_no", seq}, ojson.KV{"_primary_term", int64(1)})
 		if getSpecified(r, body) {
 			resp = append(resp, ojson.KV{"get", updateGetObject(idx, id, src, seq, r, body)})
@@ -243,7 +243,7 @@ func (s *Server) handleUpdateDoc(w http.ResponseWriter, r *http.Request, name, i
 		idx.SeqNos[id] = seq
 		resp := ojson.Object{
 			{"_index", idx.Name}, {"_id", id}, {"_version", ver}, {"result", "deleted"},
-			{"_shards", map[string]any{"total": idx.NumShards(), "successful": idx.NumShards(), "failed": 0}},
+			{"_shards", s.docWriteShards(idx)},
 			{"_seq_no", seq}, {"_primary_term", int64(1)},
 		}
 		writeJSON(w, 200, resp)
@@ -316,7 +316,7 @@ func (s *Server) handleUpdateDoc(w http.ResponseWriter, r *http.Request, name, i
 	if rv == "true" {
 		resp = append(resp, ojson.KV{"forced_refresh", true})
 	}
-	resp = append(resp, ojson.KV{"_shards", map[string]any{"total": idx.NumShards(), "successful": idx.NumShards(), "failed": 0}},
+	resp = append(resp, ojson.KV{"_shards", s.docWriteShards(idx)},
 		ojson.KV{"_seq_no", seq}, ojson.KV{"_primary_term", int64(1)})
 	if getSpecified(r, body) {
 		resp = append(resp, ojson.KV{"get", updateGetObject(idx, id, newDoc, seq, r, body)})

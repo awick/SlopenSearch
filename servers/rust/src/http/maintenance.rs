@@ -14,13 +14,16 @@ pub fn maintenance_op(store: &mut Store, req: &Req, spec: &str, op: &str) -> Res
         Ok(n) => n,
         Err(e) => return err_response(e),
     };
-    let mut shards = 0i64;
+    let mut total_shards = 0i64;
+    let mut succ_shards = 0i64;
     for name in &names {
         let idx = &store.indices[name];
         if idx.closed {
             return err_response(crate::http::shared::err_index_closed(idx));
         }
-        shards += idx.num_shards();
+        let (t, su) = crate::http::cluster::refresh_shard_counts(idx);
+        total_shards += t;
+        succ_shards += su;
     }
     for name in &names {
         let idx = store.indices.get_mut(name).unwrap();
@@ -38,7 +41,7 @@ pub fn maintenance_op(store: &mut Store, req: &Req, spec: &str, op: &str) -> Res
     store.bump_state();
     json_response(
         200,
-        json!({"_shards": {"total": shards, "successful": shards, "failed": 0}}),
+        json!({"_shards": {"total": total_shards, "successful": succ_shards, "failed": 0}}),
     )
 }
 

@@ -1068,11 +1068,18 @@ fn cat_shards(store: &Store, req: &Req, spec: &str) -> (Vec<CatCol>, Vec<CatRow>
             );
         }
     }
+    let snap = crate::cluster::snapshot();
+    let data_nodes = snap.data_nodes();
     let bytes_unit = req.param_or("bytes", "");
     let mut rows: Vec<CatRow> = vec![];
     for idx in &indices {
         let per_shard = idx.docs_per_shard();
         for i in 0..idx.num_shards() as usize {
+            let prim_node = if !data_nodes.is_empty() {
+                data_nodes[i % data_nodes.len()].name.as_str()
+            } else {
+                NODE_NAME
+            };
             let mut values = Map::new();
             values.insert("index".into(), json!(idx.name));
             values.insert("shard".into(), json!(i.to_string()));
@@ -1084,20 +1091,33 @@ fn cat_shards(store: &Store, req: &Req, spec: &str) -> (Vec<CatCol>, Vec<CatRow>
                 json!(format_cat_bytes(per_shard[i] as i64 * 64, &bytes_unit)),
             );
             values.insert("ip".into(), json!(NODE_HOST));
-            values.insert("node".into(), json!(NODE_NAME));
+            values.insert("node".into(), json!(prim_node));
             values.insert("unassigned.reason".into(), Value::Null);
             rows.push(CatRow { values });
-            for _ in 0..idx.num_replicas() {
+            for rp in 0..idx.num_replicas() as usize {
                 let mut replica = Map::new();
                 replica.insert("index".into(), json!(idx.name));
                 replica.insert("shard".into(), json!(i.to_string()));
                 replica.insert("prirep".into(), json!("r"));
-                replica.insert("state".into(), json!("UNASSIGNED"));
-                replica.insert("docs".into(), Value::Null);
-                replica.insert("store".into(), Value::Null);
-                replica.insert("ip".into(), Value::Null);
-                replica.insert("node".into(), Value::Null);
-                replica.insert("unassigned.reason".into(), json!("INDEX_CREATED"));
+                if snap.multi_node && rp + 1 < data_nodes.len() {
+                    let rep_node = data_nodes[(i + rp + 1) % data_nodes.len()].name.as_str();
+                    replica.insert("state".into(), json!("STARTED"));
+                    replica.insert("docs".into(), json!(per_shard[i].to_string()));
+                    replica.insert(
+                        "store".into(),
+                        json!(format_cat_bytes(per_shard[i] as i64 * 64, &bytes_unit)),
+                    );
+                    replica.insert("ip".into(), json!(NODE_HOST));
+                    replica.insert("node".into(), json!(rep_node));
+                    replica.insert("unassigned.reason".into(), Value::Null);
+                } else {
+                    replica.insert("state".into(), json!("UNASSIGNED"));
+                    replica.insert("docs".into(), Value::Null);
+                    replica.insert("store".into(), Value::Null);
+                    replica.insert("ip".into(), Value::Null);
+                    replica.insert("node".into(), Value::Null);
+                    replica.insert("unassigned.reason".into(), json!("INDEX_CREATED"));
+                }
                 rows.push(CatRow { values: replica });
             }
         }

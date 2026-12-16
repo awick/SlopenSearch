@@ -811,7 +811,7 @@ pub fn handle_index_doc(store: &mut Store, req: &Req, name: &str, id: &str, op_t
     }
     resp.insert(
         "_shards".to_string(),
-        json!({"total": idx.num_shards(), "successful": idx.num_shards(), "failed": 0}),
+        crate::http::cluster::doc_write_shards(idx),
     );
     resp.insert("_seq_no".to_string(), json!(seq));
     resp.insert("_primary_term".to_string(), json!(1));
@@ -1209,7 +1209,7 @@ pub fn handle_delete_doc(store: &mut Store, req: &Req, name: &str, id: &str) -> 
         crate::model::visibility::refresh(idx);
     }
     let mut out = json!({"_index": idx.name, "_id": id, "_version": planned,
-        "_shards": {"total": idx.num_shards(), "successful": idx.num_shards(), "failed": 0},
+        "_shards": crate::http::cluster::doc_write_shards(idx),
         "result": if existed { "deleted" } else { "not_found" }, "_seq_no": seq, "_primary_term": 1});
     if req.bool_param("refresh") {
         out.as_object_mut().unwrap().insert("forced_refresh".to_string(), json!(true));
@@ -2217,7 +2217,15 @@ fn handle_count_visible(store: &mut Store, req: &Req, name: &str) -> Response {
         if let Some(f) = search_alias_filter(idx, name) {
             q = json!({"bool": {"must": [query, f]}});
         }
-        if let Some(tokens) = &routing_tokens {
+        let pref_shards: Option<Vec<i64>> = req.param("preference").and_then(|p| {
+            let rest = p.strip_prefix("_shards:")?;
+            let list = rest.split('|').next().unwrap_or(rest);
+            let parsed: Vec<i64> = list.split(',').filter_map(|s| s.trim().parse::<i64>().ok()).collect();
+            if parsed.is_empty() { None } else { Some(parsed) }
+        });
+        if let Some(ps) = &pref_shards {
+            shards += ps.len() as i64;
+        } else if let Some(tokens) = &routing_tokens {
             let mut used = std::collections::HashSet::new();
             for t in tokens {
                 used.extend(idx.routing_shards(t));
@@ -2235,6 +2243,11 @@ fn handle_count_visible(store: &mut Store, req: &Req, name: &str) -> Response {
             };
             if idx.pending.contains(id) {
                 continue;
+            }
+            if let Some(ps) = &pref_shards {
+                if !ps.contains(&idx.doc_shard(id)) {
+                    continue;
+                }
             }
             if let Some(tokens) = &routing_tokens {
                 let sh = idx.doc_shard(id);
@@ -2709,7 +2722,7 @@ pub fn handle_bulk(store: &mut Store, req: &Req, name: &str) -> Response {
             let result = if existed { "deleted" } else { "not_found" };
             items.push(json!({"delete": {"_index": idx.name, "_id": doc_id,
                 "_version": planned, "result": result,
-                "_shards": {"total": idx.num_shards(), "successful": idx.num_shards(), "failed": 0},
+                "_shards": crate::http::cluster::doc_write_shards(idx),
                 "_seq_no": seq, "_primary_term": 1, "status": if existed { 200 } else { 404 }}}));
             continue;
         }
@@ -3222,7 +3235,7 @@ pub fn handle_bulk(store: &mut Store, req: &Req, name: &str) -> Response {
         item.insert("_version".to_string(), json!(planned));
         item.insert("result".to_string(), json!(result));
         let shards = idx.num_shards();
-        item.insert("_shards".to_string(), json!({"total": shards, "successful": shards, "failed": 0}));
+        item.insert("_shards".to_string(), crate::http::cluster::doc_write_shards(idx));
         item.insert("_seq_no".to_string(), json!(seq));
         item.insert("_primary_term".to_string(), json!(1));
         if refresh {
@@ -3515,7 +3528,7 @@ pub(crate) fn try_fast_bulk(
             item.insert("_id".to_string(), Value::String(doc_id));
             item.insert("_version".to_string(), json!(planned));
             item.insert("result".to_string(), json!(result));
-            item.insert("_shards".to_string(), json!({"total": shards, "successful": shards, "failed": 0}));
+            item.insert("_shards".to_string(), crate::http::cluster::doc_write_shards(idx));
             item.insert("_seq_no".to_string(), json!(seq));
             item.insert("_primary_term".to_string(), json!(1));
             if refresh {

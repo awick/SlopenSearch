@@ -42,27 +42,69 @@ type indexHealth struct {
 	Shards        []shardHealth
 }
 
-func computeIndexHealth(idx *model.Index) indexHealth {
+func computeIndexHealth(idx *model.Index, dataNodes int) indexHealth {
+	if dataNodes < 1 {
+		dataNodes = 1
+	}
 	h := indexHealth{NumShards: idx.NumShards(), NumReplicas: idx.NumReplicas(), Status: "green"}
 	if idx.Closed {
 		h.Shards = nil
 		return h
 	}
+	assignedReplicas := h.NumReplicas
+	if assignedReplicas > dataNodes-1 {
+		assignedReplicas = dataNodes - 1
+	}
+	unassignedPerShard := h.NumReplicas - assignedReplicas
 	h.ActivePrimary = h.NumShards
-	h.Active = h.NumShards
-	h.Unassigned = h.NumShards * h.NumReplicas
+	h.Active = h.NumShards * (1 + assignedReplicas)
+	h.Unassigned = h.NumShards * unassignedPerShard
 	if h.Unassigned > 0 {
 		h.Status = "yellow"
 	}
 	for i := 0; i < h.NumShards; i++ {
-		sh := shardHealth{Status: "green", PrimaryActive: true, ActiveShards: 1}
-		if h.NumReplicas > 0 {
+		sh := shardHealth{Status: "green", PrimaryActive: true, ActiveShards: 1 + assignedReplicas}
+		if unassignedPerShard > 0 {
 			sh.Status = "yellow"
-			sh.Unassigned = h.NumReplicas
+			sh.Unassigned = unassignedPerShard
 		}
 		h.Shards = append(h.Shards, sh)
 	}
 	return h
+}
+
+func (s *Server) docWriteShards(idx *model.Index) map[string]any {
+	snap := s.clusterSnapshot()
+	if !snap.MultiNode {
+		return map[string]any{"total": idx.NumShards(), "successful": idx.NumShards(), "failed": 0}
+	}
+	dataNodes := snap.DataNodeCount()
+	if dataNodes < 1 {
+		dataNodes = 1
+	}
+	total := 1 + idx.NumReplicas()
+	succ := total
+	if succ > dataNodes {
+		succ = dataNodes
+	}
+	return map[string]any{"total": total, "successful": succ, "failed": 0}
+}
+
+func (s *Server) refreshShardCounts(idx *model.Index) (total, successful int) {
+	snap := s.clusterSnapshot()
+	if !snap.MultiNode {
+		return idx.NumShards(), idx.NumShards()
+	}
+	dataNodes := snap.DataNodeCount()
+	if dataNodes < 1 {
+		dataNodes = 1
+	}
+	copies := 1 + idx.NumReplicas()
+	assigned := copies
+	if assigned > dataNodes {
+		assigned = dataNodes
+	}
+	return idx.NumShards() * copies, idx.NumShards() * assigned
 }
 
 func worstStatus(a, b string) string {
@@ -139,7 +181,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request, indexSpec 
 	}
 	perIndex := map[string]indexHealth{}
 	for _, idx := range indices {
-		h := computeIndexHealth(idx)
+		h := computeIndexHealth(idx, s.clusterSnapshot().DataNodeCount())
 		perIndex[idx.Name] = h
 		status = worstStatus(status, h.Status)
 		totalPrim += h.ActivePrimary
@@ -915,7 +957,7 @@ func (s *Server) handleAllocationExplain(w http.ResponseWriter, r *http.Request)
 			if idx.Closed {
 				continue
 			}
-			h := computeIndexHealth(idx)
+			h := computeIndexHealth(idx, s.clusterSnapshot().DataNodeCount())
 			if h.Unassigned > 0 {
 				indexName = idx.Name
 				shardNum = 0
@@ -945,7 +987,7 @@ func (s *Server) handleAllocationExplain(w http.ResponseWriter, r *http.Request)
 			Reason: "no shard with id [" + strconv.Itoa(shardNum) + "]", Status: 404, Extra: strconv.Itoa(shardNum)})
 		return
 	}
-	h := computeIndexHealth(idx)
+	h := computeIndexHealth(idx, s.clusterSnapshot().DataNodeCount())
 	if !primary && h.Unassigned == 0 || primary && idx.NumReplicas() == 0 && false {
 	}
 	if primary {

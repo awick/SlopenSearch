@@ -614,8 +614,10 @@ func (s *Server) catIndices(r *http.Request, spec, endpoint string) ([]catCol, [
 		return nil, nil, apiErr
 	}
 	rows := []catRow{}
+	snap := s.clusterSnapshot()
+	dataNodes := snap.DataNodeCount()
 	for _, idx := range indices {
-		h := computeIndexHealth(idx)
+		h := computeIndexHealth(idx, dataNodes)
 		row := catRow{values: map[string]any{}}
 		row.values["health"] = h.Status
 		status := "open"
@@ -713,8 +715,10 @@ func (s *Server) catHealth(r *http.Request) ([]catCol, []catRow) {
 	indices, _ := s.resolveIndices("*", resolveOpts{wildcardClosed: true})
 	status := "green"
 	pri, active, unassigned := 0, 0, 0
+	snap := s.clusterSnapshot()
+	dataNodes := snap.DataNodeCount()
 	for _, idx := range indices {
-		h := computeIndexHealth(idx)
+		h := computeIndexHealth(idx, dataNodes)
 		status = worstStatus(status, h.Status)
 		pri += h.ActivePrimary
 		active += h.Active
@@ -725,7 +729,6 @@ func (s *Server) catHealth(r *http.Request) ([]catCol, []catRow) {
 	if total > 0 {
 		pct = float64(active) / float64(total) * 100
 	}
-	snap := s.clusterSnapshot()
 	now := time.Now()
 	row := catRow{values: map[string]any{}}
 	row.values["epoch"] = strconv.FormatInt(now.Unix(), 10)
@@ -896,10 +899,16 @@ func (s *Server) catShards(r *http.Request, spec string) ([]catCol, []catRow, *a
 			return nil, nil, &apierr.Error{Type: "index_closed_exception", Reason: "closed (" + idx.Name + ")", Status: 400}
 		}
 	}
+	snap := s.clusterSnapshot()
+	dataNodes := snap.DataNodes()
 	rows := []catRow{}
 	for _, idx := range indices {
 		perShard := docsPerShard(idx)
 		for i := 0; i < idx.NumShards(); i++ {
+			primNode := model.NodeName
+			if len(dataNodes) > 0 {
+				primNode = dataNodes[i%len(dataNodes)].Name
+			}
 			row := catRow{values: map[string]any{}}
 			row.values["index"] = idx.Name
 			row.values["shard"] = strconv.Itoa(i)
@@ -908,7 +917,7 @@ func (s *Server) catShards(r *http.Request, spec string) ([]catCol, []catRow, *a
 			row.values["docs"] = strconv.Itoa(perShard[i])
 			row.values["store"] = formatCatBytes(int64(perShard[i])*64, r.URL.Query().Get("bytes"))
 			row.values["ip"] = nodeHost
-			row.values["node"] = model.NodeName
+			row.values["node"] = primNode
 			row.values["unassigned.reason"] = nil
 			rows = append(rows, row)
 			for rp := 0; rp < idx.NumReplicas(); rp++ {
@@ -916,12 +925,22 @@ func (s *Server) catShards(r *http.Request, spec string) ([]catCol, []catRow, *a
 				replica.values["index"] = idx.Name
 				replica.values["shard"] = strconv.Itoa(i)
 				replica.values["prirep"] = "r"
-				replica.values["state"] = "UNASSIGNED"
-				replica.values["docs"] = nil
-				replica.values["store"] = nil
-				replica.values["ip"] = nil
-				replica.values["node"] = nil
-				replica.values["unassigned.reason"] = "INDEX_CREATED"
+				if snap.MultiNode && rp+1 < len(dataNodes) {
+					repNode := dataNodes[(i+rp+1)%len(dataNodes)].Name
+					replica.values["state"] = "STARTED"
+					replica.values["docs"] = strconv.Itoa(perShard[i])
+					replica.values["store"] = formatCatBytes(int64(perShard[i])*64, r.URL.Query().Get("bytes"))
+					replica.values["ip"] = nodeHost
+					replica.values["node"] = repNode
+					replica.values["unassigned.reason"] = nil
+				} else {
+					replica.values["state"] = "UNASSIGNED"
+					replica.values["docs"] = nil
+					replica.values["store"] = nil
+					replica.values["ip"] = nil
+					replica.values["node"] = nil
+					replica.values["unassigned.reason"] = "INDEX_CREATED"
+				}
 				rows = append(rows, replica)
 			}
 		}
@@ -1156,7 +1175,7 @@ func (s *Server) catAllocation(r *http.Request) ([]catCol, []catRow, *apierr.Err
 		if idx.Closed {
 			continue
 		}
-		h := computeIndexHealth(idx)
+		h := computeIndexHealth(idx, s.clusterSnapshot().DataNodeCount())
 		shards += h.Active
 		unassigned += h.Unassigned
 		assignedBytes += storeBytes(idx)

@@ -243,7 +243,14 @@ async fn handle(
     compression::encode_response(&accept, resp).await
 }
 
-async fn handle_plain(store: Shared, request: axum::extract::Request) -> axum::response::Response {
+pub(crate) fn handle_plain(
+    store: Shared,
+    request: axum::extract::Request,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = axum::response::Response> + Send>> {
+    Box::pin(handle_plain_inner(store, request))
+}
+
+async fn handle_plain_inner(store: Shared, request: axum::extract::Request) -> axum::response::Response {
     let method = request.method().clone();
     let uri = request.uri().clone();
     let headers = request.headers().clone();
@@ -267,6 +274,20 @@ async fn handle_plain(store: Shared, request: axum::extract::Request) -> axum::r
         Ok(b) => b,
         Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
     };
+    let is_internal = headers.get("x-slop-internal").and_then(|v| v.to_str().ok()) == Some("1");
+    if !is_internal && crate::cluster::is_mutating_request(method.as_str(), uri.path()) {
+        let ct = headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let req_uri = uri
+            .path_and_query()
+            .map(|pq| pq.as_str())
+            .unwrap_or_else(|| uri.path());
+        if let Some(resp) = crate::cluster::coordinate_write(method.as_str(), req_uri, ct, body.to_vec()).await {
+            return resp;
+        }
+    }
     let mut opaque_values = headers.get_all("x-opaque-id").iter();
     let opaque_id = opaque_values.next().cloned();
     if opaque_values.next().is_some() {

@@ -741,7 +741,7 @@ func (s *Server) handleIndexDoc(w http.ResponseWriter, r *http.Request, name, id
 	if rv == "true" {
 		resp = append(resp, ojson.KV{"forced_refresh", true})
 	}
-	resp = append(resp, ojson.KV{"_shards", map[string]any{"total": idx.NumShards(), "successful": idx.NumShards(), "failed": 0}},
+	resp = append(resp, ojson.KV{"_shards", s.docWriteShards(idx)},
 		ojson.KV{"_seq_no", seq}, ojson.KV{"_primary_term", int64(1)})
 	if routing != "" {
 		resp = append(resp, ojson.KV{"_routing", routing})
@@ -995,7 +995,7 @@ func (s *Server) handleDeleteDoc(w http.ResponseWriter, r *http.Request, name, i
 		idx.SetVersion(id, ver, false)
 		resp := ojson.Object{
 			{"_index", idx.Name}, {"_id", id}, {"_version", ver}, {"result", "not_found"},
-			{"_shards", map[string]any{"total": idx.NumShards(), "successful": idx.NumShards(), "failed": 0}},
+			{"_shards", s.docWriteShards(idx)},
 			{"_seq_no", seq}, {"_primary_term", int64(1)},
 		}
 		writeJSON(w, 404, resp)
@@ -1014,7 +1014,7 @@ func (s *Server) handleDeleteDoc(w http.ResponseWriter, r *http.Request, name, i
 	if rv == "true" {
 		resp = append(resp, ojson.KV{"forced_refresh", true})
 	}
-	resp = append(resp, ojson.KV{"_shards", map[string]any{"total": idx.NumShards(), "successful": idx.NumShards(), "failed": 0}},
+	resp = append(resp, ojson.KV{"_shards", s.docWriteShards(idx)},
 		ojson.KV{"_seq_no", seq}, ojson.KV{"_primary_term", int64(1)})
 	writeJSON(w, 200, resp)
 }

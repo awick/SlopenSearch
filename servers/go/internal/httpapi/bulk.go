@@ -578,7 +578,7 @@ func appendBulkJSONString(dst []byte, s string) []byte {
 	return dst
 }
 
-func appendBulkOKItem(dst []byte, op, index, id string, version, seq, term int64, result string, status int, forced bool) []byte {
+func appendBulkOKItem(dst []byte, op, index, id string, version, seq, term int64, result string, status int, forced bool, totalShards, succShards int) []byte {
 	dst = append(dst, '{')
 	dst = appendBulkJSONString(dst, op)
 	dst = append(dst, `:{"_index":`...)
@@ -592,7 +592,11 @@ func appendBulkOKItem(dst []byte, op, index, id string, version, seq, term int64
 	if forced {
 		dst = append(dst, `,"forced_refresh":true`...)
 	}
-	dst = append(dst, `,"_shards":{"total":1,"successful":1,"failed":0},"_seq_no":`...)
+	dst = append(dst, `,"_shards":{"total":`...)
+	dst = strconv.AppendInt(dst, int64(totalShards), 10)
+	dst = append(dst, `,"successful":`...)
+	dst = strconv.AppendInt(dst, int64(succShards), 10)
+	dst = append(dst, `,"failed":0},"_seq_no":`...)
 	dst = strconv.AppendInt(dst, seq, 10)
 	dst = append(dst, `,"_primary_term":`...)
 	dst = strconv.AppendInt(dst, term, 10)
@@ -747,7 +751,16 @@ func (s *Server) runBulkIndexInto(dst []byte, idx *model.Index, a bulkAction, id
 		result = "updated"
 		status = 200
 	}
-	return appendBulkOKItem(dst, a.op, idx.Name, id, ver, seq, 1, result, status, rv == "true"), false
+	shTotal, shSucc := 1, 1
+	if snap := s.clusterSnapshot(); snap.MultiNode {
+		dn := snap.DataNodeCount()
+		if dn < 1 {
+			dn = 1
+		}
+		shTotal = 1 + idx.NumReplicas()
+		shSucc = min(shTotal, dn)
+	}
+	return appendBulkOKItem(dst, a.op, idx.Name, id, ver, seq, 1, result, status, rv == "true", shTotal, shSucc), false
 }
 
 func (s *Server) runBulkAction(a bulkAction, rv string, requireAliasURL bool, urlRouting, urlPipeline, urlSource string, access *indexAccess) (any, bool) {

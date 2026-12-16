@@ -184,6 +184,7 @@ pub(crate) struct IndexHealth {
 }
 
 pub(crate) fn compute_index_health(idx: &Index) -> IndexHealth {
+    let data_nodes = (crate::cluster::snapshot().data_node_count() as i64).max(1);
     let mut h = IndexHealth {
         status: "green".to_string(),
         num_shards: idx.num_shards(),
@@ -196,9 +197,11 @@ pub(crate) fn compute_index_health(idx: &Index) -> IndexHealth {
     if idx.closed {
         return h;
     }
+    let assigned_replicas = h.num_replicas.min(data_nodes - 1);
+    let unassigned_per_shard = h.num_replicas - assigned_replicas;
     h.active_primary = h.num_shards;
-    h.active = h.num_shards;
-    h.unassigned = h.num_shards * h.num_replicas;
+    h.active = h.num_shards * (1 + assigned_replicas);
+    h.unassigned = h.num_shards * unassigned_per_shard;
     if h.unassigned > 0 {
         h.status = "yellow".to_string();
     }
@@ -206,18 +209,40 @@ pub(crate) fn compute_index_health(idx: &Index) -> IndexHealth {
         let mut sh = ShardHealth {
             status: "green".to_string(),
             primary_active: true,
-            active_shards: 1,
+            active_shards: 1 + assigned_replicas,
             relocating: 0,
             initializing: 0,
             unassigned: 0,
         };
-        if h.num_replicas > 0 {
+        if unassigned_per_shard > 0 {
             sh.status = "yellow".to_string();
-            sh.unassigned = h.num_replicas;
+            sh.unassigned = unassigned_per_shard;
         }
         h.shards.push(sh);
     }
     h
+}
+
+pub(crate) fn doc_write_shards(idx: &Index) -> Value {
+    let snap = crate::cluster::snapshot();
+    if !snap.multi_node {
+        return json!({"total": idx.num_shards(), "successful": idx.num_shards(), "failed": 0});
+    }
+    let dn = (snap.data_node_count() as i64).max(1);
+    let total = 1 + idx.num_replicas();
+    let succ = total.min(dn);
+    json!({"total": total, "successful": succ, "failed": 0})
+}
+
+pub(crate) fn refresh_shard_counts(idx: &Index) -> (i64, i64) {
+    let snap = crate::cluster::snapshot();
+    if !snap.multi_node {
+        return (idx.num_shards(), idx.num_shards());
+    }
+    let dn = (snap.data_node_count() as i64).max(1);
+    let copies = 1 + idx.num_replicas();
+    let assigned = copies.min(dn);
+    (idx.num_shards() * copies, idx.num_shards() * assigned)
 }
 
 pub(crate) fn worst_status(a: &str, b: &str) -> String {

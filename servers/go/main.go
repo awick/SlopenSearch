@@ -152,6 +152,7 @@ func main() {
 		logger.Error("failed to initialize cluster", "err", err)
 		os.Exit(1)
 	}
+	cm.SetLocalHandler(server)
 	if err := cm.Start(); err != nil {
 		logger.Error("failed to start cluster transport", "err", err)
 		os.Exit(1)

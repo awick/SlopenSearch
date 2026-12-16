@@ -21,19 +21,18 @@ grants and offline backup and restore.
 Both servers now implement multi-node discovery over a separate authenticated
 transport port (`SLOP_TRANSPORT_PORT`, `SLOP_TRANSPORT_TOKEN`, `SLOP_SEED_HOSTS`),
 persistent node identities and voting configuration (`node_meta.json`),
-Raft-style term/vote cluster-manager election, quorum tracking, and cluster/node
-topology endpoints (`servers/slop-cluster.sh`). All **32 `TestTopology`** cases
-in `test_96_multinode.py` pass on four-node Go and Rust clusters.
+Raft-style term/vote cluster-manager election, quorum tracking, cluster-manager
+write forwarding and synchronous peer replication, and multi-node shard
+allocation (`servers/slop-cluster.sh`). All **52 `TestTopology` and
+`TestCoordinating`** cases in `test_96_multinode.py` pass on four-node Go and
+Rust clusters.
 
-- Replicate index metadata through the elected manager, then route writes to the
-  allocated primary. Track each replica's last applied sequence number so a
-  promoted replica can continue confirmed writes. Use `TestCoordinating` and
-  `TestAllocation` to check metadata visibility, routing, replica recovery and
-  `wait_for_active_shards` before enabling automatic primary promotion.
-- Add shard-level search fan-out, partial failures and result reduction. Then
-  exercise node loss and recovery with the rest of `test_96_multinode.py`.
-- Add zone awareness and cross-cluster features after the same-cluster failure
-  cases pass, using `test_97_cross_dc.py` for the acceptance cases.
+- Extend shard allocation, routing tables, preference routing, cluster reroute
+  APIs, `wait_for_active_shards`, and automatic failover/recovery to pass the
+  remaining `TestAllocation`, `TestVotingExclusions`, `TestFailover`, and
+  `TestManagerFailure` suites in `test_96_multinode.py`.
+- Add zone awareness, weighted routing, zone decommission, and cross-cluster
+  search (`test_97_cross_dc.py`) after the same-cluster failure cases pass.
 
 ## Performance
 
