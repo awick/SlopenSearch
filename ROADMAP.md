@@ -45,11 +45,13 @@ opensearch-benchmark workloads (geonames) and a ratio scorecard per commit
 (`make bench-quick`, `make bench-history`). Ordered by impact:
 
 - **Inverted index, doc values, and k-NN.** Go has text and keyword postings,
-  numeric/date and geo indexes, and bounded sorting. Rust has write-time inverted
-  indexes, column-backed sorting and aggregations, and direct evaluation (see
+  compact pointer-free BM25 term-frequency/doc-length stats (`TextFieldStats`)
+  shared with candidate postings, per-request query-token caching, numeric/date
+  and geo indexes, and bounded sorting. Rust has write-time inverted indexes,
+  column-backed sorting and aggregations, and direct evaluation (see
   [docs/engine-design.md](docs/engine-design.md)). Both have compact float32 vector
-  indexes with HNSW. Profile text scoring and first-query costs in Go, and measure
-  recall, latency and memory for larger vector corpora in both engines.
+  indexes with HNSW. Measure recall, latency and memory for larger vector corpora
+  in both engines.
 - **Memory.** Both engines have a parent memory circuit breaker that answers `429`.
   Go has compact `_source`, and Rust stores one parsed source for bulk writes.
   Measure peak RSS and breaker behavior on the 120,000- and 1,000,000-document

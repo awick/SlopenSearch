@@ -26,9 +26,24 @@ type QueryPlan struct {
 	ranges         map[rangeKey]*preparedRange
 	knnResults     map[knnPlanKey]knnPlanResult
 	fieldInfos   map[fieldInfoKey]cachedFieldInfo
+	textStats    map[textStatsPlanKey]*model.TextFieldStats
+	queryTokens  map[queryTokensKey][]string
 	plLookup     *reusableDocLookup
 	docCtx       QueryCtx
 	CheckQuery   func(any) *apierr.Error
+}
+
+type textStatsPlanKey struct {
+	index    *model.Index
+	field    string
+	analyzer string
+}
+
+type queryTokensKey struct {
+	index    *model.Index
+	field    string
+	analyzer string
+	text     string
 }
 
 func (p *QueryPlan) docLookupFor(qc *QueryCtx) *painless.DocMap {

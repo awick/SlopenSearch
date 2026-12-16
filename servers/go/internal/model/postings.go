@@ -28,6 +28,64 @@ type postingsKey struct{ field, variant string }
 type postingsView struct {
 	generation searchCacheGeneration
 	fields     map[postingsKey]postingsField
+	textStats  map[postingsKey]*TextFieldStats
+}
+
+// TextTermPosting stores a 0-based ordinal into Index.Order and its term
+// frequency in that document. Pointer-free so the Go GC skips scanning it.
+type TextTermPosting struct {
+	Ord int32
+	TF  uint32
+}
+
+// TextFieldStats holds compact corpus and per-document BM25 statistics for one
+// analyzed text field of a search view.
+type TextFieldStats struct {
+	N        int
+	SumDL    float64
+	DocLen   []uint32
+	Terms    map[string][]TextTermPosting
+	Ordinals map[string][]int32
+}
+
+// TermOrdinals returns the cached sorted document ordinals map derived from
+// Terms (building it once on demand without re-tokenizing documents).
+func (s *TextFieldStats) TermOrdinals() map[string][]int32 {
+	if s == nil {
+		return nil
+	}
+	if s.Ordinals != nil {
+		return s.Ordinals
+	}
+	ords := make(map[string][]int32, len(s.Terms))
+	for term, list := range s.Terms {
+		out := make([]int32, len(list))
+		for i, p := range list {
+			out[i] = p.Ord
+		}
+		ords[term] = out
+	}
+	s.Ordinals = ords
+	return ords
+}
+
+// TermFreq returns the term frequency of term in the document at ordinal ord
+// using binary search over the sorted postings slice.
+func (s *TextFieldStats) TermFreq(term string, ord int32) uint32 {
+	list := s.Terms[term]
+	lo, hi := 0, len(list)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if list[mid].Ord < ord {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo < len(list) && list[lo].Ord == ord {
+		return list[lo].TF
+	}
+	return 0
 }
 
 type postingsVisitor func([]any, func(string)) bool
@@ -101,6 +159,7 @@ func (idx *Index) FieldPostings(field, variant string, visit func([]any, func(st
 		view = &cache.pending
 		if view.generation.refresh != gen.refresh || view.generation.mapping != gen.mapping {
 			view.fields = nil
+			view.textStats = nil
 		}
 	} else {
 		cache.pending = postingsView{}
@@ -109,6 +168,7 @@ func (idx *Index) FieldPostings(field, variant string, visit func([]any, func(st
 				!idx.updatePostings(view, cache.changes) {
 				view.fields = nil
 			}
+			view.textStats = nil
 			cache.changes, cache.writes = nil, 0
 		}
 	}
@@ -127,6 +187,104 @@ func (idx *Index) FieldPostings(field, variant string, visit func([]any, func(st
 	entry := idx.buildPostings(field, visit)
 	view.fields[key] = entry
 	return entry.terms
+}
+
+// TextFieldStats returns compact BM25 term frequencies, document lengths, and
+// corpus totals for one analyzed field of the current search view.
+func (idx *Index) TextFieldStats(field, analyzer string, visit func([]any, func(string)) bool) *TextFieldStats {
+	if idx.DVGen&snapshotGenerationMask != 0 || (idx.HasStale() && idx.DVGen&searchViewGenerationMask == 0) {
+		return nil
+	}
+	cache := &idx.postings
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	gen := idx.searchCacheGeneration()
+	view := &cache.clean
+	if idx.HasStale() || len(idx.Pending) != 0 {
+		if cache.clean.generation.refresh == gen.refresh && cache.clean.generation.mapping == gen.mapping &&
+			(gen.values&^searchViewGenerationMask)-cache.clean.generation.values == cache.writes {
+			if st, cached := cache.clean.textStats[postingsKey{field, analyzer}]; cached {
+				return st
+			}
+		}
+		view = &cache.pending
+		if view.generation.refresh != gen.refresh || view.generation.mapping != gen.mapping {
+			view.fields = nil
+			view.textStats = nil
+		}
+	} else {
+		cache.pending = postingsView{}
+		if view.generation != gen {
+			if view.generation.mapping != gen.mapping || gen.values-view.generation.values != cache.writes ||
+				!idx.updatePostings(view, cache.changes) {
+				view.fields = nil
+			}
+			view.textStats = nil
+			cache.changes, cache.writes = nil, 0
+		}
+	}
+	view.generation = gen
+	if view.textStats == nil {
+		view.textStats = make(map[postingsKey]*TextFieldStats)
+	}
+	key := postingsKey{field, analyzer}
+	if st, cached := view.textStats[key]; cached {
+		return st
+	}
+	if len(view.textStats) >= 8 {
+		clear(view.textStats)
+	}
+	st := idx.buildTextFieldStats(field, visit)
+	view.textStats[key] = st
+	return st
+}
+
+func (idx *Index) buildTextFieldStats(field string, visit postingsVisitor) *TextFieldStats {
+	terms := make(map[string][]TextTermPosting)
+	docLen := make([]uint32, len(idx.Order))
+	n := 0
+	sumDL := 0.0
+	count := 0
+	var buf [1]any
+	for ordinal, id := range idx.Order {
+		if _, live := idx.Docs[id]; !live {
+			continue
+		}
+		if _, pending := idx.Pending[id]; pending {
+			continue
+		}
+		values, indexed := idx.DocValues[id]
+		if !indexed {
+			return nil
+		}
+		fvals, _ := values.GetInto(field, &buf)
+		if len(fvals) == 0 {
+			continue
+		}
+		n++
+		ord32 := int32(ordinal)
+		var dl uint32
+		tooLarge := false
+		if !visit(fvals, func(term string) {
+			dl++
+			list := terms[term]
+			if k := len(list); k > 0 && list[k-1].Ord == ord32 {
+				list[k-1].TF++
+				return
+			}
+			if count == maxPostings {
+				tooLarge = true
+				return
+			}
+			terms[term] = append(list, TextTermPosting{Ord: ord32, TF: 1})
+			count++
+		}) || tooLarge {
+			return nil
+		}
+		docLen[ordinal] = dl
+		sumDL += float64(dl)
+	}
+	return &TextFieldStats{N: n, SumDL: sumDL, DocLen: docLen, Terms: terms}
 }
 
 func (idx *Index) buildPostings(field string, visit postingsVisitor) postingsField {

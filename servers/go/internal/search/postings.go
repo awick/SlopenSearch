@@ -769,7 +769,7 @@ func textPostings(idx *model.Index, field string) map[string][]int32 {
 	c := QueryCtx{Idx: idx}
 	analyzer := c.indexAnalyzerName(field)
 	analysisIndex := mapping.AnalysisIndex(idx)
-	return idx.FieldPostings(field, "text\x00"+analyzer+"\x00"+string(settings), func(values []any, add func(string)) bool {
+	st := idx.TextFieldStats(field, "text\x00"+analyzer+"\x00"+string(settings), func(values []any, add func(string)) bool {
 		for _, value := range values {
 			s, _ := jsonv.ScalarString(value)
 			for _, token := range analysis.Tokens(analysisIndex, analyzer, s) {
@@ -778,6 +778,7 @@ func textPostings(idx *model.Index, field string) map[string][]int32 {
 		}
 		return true
 	})
+	return st.TermOrdinals()
 }
 
 func inlineKeywordTerms(idx *model.Index, query map[string]any) (string, []string, bool) {

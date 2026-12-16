@@ -2437,6 +2437,18 @@ func setPhraseAnalyzer(q any, analyzer string) {
 
 func (c *QueryCtx) analyzeField(field string, opts any, text string) []string {
 	a := c.analyzerName(field, opts)
+	if c.plan != nil && c.Idx != nil {
+		key := queryTokensKey{c.Idx, field, a, text}
+		if toks, ok := c.plan.queryTokens[key]; ok {
+			return toks
+		}
+		toks := analysis.Terms(mapping.AnalysisIndex(c.Idx), a, text)
+		if c.plan.queryTokens == nil {
+			c.plan.queryTokens = make(map[queryTokensKey][]string, 8)
+		}
+		c.plan.queryTokens[key] = toks
+		return toks
+	}
 	return analysis.Terms(mapping.AnalysisIndex(c.Idx), a, text)
 }
 
@@ -2861,10 +2873,6 @@ func (c *QueryCtx) evalMatch(field string, raw any, boost float64) (bool, float6
 		}
 		return false, 0, nil
 	}
-	vals, present := c.Values(field)
-	if !present {
-		return false, 0, nil
-	}
 	required := 1
 	if m != nil {
 		all := operator == "and"
@@ -2879,6 +2887,60 @@ func (c *QueryCtx) evalMatch(field string, raw any, boost float64) (bool, float6
 	} else if operator == "and" {
 		required = len(qtokens)
 	}
+	hasAnalyzer := false
+	if m != nil {
+		_, hasAnalyzer = m["analyzer"]
+	}
+	if !hasFuzziness && !hasAnalyzer && c.vals.IsNil() && c.Idx != nil && c.docOrdinal > 0 &&
+		ftype != "match_only_text" && (ftype == "" || ftype == "text" || ftype == "search_as_you_type") {
+		if tfi := c.textFieldStats(field); tfi != nil && c.docOrdinal-1 < len(tfi.DocLen) {
+			ord := int32(c.docOrdinal - 1)
+			dl := tfi.DocLen[ord]
+			if dl == 0 || tfi.N == 0 {
+				return false, 0, nil
+			}
+			avgdl := tfi.SumDL / float64(tfi.N)
+			if avgdl == 0 {
+				avgdl = 1
+			}
+			const k1 = 1.2
+			bParam := 0.75
+			if v, ok := def["norms"].(bool); ok && !v {
+				bParam = 0
+			}
+			docsOnly := false
+			if io, _ := def["index_options"].(string); io == "docs" {
+				docsOnly = true
+			}
+			matched := 0
+			bm25 := 0.0
+			dlf := float64(dl)
+			denom := k1 * (1 - bParam + bParam*dlf/avgdl)
+			nf := float64(tfi.N)
+			for _, qt := range qtokens {
+				tf := tfi.TermFreq(qt, ord)
+				if tf == 0 {
+					continue
+				}
+				matched++
+				f := float64(tf)
+				if docsOnly {
+					f = 1
+				}
+				d := float64(len(tfi.Terms[qt]))
+				idf := math.Log(1 + (nf-d+0.5)/(d+0.5))
+				bm25 += idf * f / (f + denom)
+			}
+			if matched >= required {
+				return true, bm25 * boost, nil
+			}
+			return false, 0, nil
+		}
+	}
+	vals, present := c.Values(field)
+	if !present {
+		return false, 0, nil
+	}
 	transpositions := true
 	prefixLength := 0
 	if m != nil {
@@ -2889,11 +2951,12 @@ func (c *QueryCtx) evalMatch(field string, raw any, boost float64) (bool, float6
 			prefixLength = int(pl)
 		}
 	}
-	totalTokens := 0
+	var docToks []string
 	for _, v := range vals {
 		s, _ := jsonv.ScalarString(v)
-		totalTokens += len(c.AnalyzeDocField(field, s))
+		docToks = append(docToks, c.AnalyzeDocField(field, s)...)
 	}
+	totalTokens := len(docToks)
 	norm := 1.0
 	if totalTokens > 0 {
 		norm = 1 / (1 + math.Log1p(float64(totalTokens)))
@@ -2912,28 +2975,22 @@ func (c *QueryCtx) evalMatch(field string, raw any, boost float64) (bool, float6
 			}
 			useFuzzy = fuzz > 0
 		}
-		for _, v := range vals {
-			s, _ := jsonv.ScalarString(v)
-			for _, tok := range c.AnalyzeDocField(field, s) {
-				if tok == qt {
+		for _, tok := range docToks {
+			if tok == qt {
+				found = true
+				break
+			}
+			if useFuzzy {
+				if len([]rune(tok)) <= prefixLength || len([]rune(qt)) <= prefixLength {
+					continue
+				}
+				if string([]rune(tok)[:prefixLength]) != string([]rune(qt)[:prefixLength]) {
+					continue
+				}
+				if fuzzyDistance(tok, qt, transpositions) <= fuzz {
 					found = true
 					break
 				}
-				if useFuzzy {
-					if len([]rune(tok)) <= prefixLength || len([]rune(qt)) <= prefixLength {
-						continue
-					}
-					if string([]rune(tok)[:prefixLength]) != string([]rune(qt)[:prefixLength]) {
-						continue
-					}
-					if fuzzyDistance(tok, qt, transpositions) <= fuzz {
-						found = true
-						break
-					}
-				}
-			}
-			if found {
-				break
 			}
 		}
 		if found {

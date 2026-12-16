@@ -59,6 +59,45 @@ func (c *QueryCtx) fieldMatchedCount(field string, terms []string) int {
 	return n
 }
 
+func textStatsVariant(idx *model.Index, analyzer string) string {
+	settings, err := json.Marshal(idx.Settings)
+	if err != nil {
+		return "text\x00" + analyzer
+	}
+	return "text\x00" + analyzer + "\x00" + string(settings)
+}
+
+func (c *QueryCtx) textFieldStats(field string) *model.TextFieldStats {
+	if c.Idx == nil {
+		return nil
+	}
+	resolved := mapping.ResolveAliasField(c.Idx, field)
+	analyzer := c.indexAnalyzerName(field)
+	key := textStatsPlanKey{c.Idx, resolved, analyzer}
+	if c.plan != nil {
+		if st, ok := c.plan.textStats[key]; ok {
+			return st
+		}
+	}
+	aidx := mapping.AnalysisIndex(c.Idx)
+	st := c.Idx.TextFieldStats(resolved, textStatsVariant(c.Idx, analyzer), func(vals []any, emit func(string)) bool {
+		for _, v := range vals {
+			s, _ := jsonv.ScalarString(v)
+			for _, t := range analysis.Tokens(aidx, analyzer, s) {
+				emit(t.Term)
+			}
+		}
+		return true
+	})
+	if c.plan != nil {
+		if c.plan.textStats == nil {
+			c.plan.textStats = make(map[textStatsPlanKey]*model.TextFieldStats, 4)
+		}
+		c.plan.textStats[key] = st
+	}
+	return st
+}
+
 func (c *QueryCtx) bm25FieldScore(field string, qtokens []string, operator string, boost float64) float64 {
 	if c.Idx == nil || c.ID == "" {
 		return -1
@@ -67,6 +106,48 @@ func (c *QueryCtx) bm25FieldScore(field string, qtokens []string, operator strin
 	ftype, _ := def["type"].(string)
 	if ftype != "" && ftype != "text" && ftype != "match_only_text" && ftype != "search_as_you_type" {
 		return -1
+	}
+	if c.vals.IsNil() && c.docOrdinal > 0 {
+		if tfi := c.textFieldStats(field); tfi != nil && c.docOrdinal-1 < len(tfi.DocLen) {
+			ord := int32(c.docOrdinal - 1)
+			dl := tfi.DocLen[ord]
+			if dl == 0 || tfi.N == 0 {
+				return 0
+			}
+			avgdl := tfi.SumDL / float64(tfi.N)
+			if avgdl == 0 {
+				avgdl = 1
+			}
+			const k1 = 1.2
+			bParam := 0.75
+			if v, ok := def["norms"].(bool); ok && !v {
+				bParam = 0
+			}
+			docsOnly := false
+			if io, _ := def["index_options"].(string); io == "docs" {
+				docsOnly = true
+			}
+			denom := k1 * (1 - bParam + bParam*float64(dl)/avgdl)
+			nf := float64(tfi.N)
+			score := 0.0
+			for _, qt := range qtokens {
+				tf := tfi.TermFreq(qt, ord)
+				if tf == 0 {
+					if operator == "and" {
+						return 0
+					}
+					continue
+				}
+				f := float64(tf)
+				if docsOnly {
+					f = 1
+				}
+				d := float64(len(tfi.Terms[qt]))
+				idf := math.Log(1 + (nf-d+0.5)/(d+0.5))
+				score += idf * f / (f + denom)
+			}
+			return score * boost
+		}
 	}
 	analyzer := c.indexAnalyzerName(field)
 	docTerms := func(vals []any) []string {
