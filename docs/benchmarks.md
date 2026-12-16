@@ -55,7 +55,44 @@ mixed phases each ran twice and every search returned the expected document.
 | Engine | Read-only p95 (ms) | Mixed p95 (ms) | Read-only p99 (ms) | Mixed p99 (ms) |
 |---|---:|---:|---:|---:|
 | Go | 2.9–3.0 | 2.9–3.0 | 4.1–4.8 | 4.7–6.4 |
-| Rust | 2.7–6.3 | 6.6–13.4 | 4.4–8.3 | 40.2–130.8 |
+| Rust (before off-lock bulk & read-locked `after_write`) | 1.30 | 20.72 | 1.68 | 52.55 |
+| Rust (after off-lock bulk & read-locked `after_write`) | 0.84 | 3.86 | 1.02 | 16.22 |
+
+### 2026-12-16 Go text scoring, k-NN (HNSW), and percentiles at scale
+
+Replacing Go's `termStatsFor` (`map[string][]string`) with pointer-free
+`TextFieldStats` (`[]uint32` doc lengths + `[]TextTermPosting`), sharing the
+single-pass text postings build, and caching per-request query tokens on 30,000
+in-memory documents:
+
+| Query | First before → after (ms) | Warm p50 before → after (ms) |
+|---|---:|---:|
+| `match_mid` | 373.42 → 177.06 | 3.26 → 1.56 |
+| `match_freq` | 514.00 → 56.20 | 514.46 → 54.61 |
+| `match_and` | 5.16 → 1.33 | 4.61 → 1.50 |
+| `multi_match` | 346.48 → 143.86 | 187.90 → 75.27 |
+
+Server RSS on that corpus fell from `168.1 MiB` to `119.7 MiB` (`-28.8%`), with
+bit-identical top hits and BM25 scores.
+
+Scale checks from `bench/scale_checks.py` (in-memory, 10,000 × 64-dim L2 vectors
+for k-NN; 40,000 documents across 5 shards for `tdigest` and `hdr` percentiles
+at `p50, p95, p99, p99.9`):
+
+| Engine | k-NN docs/s | Recall@10 | k-NN p50 / p95 (ms) | Filtered p50 (ms) | RSS (MiB) |
+|---|---:|---:|---:|---:|---:|
+| Go | 13,381 | 0.8975 | 3.61 / 7.91 | 8.68 | 153.4 |
+| Rust | 10,832 | 1.0000 | 24.48 / 45.77 | 14.82 | 165.3 |
+
+| Engine | `tdigest` p50 (ms) | `tdigest` max rel err (uniform / skewed / bimodal) | `hdr` p50 (ms) | `hdr` max rel err (uniform / skewed / bimodal) |
+|---|---:|---|---:|---|
+| Go | 0.72–0.94 | 0.074% / 103.002% / 46.261% | 0.80–0.95 | 0.056% / 0.053% / 0.033% |
+| Rust | 0.63–1.09 | 0.074% / 103.002% / 46.261% | 0.69–0.96 | 0.056% / 0.053% / 0.033% |
+
+Go and Rust produce identical `tdigest` and `hdr` percentile estimates across all
+three distributions; `hdr` keeps relative error below `0.06%` even on heavy-tailed
+and bimodal inputs where `tdigest` linear centroid interpolation degrades at the
+distribution jump.
 
 ## 2026-12-14 GeoNames baseline
 

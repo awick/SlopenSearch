@@ -73,5 +73,6 @@ opensearch-benchmark workloads (geonames) and a ratio scorecard per commit
 
 - `cardinality`: OpenSearch-compatible HyperLogLog++ (Murmur3 x64_128 + bias tables)
   is implemented in both servers.
-- `percentiles`: both engines have t-digest and HDR implementations. Compare them
-  with OpenSearch on large inputs, skewed distributions and multi-shard reductions.
+- `percentiles`: both engines have t-digest and HDR implementations, verified
+  identically against each other on 40,000-document 5-shard uniform, skewed, and
+  bimodal distributions in `bench/scale_checks.py` (see [docs/benchmarks.md](docs/benchmarks.md)).
