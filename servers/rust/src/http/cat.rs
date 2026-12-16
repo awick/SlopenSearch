@@ -884,15 +884,16 @@ fn cat_health(store: &Store) -> (Vec<CatCol>, Vec<CatRow>) {
     } else {
         100.0
     };
+    let snap = crate::cluster::snapshot();
     let now = now_millis();
     let mut values = Map::new();
     values.insert("epoch".into(), json!((now / 1000).to_string()));
     values.insert("timestamp".into(), json!(time_of_day()));
-    values.insert("cluster".into(), json!(CLUSTER_NAME));
+    values.insert("cluster".into(), json!(snap.cluster_name));
     values.insert("status".into(), json!(status));
-    values.insert("node.total".into(), json!("1"));
-    values.insert("node.data".into(), json!("1"));
-    values.insert("discovered_cluster_manager".into(), json!("true"));
+    values.insert("node.total".into(), json!(snap.nodes.len().to_string()));
+    values.insert("node.data".into(), json!(snap.data_node_count().to_string()));
+    values.insert("discovered_cluster_manager".into(), json!((!snap.manager_id.is_empty()).to_string()));
     values.insert("shards".into(), json!(total.to_string()));
     values.insert("pri".into(), json!(pri.to_string()));
     values.insert("relo".into(), json!("0"));
@@ -1148,30 +1149,33 @@ fn cat_nodes_columns() -> Vec<CatCol> {
 
 fn cat_nodes(req: &Req) -> (Vec<CatCol>, Vec<CatRow>) {
     let full_id = req.bool_param("full_id");
-    let mut values = Map::new();
-    values.insert("ip".into(), json!(NODE_HOST));
-    values.insert("heap.percent".into(), json!("12"));
-    values.insert("ram.percent".into(), json!("40"));
-    values.insert("cpu".into(), json!("5"));
-    values.insert("load_1m".into(), json!("0.50"));
-    values.insert("load_5m".into(), json!("0.40"));
-    values.insert("load_15m".into(), json!("0.30"));
-    values.insert("node.role".into(), json!("dimr"));
-    values.insert(
-        "node.roles".into(),
-        json!("cluster_manager,data,ingest,remote_cluster_client"),
-    );
-    values.insert("cluster_manager".into(), json!("*"));
-    values.insert("master".into(), json!("*"));
-    values.insert("name".into(), json!(NODE_NAME));
-    if full_id {
-        values.insert("id".into(), json!(NODE_ID));
-    } else {
-        let id = if NODE_ID.len() > 4 { &NODE_ID[..4] } else { NODE_ID };
-        values.insert("id".into(), json!(id));
+    let snap = crate::cluster::snapshot();
+    let mut rows = Vec::with_capacity(snap.nodes.len());
+    for n in &snap.nodes {
+        let mut values = Map::new();
+        values.insert("ip".into(), json!(NODE_HOST));
+        values.insert("heap.percent".into(), json!("12"));
+        values.insert("ram.percent".into(), json!("40"));
+        values.insert("cpu".into(), json!("5"));
+        values.insert("load_1m".into(), json!("0.50"));
+        values.insert("load_5m".into(), json!("0.40"));
+        values.insert("load_15m".into(), json!("0.30"));
+        values.insert("node.role".into(), json!(n.role_letters()));
+        values.insert("node.roles".into(), json!(n.roles.join(",")));
+        let cm = if n.id == snap.manager_id { "*" } else { "-" };
+        values.insert("cluster_manager".into(), json!(cm));
+        values.insert("master".into(), json!(cm));
+        values.insert("name".into(), json!(n.name));
+        if full_id {
+            values.insert("id".into(), json!(n.id));
+        } else {
+            let id = if n.id.len() > 4 { &n.id[..4] } else { &n.id };
+            values.insert("id".into(), json!(id));
+        }
+        values.insert("version".into(), json!(NODE_VERSION));
+        rows.push(CatRow { values });
     }
-    values.insert("version".into(), json!(NODE_VERSION));
-    (cat_nodes_columns(), vec![CatRow { values }])
+    (cat_nodes_columns(), rows)
 }
 
 fn cat_cluster_manager() -> (Vec<CatCol>, Vec<CatRow>) {
@@ -1181,12 +1185,16 @@ fn cat_cluster_manager() -> (Vec<CatCol>, Vec<CatRow>) {
         col("ip", &["i"], "ip address"),
         col("node", &["n"], "node name"),
     ];
-    let mut values = Map::new();
-    values.insert("id".into(), json!(NODE_ID));
-    values.insert("host".into(), json!(NODE_HOST));
-    values.insert("ip".into(), json!(NODE_HOST));
-    values.insert("node".into(), json!(NODE_NAME));
-    (cols, vec![CatRow { values }])
+    let snap = crate::cluster::snapshot();
+    if let Some(mgr) = snap.node_by_id(&snap.manager_id) {
+        let mut values = Map::new();
+        values.insert("id".into(), json!(mgr.id));
+        values.insert("host".into(), json!(NODE_HOST));
+        values.insert("ip".into(), json!(NODE_HOST));
+        values.insert("node".into(), json!(mgr.name));
+        return (cols, vec![CatRow { values }]);
+    }
+    (cols, vec![])
 }
 
 fn cat_node_attrs() -> (Vec<CatCol>, Vec<CatRow>) {
@@ -1197,13 +1205,27 @@ fn cat_node_attrs() -> (Vec<CatCol>, Vec<CatRow>) {
         col("attr", &["a"], "attribute name"),
         col("value", &["v"], "attribute value"),
     ];
-    let mut values = Map::new();
-    values.insert("node".into(), json!(NODE_NAME));
-    values.insert("host".into(), json!(NODE_HOST));
-    values.insert("ip".into(), json!(NODE_HOST));
-    values.insert("attr".into(), json!("shard_indexing_pressure_enabled"));
-    values.insert("value".into(), json!("true"));
-    (cols, vec![CatRow { values }])
+    let snap = crate::cluster::snapshot();
+    let mut rows = Vec::new();
+    for n in &snap.nodes {
+        let mut base = Map::new();
+        base.insert("node".into(), json!(n.name));
+        base.insert("host".into(), json!(NODE_HOST));
+        base.insert("ip".into(), json!(NODE_HOST));
+        base.insert("attr".into(), json!("shard_indexing_pressure_enabled"));
+        base.insert("value".into(), json!("true"));
+        rows.push(CatRow { values: base });
+        for (k, v) in &n.attrs {
+            let mut values = Map::new();
+            values.insert("node".into(), json!(n.name));
+            values.insert("host".into(), json!(NODE_HOST));
+            values.insert("ip".into(), json!(NODE_HOST));
+            values.insert("attr".into(), json!(k));
+            values.insert("value".into(), json!(v));
+            rows.push(CatRow { values });
+        }
+    }
+    (cols, rows)
 }
 
 fn cat_plugins() -> (Vec<CatCol>, Vec<CatRow>) {

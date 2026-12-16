@@ -35,6 +35,7 @@ const NODE_INFO_METRICS: &[&str] = &[
     "indices",
     "search_pipelines",
     "_none",
+    "none",
     "usage",
     "stats",
     "hot_threads",
@@ -347,11 +348,8 @@ pub fn handle_nodes(_store: &mut Store, req: &Req, rest: &[String]) -> Response 
     if rest2.len() > 1 {
         return bare_no_handler(req);
     }
-    if !selector.is_empty() && !nodes_selector_matches(&selector) {
-        return json_response(200, empty_nodes_response());
-    }
     let metric = if rest2.is_empty() { "" } else { rest2[0].as_str() };
-    write_node_info(req, metric)
+    write_node_info(req, &selector, metric)
 }
 
 fn nodes_selector_matches(selector: &str) -> bool {
@@ -377,9 +375,21 @@ fn nodes_selector_matches(selector: &str) -> bool {
     false
 }
 
-fn write_node_info(req: &Req, metric: &str) -> Response {
+fn write_node_info(req: &Req, selector: &str, metric: &str) -> Response {
     if req.method != "GET" && req.method != "HEAD" {
         return method_not_allowed(req, &["GET"]);
+    }
+    let snap = crate::cluster::snapshot();
+    let selected = crate::cluster::select_nodes(&snap.nodes, &snap.local.id, &snap.manager_id, selector);
+    if selected.is_empty() {
+        return json_response(
+            200,
+            json!({
+                "_nodes": {"total": 0, "successful": 0, "failed": 0},
+                "cluster_name": snap.cluster_name,
+                "nodes": {},
+            }),
+        );
     }
     let defaults = [
         "settings",
@@ -404,6 +414,7 @@ fn write_node_info(req: &Req, metric: &str) -> Response {
                 NODE_INFO_METRICS.contains(m)
                     && *m != "all"
                     && *m != "_none"
+                    && *m != "none"
                     && *m != "usage"
                     && *m != "stats"
                     && *m != "hot_threads"
@@ -411,23 +422,39 @@ fn write_node_info(req: &Req, metric: &str) -> Response {
             .map(|s| s.to_string())
             .collect()
     };
-    let mut info = node_info_base();
     let human = req.bool_param("human");
-    for m in &metrics {
-        if m == "jvm" {
-            info.insert("jvm".to_string(), node_jvm_info(human));
-            continue;
+    let mut nodes_map = Map::new();
+    for n in &selected {
+        let mut info = node_info_base();
+        info.insert("name".into(), json!(n.name));
+        info.insert("roles".into(), json!(n.roles));
+        if !n.transport_addr.is_empty() {
+            info.insert("transport_address".into(), json!(n.transport_addr));
         }
-        for (k, v) in node_info_for_metric(m) {
-            info.insert(k, v);
+        let mut attrs = node_attributes();
+        if let Some(obj) = attrs.as_object_mut() {
+            for (k, v) in &n.attrs {
+                obj.insert(k.clone(), json!(v));
+            }
         }
+        info.insert("attributes".into(), attrs);
+        for m in &metrics {
+            if m == "jvm" {
+                info.insert("jvm".to_string(), node_jvm_info(human));
+                continue;
+            }
+            for (k, v) in node_info_for_metric(m) {
+                info.insert(k, v);
+            }
+        }
+        nodes_map.insert(n.id.clone(), Value::Object(info));
     }
     json_response(
         200,
         json!({
-            "_nodes": {"total": 1, "successful": 1, "failed": 0},
-            "cluster_name": CLUSTER_NAME,
-            "nodes": {NODE_ID: Value::Object(info)},
+            "_nodes": {"total": selected.len(), "successful": selected.len(), "failed": 0},
+            "cluster_name": snap.cluster_name,
+            "nodes": Value::Object(nodes_map),
         }),
     )
 }

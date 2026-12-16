@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"slopensearch/internal/apierr"
+	"slopensearch/internal/cluster"
 	"slopensearch/internal/ingest"
 	"slopensearch/internal/model"
 	"slopensearch/internal/wildcard"
@@ -18,7 +19,7 @@ var nodeInfoMetrics = map[string]bool{
 	"all": true, "settings": true, "os": true, "process": true, "jvm": true,
 	"thread_pool": true, "transport": true, "http": true, "plugins": true,
 	"ingest": true, "aggregations": true, "indices": true, "search_pipelines": true,
-	"_none": true, "usage": true, "stats": true, "hot_threads": true,
+	"_none": true, "none": true, "usage": true, "stats": true, "hot_threads": true,
 }
 
 var nodeStatsMetrics = map[string]bool{
@@ -287,15 +288,11 @@ func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request, rest []stri
 		writeNoHandler(w, r)
 		return
 	}
-	if selector != "" && !nodesSelectorMatches(selector) {
-		writeJSON(w, 200, emptyNodesResponse())
-		return
-	}
 	metric := ""
 	if len(rest2) == 1 {
 		metric = rest2[0]
 	}
-	s.writeNodeInfo(w, r, metric)
+	s.writeNodeInfo(w, r, selector, metric)
 }
 
 func nodesSelectorMatches(selector string) bool {
@@ -317,9 +314,19 @@ func nodesSelectorMatches(selector string) bool {
 	return false
 }
 
-func (s *Server) writeNodeInfo(w http.ResponseWriter, r *http.Request, metric string) {
+func (s *Server) writeNodeInfo(w http.ResponseWriter, r *http.Request, selector, metric string) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		methodNotAllowed(w, r, "GET")
+		return
+	}
+	snap := s.clusterSnapshot()
+	selected := cluster.SelectNodes(snap.Nodes, snap.Local.ID, snap.ManagerID, selector)
+	if len(selected) == 0 {
+		writeJSON(w, 200, map[string]any{
+			"_nodes":       map[string]any{"total": 0, "successful": 0, "failed": 0},
+			"cluster_name": snap.ClusterName,
+			"nodes":        map[string]any{},
+		})
 		return
 	}
 	metrics := []string{}
@@ -327,26 +334,40 @@ func (s *Server) writeNodeInfo(w http.ResponseWriter, r *http.Request, metric st
 		metrics = []string{"settings", "os", "process", "jvm", "thread_pool", "transport", "http", "plugins", "ingest", "aggregations", "search_pipelines", "indices"}
 	} else {
 		for _, m := range strings.Split(metric, ",") {
-			if nodeInfoMetrics[m] && m != "all" && m != "_none" && m != "usage" && m != "stats" && m != "hot_threads" {
+			if nodeInfoMetrics[m] && m != "all" && m != "_none" && m != "none" && m != "usage" && m != "stats" && m != "hot_threads" {
 				metrics = append(metrics, m)
 			}
 		}
 	}
-	info := nodeInfoBase()
 	human := paramBool(r, "human")
-	for _, m := range metrics {
-		if m == "jvm" {
-			info["jvm"] = nodeJVMInfo(human)
-			continue
+	nodesOut := make(map[string]any, len(selected))
+	for _, n := range selected {
+		info := nodeInfoBase()
+		info["name"] = n.Name
+		info["roles"] = n.Roles
+		if n.TransportAddr != "" {
+			info["transport_address"] = n.TransportAddr
 		}
-		for k, v := range s.nodeInfoForMetric(m) {
-			info[k] = v
+		attrs := nodeAttributes()
+		for k, v := range n.Attrs {
+			attrs[k] = v
 		}
+		info["attributes"] = attrs
+		for _, m := range metrics {
+			if m == "jvm" {
+				info["jvm"] = nodeJVMInfo(human)
+				continue
+			}
+			for k, v := range s.nodeInfoForMetric(m) {
+				info[k] = v
+			}
+		}
+		nodesOut[n.ID] = info
 	}
 	writeJSON(w, 200, map[string]any{
-		"_nodes":       map[string]any{"total": 1, "successful": 1, "failed": 0},
-		"cluster_name": model.ClusterName,
-		"nodes":        map[string]any{model.NodeID: info},
+		"_nodes":       map[string]any{"total": len(selected), "successful": len(selected), "failed": 0},
+		"cluster_name": snap.ClusterName,
+		"nodes":        nodesOut,
 	})
 }
 

@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"slopensearch/internal/cluster"
 	"slopensearch/internal/httpapi"
 )
 
@@ -146,6 +147,17 @@ func main() {
 		logger.Error("failed to open persistence", "dir", cfg.dataDir, "err", err)
 		os.Exit(1)
 	}
+	cm, err := cluster.New(cluster.ConfigFromEnv(addr, cfg.dataDir, cfg.inMemory))
+	if err != nil {
+		logger.Error("failed to initialize cluster", "err", err)
+		os.Exit(1)
+	}
+	if err := cm.Start(); err != nil {
+		logger.Error("failed to start cluster transport", "err", err)
+		os.Exit(1)
+	}
+	defer cm.Stop()
+	server.SetCluster(cm)
 	if cfg.pprofAddr != "" {
 		go func() {
 			logger.Info("pprof listening", "addr", cfg.pprofAddr)

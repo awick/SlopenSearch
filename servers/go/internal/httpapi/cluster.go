@@ -164,8 +164,32 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request, indexSpec 
 				timedOut = true
 			}
 		}
+	}
+	snap := s.clusterSnapshot()
+	if snap.MultiNode {
+		needNodes := q.Get("wait_for_nodes")
+		if snap.ManagerID == "" || (needNodes != "" && !waitForNodesSatisfied(needNodes, len(snap.Nodes))) {
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				time.Sleep(100 * time.Millisecond)
+				snap = s.clusterSnapshot()
+				if snap.ManagerID != "" && (needNodes == "" || waitForNodesSatisfied(needNodes, len(snap.Nodes))) {
+					break
+				}
+			}
+		}
+		if snap.ManagerID == "" {
+			writeError(w, &apierr.Error{
+				Type:   "master_not_discovered_exception",
+				Reason: "ClusterBlockException[blocked by: [SERVICE_UNAVAILABLE/1/state not recovered / initialized];]",
+				Status: 503,
+			})
+			return
+		}
+	}
+	if !timedOut {
 		if v := q.Get("wait_for_nodes"); v != "" {
-			if !waitForNodesSatisfied(v, 1) {
+			if !waitForNodesSatisfied(v, len(snap.Nodes)) {
 				timedOut = true
 			}
 		}
@@ -176,15 +200,16 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request, indexSpec 
 	if total > 0 {
 		pct = float64(totalActive) / float64(total) * 100
 	}
+	discovered := snap.ManagerID != ""
 
 	body := map[string]any{
-		"cluster_name":                     model.ClusterName,
+		"cluster_name":                     snap.ClusterName,
 		"status":                           status,
 		"timed_out":                        timedOut,
-		"number_of_nodes":                  1,
-		"number_of_data_nodes":             1,
-		"discovered_master":                true,
-		"discovered_cluster_manager":       true,
+		"number_of_nodes":                  len(snap.Nodes),
+		"number_of_data_nodes":             snap.DataNodeCount(),
+		"discovered_master":                discovered,
+		"discovered_cluster_manager":       discovered,
 		"active_primary_shards":            totalPrim,
 		"active_shards":                    totalActive,
 		"relocating_shards":                0,
@@ -272,16 +297,27 @@ func waitForNodesSatisfied(expr string, nodes int) bool {
 // -------------------------------------------------------------------- state
 
 func (s *Server) stateNodes() map[string]any {
-	return map[string]any{
-		model.NodeID: map[string]any{
-			"name":              model.NodeName,
+	snap := s.clusterSnapshot()
+	out := make(map[string]any, len(snap.Nodes))
+	for _, n := range snap.Nodes {
+		attrs := nodeAttributes()
+		for k, v := range n.Attrs {
+			attrs[k] = v
+		}
+		taddr := n.TransportAddr
+		if taddr == "" {
+			taddr = nodeTransport
+		}
+		out[n.ID] = map[string]any{
+			"name":              n.Name,
 			"ephemeral_id":      nodeEphemeral,
-			"transport_address": nodeTransport,
-			"attributes":        nodeAttributes(),
-			"roles":             nodeRoles(),
+			"transport_address": taddr,
+			"attributes":        attrs,
+			"roles":             n.Roles,
 			"version":           model.NodeVersion,
-		},
+		}
 	}
+	return out
 }
 
 func (s *Server) handleClusterState(w http.ResponseWriter, r *http.Request, metrics, indexSpec string) {
@@ -305,19 +341,20 @@ func (s *Server) handleClusterState(w http.ResponseWriter, r *http.Request, metr
 	if requested["master_node"] {
 		w.Header().Set("Warning", `299 OpenSearch-3.9.0-00000000 "[cluster_manager_node] is deprecated"`)
 	}
+	snap := s.clusterSnapshot()
 	body := map[string]any{
-		"cluster_name": model.ClusterName,
-		"cluster_uuid": model.ClusterUUID,
+		"cluster_name": snap.ClusterName,
+		"cluster_uuid": snap.ClusterUUID,
 	}
 	if requested["version"] {
 		body["version"] = s.StateVersion
 		body["state_uuid"] = stateUUIDConst
 	}
 	if requested["master_node"] {
-		body["master_node"] = model.NodeID
+		body["master_node"] = snap.ManagerID
 	}
 	if requested["cluster_manager_node"] {
-		body["cluster_manager_node"] = model.NodeID
+		body["cluster_manager_node"] = snap.ManagerID
 	}
 	if requested["nodes"] {
 		body["nodes"] = s.stateNodes()
@@ -388,10 +425,21 @@ func (s *Server) buildStateMetadata(indices []*model.Index) map[string]any {
 			"aliases":            aliases,
 		}
 	}
+	snap := s.clusterSnapshot()
+	excl := make([]any, 0, len(snap.VotingConfigExclusions))
+	for _, e := range snap.VotingConfigExclusions {
+		excl = append(excl, map[string]any{"node_id": e.NodeID, "node_name": e.NodeName})
+	}
 	return map[string]any{
-		"cluster_uuid": model.ClusterUUID,
-		"templates":    map[string]any{},
-		"indices":      idxMap,
+		"cluster_uuid": snap.ClusterUUID,
+		"cluster_coordination": map[string]any{
+			"term":                     snap.Term,
+			"last_committed_config":    snap.LastCommittedConfig,
+			"last_accepted_config":     snap.LastAcceptedConfig,
+			"voting_config_exclusions": excl,
+		},
+		"templates": map[string]any{},
+		"indices":   idxMap,
 	}
 }
 

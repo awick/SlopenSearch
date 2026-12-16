@@ -725,15 +725,16 @@ func (s *Server) catHealth(r *http.Request) ([]catCol, []catRow) {
 	if total > 0 {
 		pct = float64(active) / float64(total) * 100
 	}
+	snap := s.clusterSnapshot()
 	now := time.Now()
 	row := catRow{values: map[string]any{}}
 	row.values["epoch"] = strconv.FormatInt(now.Unix(), 10)
 	row.values["timestamp"] = now.Format("15:04:05")
-	row.values["cluster"] = model.ClusterName
+	row.values["cluster"] = snap.ClusterName
 	row.values["status"] = status
-	row.values["node.total"] = "1"
-	row.values["node.data"] = "1"
-	row.values["discovered_cluster_manager"] = "true"
+	row.values["node.total"] = strconv.Itoa(len(snap.Nodes))
+	row.values["node.data"] = strconv.Itoa(snap.DataNodeCount())
+	row.values["discovered_cluster_manager"] = strconv.FormatBool(snap.ManagerID != "")
 	row.values["shards"] = strconv.Itoa(total)
 	row.values["pri"] = strconv.Itoa(pri)
 	row.values["relo"] = "0"
@@ -973,30 +974,35 @@ func catNodesColumns() []catCol {
 
 func (s *Server) catNodes(r *http.Request) ([]catCol, []catRow) {
 	fullID := paramBool(r, "full_id")
-	row := catRow{values: map[string]any{}}
-	row.values["ip"] = nodeHost
-	row.values["heap.percent"] = "12"
-	row.values["ram.percent"] = "40"
-	row.values["cpu"] = "5"
-	row.values["load_1m"] = "0.50"
-	row.values["load_5m"] = "0.40"
-	row.values["load_15m"] = "0.30"
-	row.values["node.role"] = nodeShortRoles()
-	row.values["node.roles"] = "cluster_manager,data,ingest,remote_cluster_client"
-	row.values["cluster_manager"] = "*"
-	row.values["master"] = "*"
-	row.values["name"] = model.NodeName
-	if fullID {
-		row.values["id"] = model.NodeID
-	} else {
-		id := model.NodeID
-		if len(id) > 4 {
+	snap := s.clusterSnapshot()
+	rows := make([]catRow, 0, len(snap.Nodes))
+	for _, n := range snap.Nodes {
+		row := catRow{values: map[string]any{}}
+		row.values["ip"] = nodeHost
+		row.values["heap.percent"] = "12"
+		row.values["ram.percent"] = "40"
+		row.values["cpu"] = "5"
+		row.values["load_1m"] = "0.50"
+		row.values["load_5m"] = "0.40"
+		row.values["load_15m"] = "0.30"
+		row.values["node.role"] = n.RoleLetters()
+		row.values["node.roles"] = strings.Join(n.Roles, ",")
+		cm := "-"
+		if n.ID == snap.ManagerID {
+			cm = "*"
+		}
+		row.values["cluster_manager"] = cm
+		row.values["master"] = cm
+		row.values["name"] = n.Name
+		id := n.ID
+		if !fullID && len(id) > 4 {
 			id = id[:4]
 		}
 		row.values["id"] = id
+		row.values["version"] = model.NodeVersion
+		rows = append(rows, row)
 	}
-	row.values["version"] = model.NodeVersion
-	return catNodesColumns(), []catRow{row}
+	return catNodesColumns(), rows
 }
 
 func (s *Server) catClusterManager(r *http.Request) ([]catCol, []catRow) {
@@ -1006,10 +1012,13 @@ func (s *Server) catClusterManager(r *http.Request) ([]catCol, []catRow) {
 		{key: "ip", aliases: []string{"i"}, desc: "ip address"},
 		{key: "node", aliases: []string{"n"}, desc: "node name"},
 	}
-	row := catRow{values: map[string]any{
-		"id": model.NodeID, "host": nodeHost, "ip": nodeHost, "node": model.NodeName,
-	}}
-	return cols, []catRow{row}
+	snap := s.clusterSnapshot()
+	if mgr, ok := snap.NodeByID(snap.ManagerID); ok {
+		return cols, []catRow{{values: map[string]any{
+			"id": mgr.ID, "host": nodeHost, "ip": nodeHost, "node": mgr.Name,
+		}}}
+	}
+	return cols, nil
 }
 
 func (s *Server) catNodeAttrs(r *http.Request) ([]catCol, []catRow) {
@@ -1020,11 +1029,26 @@ func (s *Server) catNodeAttrs(r *http.Request) ([]catCol, []catRow) {
 		{key: "attr", aliases: []string{"a"}, desc: "attribute name"},
 		{key: "value", aliases: []string{"v"}, desc: "attribute value"},
 	}
-	row := catRow{values: map[string]any{
-		"node": model.NodeName, "host": nodeHost, "ip": nodeHost,
-		"attr": "shard_indexing_pressure_enabled", "value": "true",
-	}}
-	return cols, []catRow{row}
+	snap := s.clusterSnapshot()
+	rows := []catRow{}
+	for _, n := range snap.Nodes {
+		rows = append(rows, catRow{values: map[string]any{
+			"node": n.Name, "host": nodeHost, "ip": nodeHost,
+			"attr": "shard_indexing_pressure_enabled", "value": "true",
+		}})
+		keys := make([]string, 0, len(n.Attrs))
+		for k := range n.Attrs {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			rows = append(rows, catRow{values: map[string]any{
+				"node": n.Name, "host": nodeHost, "ip": nodeHost,
+				"attr": k, "value": n.Attrs[k],
+			}})
+		}
+	}
+	return cols, rows
 }
 
 func catPlugins(r *http.Request) ([]catCol, []catRow) {

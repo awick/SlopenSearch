@@ -18,15 +18,13 @@ grants and offline backup and restore.
 
 ## Multiple nodes
 
-Both servers are single-node; `test_96_multinode.py` and `test_97_cross_dc.py` are not
-implemented. In the 2026-12-16 reference run, all 52 `TestTopology` and
-`TestCoordinating` cases passed on a four-node OpenSearch 3.9.0 cluster.
+Both servers now implement multi-node discovery over a separate authenticated
+transport port (`SLOP_TRANSPORT_PORT`, `SLOP_TRANSPORT_TOKEN`, `SLOP_SEED_HOSTS`),
+persistent node identities and voting configuration (`node_meta.json`),
+Raft-style term/vote cluster-manager election, quorum tracking, and cluster/node
+topology endpoints (`servers/slop-cluster.sh`). All **32 `TestTopology`** cases
+in `test_96_multinode.py` pass on four-node Go and Rust clusters.
 
-- Start with `TestTopology` in `test_96_multinode.py`. Give each node a persistent
-  identity, discover peers over a separate authenticated transport, and persist
-  the voting configuration and election term. All nodes should report the same
-  committed cluster UUID and manager. A partition without a voting majority
-  must stop acknowledging cluster-state changes.
 - Replicate index metadata through the elected manager, then route writes to the
   allocated primary. Track each replica's last applied sequence number so a
   promoted replica can continue confirmed writes. Use `TestCoordinating` and

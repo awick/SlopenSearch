@@ -1,0 +1,875 @@
+//! Multi-node identity, peer discovery over a separate authenticated transport
+//! port, Raft-style term/vote cluster-manager election, quorum tracking, and
+//! live node membership.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::Engine;
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::{Deserialize, Serialize};
+
+use crate::model::{CLUSTER_NAME, CLUSTER_UUID, NODE_ID, NODE_NAME};
+use crate::resp::glob_match;
+
+static CLUSTER: OnceLock<Arc<ClusterManager>> = OnceLock::new();
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NodeInfo {
+    pub id: String,
+    pub name: String,
+    pub roles: Vec<String>,
+    pub attrs: BTreeMap<String, String>,
+    pub http_addr: String,
+    pub transport_addr: String,
+    pub cluster_name: String,
+}
+
+impl NodeInfo {
+    pub fn has_role(&self, role: &str) -> bool {
+        let target = if role == "master" { "cluster_manager" } else { role };
+        self.roles.iter().any(|r| r == target)
+    }
+
+    pub fn role_letters(&self) -> String {
+        let mut s = String::new();
+        if self.has_role("data") {
+            s.push('d');
+        }
+        if self.has_role("ingest") {
+            s.push('i');
+        }
+        if self.has_role("cluster_manager") {
+            s.push('m');
+        }
+        if self.has_role("remote_cluster_client") {
+            s.push('r');
+        }
+        if s.is_empty() {
+            "-".to_string()
+        } else {
+            s
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VotingExclusion {
+    pub node_id: String,
+    pub node_name: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    pub multi_node: bool,
+    pub cluster_name: String,
+    pub cluster_uuid: String,
+    pub term: i64,
+    pub manager_id: String,
+    pub has_quorum: bool,
+    pub local: NodeInfo,
+    pub nodes: Vec<NodeInfo>,
+    pub last_committed_config: Vec<String>,
+    pub last_accepted_config: Vec<String>,
+    pub voting_config_exclusions: Vec<VotingExclusion>,
+}
+
+impl Snapshot {
+    pub fn data_node_count(&self) -> usize {
+        self.nodes.iter().filter(|n| n.has_role("data")).count()
+    }
+
+    pub fn node_by_id(&self, id: &str) -> Option<&NodeInfo> {
+        self.nodes.iter().find(|n| n.id == id)
+    }
+}
+
+pub fn select_nodes(nodes: &[NodeInfo], local_id: &str, manager_id: &str, selector: &str) -> Vec<NodeInfo> {
+    if selector.is_empty() {
+        return nodes.to_vec();
+    }
+    let mut selected: HashSet<&str> = HashSet::new();
+    let by_id: HashMap<&str, &NodeInfo> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    for raw in selector.split(',') {
+        let tok = raw.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        match tok {
+            "_all" | "*" => {
+                for n in nodes {
+                    selected.insert(n.id.as_str());
+                }
+                continue;
+            }
+            "_local" => {
+                if by_id.contains_key(local_id) {
+                    selected.insert(local_id);
+                }
+                continue;
+            }
+            "_cluster_manager" | "_master" => {
+                if !manager_id.is_empty() && by_id.contains_key(manager_id) {
+                    selected.insert(manager_id);
+                }
+                continue;
+            }
+            _ => {}
+        }
+        if let Some((k, v)) = tok.split_once(':') {
+            if !k.is_empty() {
+                if v == "true" || v == "false" {
+                    let want = v == "true";
+                    if matches!(k, "cluster_manager" | "master" | "data" | "ingest" | "remote_cluster_client") {
+                        for n in nodes {
+                            if n.has_role(k) {
+                                if want {
+                                    selected.insert(n.id.as_str());
+                                } else {
+                                    selected.remove(n.id.as_str());
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+                for n in nodes {
+                    if n.attrs.get(k).map(String::as_str) == Some(v) {
+                        selected.insert(n.id.as_str());
+                    }
+                }
+                continue;
+            }
+        }
+        if tok.starts_with('_') {
+            continue;
+        }
+        let wild = tok.contains('*') || tok.contains('?');
+        for n in nodes {
+            if n.id == tok || n.name == tok || (wild && (glob_match(tok, &n.id) || glob_match(tok, &n.name))) {
+                selected.insert(n.id.as_str());
+            }
+        }
+    }
+    nodes
+        .iter()
+        .filter(|n| selected.contains(n.id.as_str()))
+        .cloned()
+        .collect()
+}
+
+#[derive(Clone)]
+pub struct Config {
+    pub data_dir: Option<PathBuf>,
+    pub cluster_name: String,
+    pub node_name: String,
+    pub roles: Vec<String>,
+    pub attrs: BTreeMap<String, String>,
+    pub http_addr: String,
+    pub transport_addr: String,
+    pub transport_token: String,
+    pub seed_hosts: Vec<String>,
+    pub initial_manager_nodes: Vec<String>,
+}
+
+impl Config {
+    pub fn from_env(http_addr: &str) -> Self {
+        let in_memory = std::env::var("SLOP_IN_MEMORY")
+            .ok()
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+        let data_dir = if in_memory {
+            None
+        } else {
+            let dir = std::env::var("SLOP_DATA_DIR").unwrap_or_else(|_| "data".to_string());
+            if dir.trim().is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(dir))
+            }
+        };
+        let cluster_name = std::env::var("SLOP_CLUSTER_NAME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| CLUSTER_NAME.to_string());
+        let node_name = std::env::var("SLOP_NODE_NAME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| NODE_NAME.to_string());
+        let roles = match std::env::var("SLOP_NODE_ROLES") {
+            Ok(raw) if !raw.trim().is_empty() => raw
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            _ => vec![
+                "cluster_manager".to_string(),
+                "data".to_string(),
+                "ingest".to_string(),
+                "remote_cluster_client".to_string(),
+            ],
+        };
+        let mut attrs = BTreeMap::new();
+        if let Ok(raw) = std::env::var("SLOP_NODE_ATTRS") {
+            for pair in raw.split(',') {
+                if let Some((k, v)) = pair.trim().split_once('=') {
+                    let k = k.trim();
+                    if !k.is_empty() {
+                        attrs.insert(k.to_string(), v.trim().to_string());
+                    }
+                }
+            }
+        }
+        let transport_port = std::env::var("SLOP_TRANSPORT_PORT").unwrap_or_default();
+        let transport_host = std::env::var("SLOP_TRANSPORT_HOST")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "127.0.0.1".to_string());
+        let transport_addr = if transport_port.trim().is_empty() {
+            String::new()
+        } else {
+            format!("{}:{}", transport_host.trim(), transport_port.trim())
+        };
+        let seed_hosts = std::env::var("SLOP_SEED_HOSTS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let initial_manager_nodes = std::env::var("SLOP_INITIAL_CLUSTER_MANAGER_NODES")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        Self {
+            data_dir,
+            cluster_name,
+            node_name,
+            roles,
+            attrs,
+            http_addr: http_addr.to_string(),
+            transport_addr,
+            transport_token: std::env::var("SLOP_TRANSPORT_TOKEN").unwrap_or_default(),
+            seed_hosts,
+            initial_manager_nodes,
+        }
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct PersistedMeta {
+    node_id: String,
+    cluster_uuid: String,
+    term: i64,
+    voted_for: String,
+    last_committed_config: Vec<String>,
+    last_accepted_config: Vec<String>,
+    voting_config_exclusions: Vec<VotingExclusion>,
+}
+
+struct Inner {
+    local: NodeInfo,
+    cluster_uuid: String,
+    term: i64,
+    voted_for: String,
+    manager_id: String,
+    has_quorum: bool,
+    last_leader_ping: Instant,
+    election_timeout: Duration,
+    peers: HashMap<String, NodeInfo>,
+    peer_seen: HashMap<String, Instant>,
+    committed_config: Vec<String>,
+    accepted_config: Vec<String>,
+    voting_exclusions: Vec<VotingExclusion>,
+}
+
+pub struct ClusterManager {
+    cfg: Config,
+    meta_path: Option<PathBuf>,
+    inner: Mutex<Inner>,
+}
+
+fn random_node_id() -> String {
+    let rng = SystemRandom::new();
+    let mut buf = [0u8; 16];
+    let _ = rng.fill(&mut buf);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf)
+}
+
+fn random_election_timeout() -> Duration {
+    let rng = SystemRandom::new();
+    let mut buf = [0u8; 2];
+    let _ = rng.fill(&mut buf);
+    let n = u16::from_le_bytes(buf) as u64 % 400;
+    Duration::from_millis(250 + n)
+}
+
+pub fn init(cfg: Config) -> Arc<ClusterManager> {
+    let multi = !cfg.transport_addr.is_empty();
+    let meta_path = cfg.data_dir.as_ref().map(|d| d.join("node_meta.json"));
+    let mut meta: PersistedMeta = meta_path
+        .as_ref()
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    if meta.node_id.is_empty() {
+        meta.node_id = if multi {
+            random_node_id()
+        } else {
+            NODE_ID.to_string()
+        };
+    }
+    if meta.cluster_uuid.is_empty() {
+        meta.cluster_uuid = if multi {
+            "_na_".to_string()
+        } else {
+            CLUSTER_UUID.to_string()
+        };
+    }
+    if !multi && meta.term == 0 {
+        meta.term = 1;
+    }
+    let local = NodeInfo {
+        id: meta.node_id.clone(),
+        name: cfg.node_name.clone(),
+        roles: cfg.roles.clone(),
+        attrs: cfg.attrs.clone(),
+        http_addr: cfg.http_addr.clone(),
+        transport_addr: cfg.transport_addr.clone(),
+        cluster_name: cfg.cluster_name.clone(),
+    };
+    let mut peers = HashMap::new();
+    let mut peer_seen = HashMap::new();
+    peers.insert(local.id.clone(), local.clone());
+    peer_seen.insert(local.id.clone(), Instant::now());
+    let mut committed = meta.last_committed_config;
+    let mut accepted = meta.last_accepted_config;
+    if !multi && local.has_role("cluster_manager") && committed.is_empty() {
+        committed.push(local.id.clone());
+        accepted.push(local.id.clone());
+    }
+    let mgr = Arc::new(ClusterManager {
+        cfg,
+        meta_path,
+        inner: Mutex::new(Inner {
+            manager_id: if multi { String::new() } else { local.id.clone() },
+            has_quorum: !multi,
+            local,
+            cluster_uuid: meta.cluster_uuid,
+            term: meta.term,
+            voted_for: meta.voted_for,
+            last_leader_ping: Instant::now(),
+            election_timeout: random_election_timeout(),
+            peers,
+            peer_seen,
+            committed_config: committed,
+            accepted_config: accepted,
+            voting_exclusions: meta.voting_config_exclusions,
+        }),
+    });
+    if multi {
+        mgr.save_meta();
+    }
+    let _ = CLUSTER.set(mgr.clone());
+    mgr
+}
+
+pub fn snapshot() -> Snapshot {
+    if let Some(mgr) = CLUSTER.get() {
+        return mgr.snapshot();
+    }
+    let local = NodeInfo {
+        id: NODE_ID.to_string(),
+        name: NODE_NAME.to_string(),
+        roles: vec![
+            "cluster_manager".to_string(),
+            "data".to_string(),
+            "ingest".to_string(),
+            "remote_cluster_client".to_string(),
+        ],
+        attrs: BTreeMap::new(),
+        http_addr: String::new(),
+        transport_addr: String::new(),
+        cluster_name: CLUSTER_NAME.to_string(),
+    };
+    Snapshot {
+        multi_node: false,
+        cluster_name: CLUSTER_NAME.to_string(),
+        cluster_uuid: CLUSTER_UUID.to_string(),
+        term: 1,
+        manager_id: NODE_ID.to_string(),
+        has_quorum: true,
+        nodes: vec![local.clone()],
+        local,
+        last_committed_config: vec![NODE_ID.to_string()],
+        last_accepted_config: vec![NODE_ID.to_string()],
+        voting_config_exclusions: vec![],
+    }
+}
+
+impl ClusterManager {
+    pub fn snapshot(&self) -> Snapshot {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut nodes: Vec<NodeInfo> = g.peers.values().cloned().collect();
+        nodes.sort_by(|a, b| a.name.cmp(&b.name));
+        Snapshot {
+            multi_node: !self.cfg.transport_addr.is_empty(),
+            cluster_name: self.cfg.cluster_name.clone(),
+            cluster_uuid: g.cluster_uuid.clone(),
+            term: g.term,
+            manager_id: g.manager_id.clone(),
+            has_quorum: g.has_quorum,
+            local: g.local.clone(),
+            nodes,
+            last_committed_config: g.committed_config.clone(),
+            last_accepted_config: g.accepted_config.clone(),
+            voting_config_exclusions: g.voting_exclusions.clone(),
+        }
+    }
+
+    fn save_meta_locked(&self, g: &Inner) {
+        let Some(path) = &self.meta_path else { return };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let meta = PersistedMeta {
+            node_id: g.local.id.clone(),
+            cluster_uuid: g.cluster_uuid.clone(),
+            term: g.term,
+            voted_for: g.voted_for.clone(),
+            last_committed_config: g.committed_config.clone(),
+            last_accepted_config: g.accepted_config.clone(),
+            voting_config_exclusions: g.voting_exclusions.clone(),
+        };
+        if let Ok(raw) = serde_json::to_vec_pretty(&meta) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, &raw).is_ok() {
+                let _ = std::fs::rename(&tmp, path);
+            }
+        }
+    }
+
+    fn save_meta(&self) {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.save_meta_locked(&g);
+    }
+
+    fn check_token(&self, headers: &HeaderMap) -> bool {
+        if self.cfg.transport_token.is_empty() {
+            return true;
+        }
+        let got = headers
+            .get("x-slop-transport-token")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        ring::constant_time::verify_slices_are_equal(
+            got.as_bytes(),
+            self.cfg.transport_token.as_bytes(),
+        )
+        .is_ok()
+    }
+
+    pub async fn start(self: &Arc<Self>) -> Result<(), String> {
+        if self.cfg.transport_addr.is_empty() {
+            return Ok(());
+        }
+        let listener = tokio::net::TcpListener::bind(&self.cfg.transport_addr)
+            .await
+            .map_err(|e| format!("transport listen {}: {e}", self.cfg.transport_addr))?;
+        let app = Router::new()
+            .route("/_transport/hello", get(handle_hello))
+            .route("/_transport/vote", post(handle_vote))
+            .route("/_transport/heartbeat", post(handle_heartbeat))
+            .with_state(self.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let bg = self.clone();
+        std::thread::spawn(move || {
+            bg.discover_peers();
+            loop {
+                std::thread::sleep(Duration::from_millis(200));
+                bg.step();
+            }
+        });
+        Ok(())
+    }
+
+    fn do_rpc<T: for<'de> Deserialize<'de>>(
+        &self,
+        method: &str,
+        addr: &str,
+        path: &str,
+        body: Option<&[u8]>,
+    ) -> Option<T> {
+        let sa: SocketAddr = addr.parse().ok()?;
+        let mut stream = TcpStream::connect_timeout(&sa, Duration::from_millis(500)).ok()?;
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
+        let body_bytes = body.unwrap_or(&[]);
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n",
+            body_bytes.len()
+        );
+        if body.is_some() {
+            req.push_str("Content-Type: application/json\r\n");
+        }
+        if !self.cfg.transport_token.is_empty() {
+            req.push_str(&format!("X-Slop-Transport-Token: {}\r\n", self.cfg.transport_token));
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).ok()?;
+        if !body_bytes.is_empty() {
+            stream.write_all(body_bytes).ok()?;
+        }
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).ok()?;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n")?;
+        let head = std::str::from_utf8(&resp[..split]).ok()?;
+        if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
+            return None;
+        }
+        serde_json::from_slice(&resp[split + 4..]).ok()
+    }
+
+    fn discover_peers(&self) {
+        for addr in &self.cfg.seed_hosts {
+            if addr == &self.cfg.transport_addr {
+                continue;
+            }
+            let Some(resp) = self.do_rpc::<HelloResp>("GET", addr, "/_transport/hello", None) else {
+                continue;
+            };
+            if resp.node.cluster_name != self.cfg.cluster_name || resp.node.id.is_empty() {
+                continue;
+            }
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.peers.insert(resp.node.id.clone(), resp.node.clone());
+            g.peer_seen.insert(resp.node.id, Instant::now());
+        }
+    }
+
+    fn quorum_needed_locked(&self, g: &Inner) -> usize {
+        let mut n = g.committed_config.len();
+        if n == 0 {
+            if !self.cfg.initial_manager_nodes.is_empty() {
+                n = self.cfg.initial_manager_nodes.len();
+            } else {
+                n = g.peers.values().filter(|p| p.has_role("cluster_manager")).count();
+            }
+        }
+        if n < 1 { 1 } else { n / 2 + 1 }
+    }
+
+    fn step(&self) {
+        self.discover_peers();
+        let (is_manager, is_eligible, timed_out) = {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                g.manager_id == g.local.id,
+                g.local.has_role("cluster_manager"),
+                g.last_leader_ping.elapsed() > g.election_timeout,
+            )
+        };
+        if is_manager {
+            self.send_heartbeats();
+            return;
+        }
+        if is_eligible && timed_out {
+            self.run_election();
+        }
+    }
+
+    fn run_election(&self) {
+        let (term, req_bytes, targets, needed) = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.term += 1;
+            let term = g.term;
+            g.voted_for = g.local.id.clone();
+            g.last_leader_ping = Instant::now();
+            g.election_timeout = random_election_timeout();
+            self.save_meta_locked(&g);
+            let targets: Vec<NodeInfo> = g
+                .peers
+                .values()
+                .filter(|p| p.id != g.local.id && p.has_role("cluster_manager") && !p.transport_addr.is_empty())
+                .cloned()
+                .collect();
+            let req = VoteReq {
+                term,
+                candidate_id: g.local.id.clone(),
+                candidate_name: g.local.name.clone(),
+                cluster_name: self.cfg.cluster_name.clone(),
+            };
+            let needed = self.quorum_needed_locked(&g);
+            (term, serde_json::to_vec(&req).unwrap_or_default(), targets, needed)
+        };
+
+        let mut votes = 1usize;
+        for p in targets {
+            if let Some(resp) = self.do_rpc::<VoteResp>("POST", &p.transport_addr, "/_transport/vote", Some(&req_bytes)) {
+                if resp.term > term {
+                    let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if resp.term > g.term {
+                        g.term = resp.term;
+                        g.voted_for.clear();
+                        self.save_meta_locked(&g);
+                    }
+                    return;
+                }
+                if resp.vote_granted {
+                    votes += 1;
+                }
+            }
+        }
+        if votes < needed {
+            return;
+        }
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.term != term {
+                return;
+            }
+            g.manager_id = g.local.id.clone();
+            g.has_quorum = true;
+            if g.cluster_uuid == "_na_" || g.cluster_uuid.is_empty() {
+                g.cluster_uuid = random_node_id();
+            }
+            recompute_voting_config_locked(&mut g);
+            self.save_meta_locked(&g);
+        }
+        self.send_heartbeats();
+    }
+
+    fn send_heartbeats(&self) {
+        let (req_term, req_bytes, targets, needed) = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.manager_id != g.local.id {
+                return;
+            }
+            let local_id = g.local.id.clone();
+            let stale: Vec<String> = g
+                .peer_seen
+                .iter()
+                .filter(|(id, seen)| *id != &local_id && seen.elapsed() > Duration::from_secs(3))
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in stale {
+                g.peers.remove(&id);
+                g.peer_seen.remove(&id);
+            }
+            recompute_voting_config_locked(&mut g);
+            self.save_meta_locked(&g);
+            let mut nodes: Vec<NodeInfo> = g.peers.values().cloned().collect();
+            nodes.sort_by(|a, b| a.name.cmp(&b.name));
+            let req = HeartbeatReq {
+                term: g.term,
+                manager_id: g.manager_id.clone(),
+                cluster_name: self.cfg.cluster_name.clone(),
+                cluster_uuid: g.cluster_uuid.clone(),
+                nodes,
+                committed_config: g.committed_config.clone(),
+                accepted_config: g.accepted_config.clone(),
+                voting_exclusions: g.voting_exclusions.clone(),
+            };
+            let targets: Vec<NodeInfo> = g
+                .peers
+                .values()
+                .filter(|p| p.id != g.local.id && !p.transport_addr.is_empty())
+                .cloned()
+                .collect();
+            let needed = self.quorum_needed_locked(&g);
+            (g.term, serde_json::to_vec(&req).unwrap_or_default(), targets, needed)
+        };
+
+        let mut acked_eligible = 1usize;
+        for p in targets {
+            if let Some(resp) =
+                self.do_rpc::<HeartbeatResp>("POST", &p.transport_addr, "/_transport/heartbeat", Some(&req_bytes))
+            {
+                if resp.term > req_term {
+                    let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if resp.term > g.term {
+                        g.term = resp.term;
+                        g.voted_for.clear();
+                        g.manager_id.clear();
+                        g.has_quorum = false;
+                        self.save_meta_locked(&g);
+                    }
+                    return;
+                }
+                if resp.ok {
+                    let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    g.peers.insert(resp.node.id.clone(), resp.node.clone());
+                    g.peer_seen.insert(resp.node.id, Instant::now());
+                    if p.has_role("cluster_manager") {
+                        acked_eligible += 1;
+                    }
+                }
+            }
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.manager_id == g.local.id {
+            if acked_eligible < needed {
+                g.has_quorum = false;
+                g.manager_id.clear();
+            } else {
+                g.has_quorum = true;
+                g.last_leader_ping = Instant::now();
+            }
+        }
+    }
+}
+
+fn recompute_voting_config_locked(g: &mut Inner) {
+    let excluded: HashSet<&str> = g.voting_exclusions.iter().map(|e| e.node_id.as_str()).collect();
+    let mut eligible: Vec<String> = g
+        .peers
+        .values()
+        .filter(|p| p.has_role("cluster_manager") && !excluded.contains(p.id.as_str()))
+        .map(|p| p.id.clone())
+        .collect();
+    eligible.sort();
+    if !eligible.is_empty() {
+        g.committed_config = eligible.clone();
+        g.accepted_config = eligible;
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct HelloResp {
+    node: NodeInfo,
+    cluster_uuid: String,
+    term: i64,
+    manager_id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct VoteReq {
+    term: i64,
+    candidate_id: String,
+    candidate_name: String,
+    cluster_name: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct VoteResp {
+    term: i64,
+    vote_granted: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct HeartbeatReq {
+    term: i64,
+    manager_id: String,
+    cluster_name: String,
+    cluster_uuid: String,
+    nodes: Vec<NodeInfo>,
+    committed_config: Vec<String>,
+    accepted_config: Vec<String>,
+    voting_exclusions: Vec<VotingExclusion>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct HeartbeatResp {
+    ok: bool,
+    term: i64,
+    node: NodeInfo,
+}
+
+async fn handle_hello(State(mgr): State<Arc<ClusterManager>>, headers: HeaderMap) -> Response {
+    if !mgr.check_token(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let g = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
+    Json(HelloResp {
+        node: g.local.clone(),
+        cluster_uuid: g.cluster_uuid.clone(),
+        term: g.term,
+        manager_id: g.manager_id.clone(),
+    })
+    .into_response()
+}
+
+async fn handle_vote(
+    State(mgr): State<Arc<ClusterManager>>,
+    headers: HeaderMap,
+    Json(req): Json<VoteReq>,
+) -> Response {
+    if !mgr.check_token(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let mut g = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if req.cluster_name != mgr.cfg.cluster_name || !g.local.has_role("cluster_manager") {
+        return Json(VoteResp { term: g.term, vote_granted: false }).into_response();
+    }
+    if req.term > g.term {
+        g.term = req.term;
+        g.voted_for.clear();
+        if g.manager_id == g.local.id {
+            g.manager_id.clear();
+            g.has_quorum = false;
+        }
+    }
+    let mut granted = false;
+    if req.term == g.term && (g.voted_for.is_empty() || g.voted_for == req.candidate_id) {
+        g.voted_for = req.candidate_id;
+        g.last_leader_ping = Instant::now();
+        granted = true;
+        mgr.save_meta_locked(&g);
+    }
+    Json(VoteResp { term: g.term, vote_granted: granted }).into_response()
+}
+
+async fn handle_heartbeat(
+    State(mgr): State<Arc<ClusterManager>>,
+    headers: HeaderMap,
+    Json(req): Json<HeartbeatReq>,
+) -> Response {
+    if !mgr.check_token(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let mut g = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if req.cluster_name != mgr.cfg.cluster_name || req.term < g.term {
+        return Json(HeartbeatResp { ok: false, term: g.term, node: g.local.clone() }).into_response();
+    }
+    let changed = req.term != g.term
+        || req.cluster_uuid != g.cluster_uuid
+        || g.committed_config != req.committed_config;
+    if req.term > g.term {
+        g.term = req.term;
+        g.voted_for.clear();
+    }
+    g.manager_id = req.manager_id;
+    g.cluster_uuid = req.cluster_uuid;
+    g.has_quorum = true;
+    g.last_leader_ping = Instant::now();
+    let now = Instant::now();
+    let mut next_peers = HashMap::new();
+    let mut next_seen = HashMap::new();
+    next_peers.insert(g.local.id.clone(), g.local.clone());
+    next_seen.insert(g.local.id.clone(), now);
+    for n in req.nodes {
+        next_seen.insert(n.id.clone(), now);
+        next_peers.insert(n.id.clone(), n);
+    }
+    g.peers = next_peers;
+    g.peer_seen = next_seen;
+    g.committed_config = req.committed_config;
+    g.accepted_config = req.accepted_config;
+    g.voting_exclusions = req.voting_exclusions;
+    if changed {
+        mgr.save_meta_locked(&g);
+    }
+    Json(HeartbeatResp { ok: true, term: g.term, node: g.local.clone() }).into_response()
+}

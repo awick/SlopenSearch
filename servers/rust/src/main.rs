@@ -6,6 +6,7 @@
 mod aggs;
 mod analysis;
 mod calendar;
+mod cluster;
 mod dates;
 mod errors;
 mod geohash;
@@ -93,6 +94,11 @@ async fn run() {
     };
     let (host, port) = parse_host_port();
     let addr = format!("{}:{}", host, port);
+    let cluster_mgr = cluster::init(cluster::Config::from_env(&addr));
+    if let Err(err) = cluster_mgr.start().await {
+        eprintln!("slopensearch (rust): {err}");
+        std::process::exit(1);
+    }
     let store: http::Shared = Arc::new(RwLock::new(storage::open()));
     // Index every recovered document in the background (several indices and
     // fields at once) under a shared lock: the server answers meanwhile, a

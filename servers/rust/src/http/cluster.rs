@@ -76,10 +76,11 @@ pub fn handle_root(_store: &mut Store, req: &Req) -> Response {
         }
         _m => return method_not_allowed(req, &["DELETE", "HEAD", "GET"]),
     }
+    let snap = crate::cluster::snapshot();
     let body = json!({
-        "name": NODE_NAME,
-        "cluster_name": CLUSTER_NAME,
-        "cluster_uuid": CLUSTER_UUID,
+        "name": snap.local.name,
+        "cluster_name": snap.cluster_name,
+        "cluster_uuid": snap.cluster_uuid,
         "version": root_version(),
         "tagline": "The OpenSearch Project: https://opensearch.org/",
     });
@@ -390,8 +391,35 @@ pub fn handle_health(store: &mut Store, req: &Req, index_spec: &str) -> Response
                 }
             }
         }
+    }
+    let mut snap = crate::cluster::snapshot();
+    if snap.multi_node {
+        let need_nodes = req.param("wait_for_nodes").unwrap_or("");
+        if snap.manager_id.is_empty()
+            || (!need_nodes.is_empty() && !wait_for_nodes_satisfied(need_nodes, snap.nodes.len() as i64))
+        {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                snap = crate::cluster::snapshot();
+                if !snap.manager_id.is_empty()
+                    && (need_nodes.is_empty() || wait_for_nodes_satisfied(need_nodes, snap.nodes.len() as i64))
+                {
+                    break;
+                }
+            }
+        }
+        if snap.manager_id.is_empty() {
+            return err_response(ApiError::new(
+                "master_not_discovered_exception",
+                "ClusterBlockException[blocked by: [SERVICE_UNAVAILABLE/1/state not recovered / initialized];]",
+                503,
+            ));
+        }
+    }
+    if !missing {
         if let Some(v) = req.param("wait_for_nodes") {
-            if !v.is_empty() && !wait_for_nodes_satisfied(v, 1) {
+            if !v.is_empty() && !wait_for_nodes_satisfied(v, snap.nodes.len() as i64) {
                 timed_out = true;
             }
         }
@@ -403,15 +431,16 @@ pub fn handle_health(store: &mut Store, req: &Req, index_spec: &str) -> Response
     } else {
         100.0
     };
+    let discovered = !snap.manager_id.is_empty();
 
     let mut body = Map::new();
-    body.insert("cluster_name".into(), json!(CLUSTER_NAME));
+    body.insert("cluster_name".into(), json!(snap.cluster_name));
     body.insert("status".into(), json!(status));
     body.insert("timed_out".into(), json!(timed_out));
-    body.insert("number_of_nodes".into(), json!(1));
-    body.insert("number_of_data_nodes".into(), json!(1));
-    body.insert("discovered_master".into(), json!(true));
-    body.insert("discovered_cluster_manager".into(), json!(true));
+    body.insert("number_of_nodes".into(), json!(snap.nodes.len()));
+    body.insert("number_of_data_nodes".into(), json!(snap.data_node_count()));
+    body.insert("discovered_master".into(), json!(discovered));
+    body.insert("discovered_cluster_manager".into(), json!(discovered));
     body.insert("active_primary_shards".into(), json!(total_prim));
     body.insert("active_shards".into(), json!(total_active));
     body.insert("relocating_shards".into(), json!(0));
@@ -465,16 +494,33 @@ pub fn handle_health(store: &mut Store, req: &Req, index_spec: &str) -> Response
 // -------------------------------------------------------------------- state
 
 fn state_nodes() -> Value {
-    json!({
-        NODE_ID: {
-            "name": NODE_NAME,
-            "ephemeral_id": NODE_EPHEMERAL,
-            "transport_address": NODE_TRANSPORT,
-            "attributes": node_attributes(),
-            "roles": node_roles(),
-            "version": NODE_VERSION,
+    let snap = crate::cluster::snapshot();
+    let mut out = Map::new();
+    for n in &snap.nodes {
+        let mut attrs = node_attributes();
+        if let Some(obj) = attrs.as_object_mut() {
+            for (k, v) in &n.attrs {
+                obj.insert(k.clone(), json!(v));
+            }
         }
-    })
+        let taddr = if n.transport_addr.is_empty() {
+            NODE_TRANSPORT.to_string()
+        } else {
+            n.transport_addr.clone()
+        };
+        out.insert(
+            n.id.clone(),
+            json!({
+                "name": n.name,
+                "ephemeral_id": NODE_EPHEMERAL,
+                "transport_address": taddr,
+                "attributes": attrs,
+                "roles": n.roles,
+                "version": NODE_VERSION,
+            }),
+        );
+    }
+    Value::Object(out)
 }
 
 pub fn handle_cluster_state(
@@ -516,18 +562,19 @@ pub fn handle_cluster_state(
         ));
     }
 
+    let snap = crate::cluster::snapshot();
     let mut body = Map::new();
-    body.insert("cluster_name".into(), json!(CLUSTER_NAME));
-    body.insert("cluster_uuid".into(), json!(CLUSTER_UUID));
+    body.insert("cluster_name".into(), json!(snap.cluster_name));
+    body.insert("cluster_uuid".into(), json!(snap.cluster_uuid));
     if want("version") {
         body.insert("version".into(), json!(store.state_version));
         body.insert("state_uuid".into(), json!(STATE_UUID));
     }
     if want("master_node") {
-        body.insert("master_node".into(), json!(NODE_ID));
+        body.insert("master_node".into(), json!(snap.manager_id));
     }
     if want("cluster_manager_node") {
-        body.insert("cluster_manager_node".into(), json!(NODE_ID));
+        body.insert("cluster_manager_node".into(), json!(snap.manager_id));
     }
     if want("nodes") {
         body.insert("nodes".into(), state_nodes());
@@ -582,8 +629,15 @@ fn build_state_metadata(indices: &[&Index]) -> Value {
             }),
         );
     }
+    let snap = crate::cluster::snapshot();
     json!({
-        "cluster_uuid": CLUSTER_UUID,
+        "cluster_uuid": snap.cluster_uuid,
+        "cluster_coordination": {
+            "term": snap.term,
+            "last_committed_config": snap.last_committed_config,
+            "last_accepted_config": snap.last_accepted_config,
+            "voting_config_exclusions": snap.voting_config_exclusions,
+        },
         "templates": {},
         "indices": Value::Object(idx_map),
     })

@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"slopensearch/internal/apierr"
+	"slopensearch/internal/cluster"
 	"slopensearch/internal/ingest"
 	"slopensearch/internal/mapping"
 	"slopensearch/internal/model"
@@ -34,19 +35,37 @@ type Server struct {
 	persist       *storage.Store // nil in memory-only mode (SLOP_IN_MEMORY=true)
 	ingest        *ingest.Engine
 	breaker       *memoryBreaker
+	cluster       *cluster.Manager
 }
 
 // NewServer returns a node with an empty cluster state.
 func NewServer() *Server {
+	cm, _ := cluster.New(cluster.Config{
+		ClusterName: model.ClusterName,
+		NodeName:    model.NodeName,
+		Roles:       []string{"cluster_manager", "data", "ingest", "remote_cluster_client"},
+	})
 	s := &Server{
 		State:   model.NewState(),
 		scrolls: map[string]*scrollContext{},
 		pits:    map[string]*pitContext{},
 		breaker: newMemoryBreaker(),
+		cluster: cm,
 	}
 	s.ingest = ingest.NewEngine(&s.State, &s.ingestMu, ingestScripts{})
 	search.Cluster = clusterLookup{s}
 	return s
+}
+
+// SetCluster configures the server's cluster manager (single-node or multi-node).
+func (s *Server) SetCluster(cm *cluster.Manager) {
+	if cm != nil {
+		s.cluster = cm
+	}
+}
+
+func (s *Server) clusterSnapshot() cluster.Snapshot {
+	return s.cluster.Snapshot()
 }
 
 // SetMemoryLimit overrides the memory limit used by the parent circuit breaker

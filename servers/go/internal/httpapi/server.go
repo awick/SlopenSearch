@@ -861,10 +861,11 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 		methodNotAllowed(w, r, "DELETE,HEAD,GET")
 		return
 	}
+	snap := s.clusterSnapshot()
 	body := map[string]any{
-		"name":         model.NodeName,
-		"cluster_name": model.ClusterName,
-		"cluster_uuid": model.ClusterUUID,
+		"name":         snap.Local.Name,
+		"cluster_name": snap.ClusterName,
+		"cluster_uuid": snap.ClusterUUID,
 		"version":      rootVersion(),
 		"tagline":      "The OpenSearch Project: https://opensearch.org/",
 	}
