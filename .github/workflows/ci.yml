@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [go, rust]
+    env:
+      HOST: 127.0.0.1
+      PORT: 9299
+      OS_HOST: 127.0.0.1
+      OS_PORT: 9299
+      SLOP_DATA_DIR: ${{ runner.temp }}/slopensearch-data
+      RESTART_LOG: ${{ runner.temp }}/slopensearch.log
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - run: python -m pip install -r requirements.txt
+      - uses: actions/setup-go@v5
+        if: matrix.engine == 'go'
+        with:
+          go-version-file: servers/go/go.mod
+          cache-dependency-path: servers/go/go.sum
+      - name: Build and unit test Go
+        if: matrix.engine == 'go'
+        working-directory: servers/go
+        run: |
+          go test ./...
+          go build -o "$RUNNER_TEMP/slopensearch" .
+      - name: Build and unit test Rust
+        if: matrix.engine == 'rust'
+        working-directory: servers/rust
+        run: |
+          cargo test --release --locked
+          cargo build --release --locked
+          cp target/release/slopensearch "$RUNNER_TEMP/slopensearch"
+      - name: Single-node REST tests
+        env:
+          SLOP_IN_MEMORY: 'true'
+        run: |
+          servers/restart.sh "$PORT" "$RUNNER_TEMP/slopensearch"
+          python -m pytest -n 4 --dist loadfile --tb=line -m 'not (persistence or multinode or crossdc or server_config)'
+          servers/restart.sh "$PORT" "$RUNNER_TEMP/slopensearch"
+          python -m pytest --tb=line -m 'not (persistence or multinode or crossdc or server_config)'
+      - name: Crash recovery tests
+        run: |
+          servers/restart.sh "$PORT" "$RUNNER_TEMP/slopensearch"
+          printf -v OS_RESTART_CMD '%q --signal KILL %q %q' "$PWD/servers/restart.sh" "$PORT" "$RUNNER_TEMP/slopensearch"
+          export OS_RESTART_CMD
+          python -m pytest --tb=line tests/test_95_persistence.py
+      - name: HTTPS, memory breaker, storage failures and cold restore
+        env:
+          SLOP_TEST_BINARY: ${{ runner.temp }}/slopensearch
+        run: python -m pytest --tb=short tests/test_98_server_config.py
+      - name: Print server log on failure
+        if: failure()
+        run: test ! -f "$RESTART_LOG" || cat "$RESTART_LOG"

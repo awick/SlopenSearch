@@ -283,6 +283,11 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		writeError(w, apiErr)
 		return
 	}
+	access := scopedIndexAccess(r)
+	if access != nil && (body["pit"] != nil || urlQuery.Has("scroll")) {
+		writeError(w, access.denied(searchReadAction))
+		return
+	}
 	pitID := ""
 	var pitCtx *pitContext
 	if rawPit, has := body["pit"]; has && rawPit != nil {
@@ -320,7 +325,12 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		writeError(w, apiErr)
 		return
 	}
-	defer s.lockSearchViewForTarget(name, pitCtx)()
+	lockTarget := name
+	if access != nil {
+		// Query lookups can read another permitted index during evaluation.
+		lockTarget = ""
+	}
+	defer s.lockSearchViewForTarget(lockTarget, pitCtx)()
 	o := s.parseResolveParams(r, specOpts{closedError: true})
 	var indices []*model.Index
 	if pitCtx != nil {
@@ -329,8 +339,23 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		var apiErr2 *apierr.Error
 		indices, apiErr2 = s.resolveSpec(name, o)
 		if apiErr2 != nil {
+			if access != nil && name != "" && !access.allowed(searchReadAction, name) {
+				apiErr2 = access.denied(searchReadAction)
+			}
 			writeError(w, apiErr2)
 			return
+		}
+	}
+	if access != nil {
+		if err := access.checkIndices(indices); err != nil {
+			writeError(w, err)
+			return
+		}
+		for _, idx := range indices {
+			if err := access.checkLookups(searchAliasFilter(idx, name)); err != nil {
+				writeError(w, err)
+				return
+			}
 		}
 	}
 
@@ -347,6 +372,12 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		pipeState, verboseResults, perr = applySearchRequestProcessors(body, pipe, verbosePipeline)
 		if perr != nil {
 			writeError(w, perr)
+			return
+		}
+	}
+	if access != nil {
+		if err := access.checkLookups(body); err != nil {
+			writeError(w, err)
 			return
 		}
 	}
@@ -558,6 +589,13 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 			for pat, val := range obj {
 				f, _ := jsonv.ToFloat(val)
 				boosted, berr := s.resolveSpec(pat, o)
+				if access != nil {
+					if berr == nil {
+						berr = access.checkIndices(boosted)
+					} else if !access.allowed(searchReadAction, pat) {
+						berr = access.denied(searchReadAction)
+					}
+				}
 				if berr != nil {
 					writeError(w, berr)
 					return
@@ -1417,6 +1455,8 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 			totalOut = total
 		}
 	}
+	scriptFieldsSpec, _ := body["script_fields"].(map[string]any)
+	var preparedSF *search.PreparedScriptFields
 	hits := make([]any, 0, len(page))
 	for _, h := range page {
 		hitIncludes, hitExcludes, hitOmit := srcIncludes, srcExcludes, omitSource
@@ -1624,8 +1664,16 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 				entry["fields"] = out
 			}
 		}
-		if sf, ok := body["script_fields"].(map[string]any); ok && len(sf) > 0 {
-			got, serr := search.EvalScriptFields(h, sf)
+		if len(scriptFieldsSpec) > 0 {
+			if preparedSF == nil {
+				var serr *apierr.Error
+				preparedSF, serr = search.PrepareScriptFields(h.Idx, scriptFieldsSpec)
+				if serr != nil {
+					writeError(w, serr)
+					return
+				}
+			}
+			got, serr := preparedSF.Eval(&plan, h)
 			if serr != nil {
 				writeError(w, serr)
 				return

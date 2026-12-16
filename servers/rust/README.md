@@ -37,6 +37,7 @@ missing and loaded when it already holds state.
 |---|---|---|
 | `SLOP_DATA_DIR` (or `--data-dir <dir>`, `-Epath.data=<dir>`) | `data` | data directory |
 | `SLOP_IN_MEMORY` (or `--in-memory`) | `false` | `true`: keep everything in memory only, nothing is read or written |
+| `SLOP_MEMORY_LIMIT` | Linux cgroup or system RAM | Memory budget in bytes or units such as `512m` and `4g`. The parent breaker rejects requests with `429` near 95% of the budget. Set `off` to disable it. |
 
 ```bash
 PORT=9292 slopensearch                                    # persists to ./data
@@ -51,7 +52,8 @@ The Docker image uses `SLOP_DATA_DIR=/data`; `compose.yaml` mounts the named vol
 `src/storage/` keeps an atomic snapshot (`rust-state.json`) plus a write-ahead journal
 (`rust-journal-<gen>.log`): every request that changed durable state appends one fsynced
 journal line before its response is sent, so acknowledged writes survive `kill -9`. On
-startup the snapshot is loaded, the journal replayed and compacted into a new snapshot.
+startup the snapshot is loaded and the journal replayed. A complete journal can be
+reopened when recovery leaves durable state intact. Compaction writes a fresh snapshot.
 `rust.lock` stops a second Rust server from using the same directory (the `rust-` prefix
 lets a Go server share it). Durable: indices (settings, mappings, aliases, closed state,
 documents with version, seq_no, routing and exact `_source`), templates, data streams,

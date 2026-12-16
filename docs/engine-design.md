@@ -115,14 +115,13 @@ evaluator (see [direct results](#candidates-and-results-from-the-index)).
 
 ## Concurrency
 
-`Arc<Mutex<Store>>` became `Arc<RwLock<Store>>`. A `GET|POST [/<index>]/_search` runs
-under the shared lock when it changes nothing (`search::read_only_search`): no scroll,
-PIT or request-level derived fields, and no index with unrefreshed writes (a search would
-swap in the refreshed view, a scheduled refresh could fire). The request cache is behind
-its own mutex, the inverted index behind its own `RwLock`, so concurrent searches can
-build or catch up the index. Everything else, all writes included, takes the lock
-exclusively as before. Per-index locks are the next step (writes to one index would then
-not block searches of another).
+`Arc<Mutex<Store>>` became `Arc<RwLock<Store>>`. A `GET|POST [/<index>]/_search` can run
+under the shared lock when it uses the current search view and needs no scroll, PIT or
+request-level derived fields. Searches of a concrete index check that index's refresh
+state. Global, alias and pattern searches check all indices. The request cache uses
+its own mutex and the inverted index has its own `RwLock`, so concurrent searches can
+build or catch up the index. Writes still take the store lock exclusively. Per-index
+locking would allow searches to continue while a different index is being written.
 
 ## Phase 2
 

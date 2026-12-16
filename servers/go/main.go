@@ -115,6 +115,16 @@ func main() {
 
 	cfg := parseConfig(os.Args[1:])
 	addr := net.JoinHostPort(cfg.host, cfg.port)
+	tlsConfig, err := loadTLSConfig(os.Getenv("SLOP_TLS_CERT_FILE"), os.Getenv("SLOP_TLS_KEY_FILE"), os.Getenv("SLOP_TLS_CLIENT_CA_FILE"))
+	if err != nil {
+		logger.Error("invalid TLS configuration", "err", err)
+		os.Exit(1)
+	}
+	security, err := loadSecurity(os.Getenv("SLOP_AUTH_FILE"), tlsConfig != nil)
+	if err != nil {
+		logger.Error("invalid authentication configuration", "err", err)
+		os.Exit(1)
+	}
 	var memLimit uint64
 	var memDisabled bool
 	if cfg.memoryLimit != "" {
@@ -146,9 +156,10 @@ func main() {
 	}
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           server,
+		Handler:           security.wrap(server),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
+		TLSConfig:         tlsConfig,
 	}
 	fmt.Println("slopensearch (go) listening on " + addr + server.PersistenceDescription())
 	ln, err := net.Listen("tcp", addr)
@@ -161,7 +172,12 @@ func main() {
 
 	serveErr := make(chan error, 1)
 	go func() {
-		err := srv.Serve(httpapi.NewListener(ln))
+		var err error
+		if tlsConfig != nil {
+			err = srv.ServeTLS(ln, "", "")
+		} else {
+			err = srv.Serve(httpapi.NewListener(ln))
+		}
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			serveErr <- err
 		}

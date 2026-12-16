@@ -255,6 +255,7 @@ func (s *Server) handleBulk(w http.ResponseWriter, r *http.Request, pathIndex st
 	}
 	itemsBuf := make([]byte, 0, len(actions)*176+16)
 	itemsBuf = append(itemsBuf, '[')
+	access := scopedIndexAccess(r)
 	func() {
 		defer s.lockBulkWrite(actions)()
 		for i, a := range actions {
@@ -262,7 +263,7 @@ func (s *Server) handleBulk(w http.ResponseWriter, r *http.Request, pathIndex st
 				itemsBuf = append(itemsBuf, ',')
 			}
 			var isErr bool
-			itemsBuf, isErr = s.runBulkActionInto(itemsBuf, a, rv, requireAliasURL, urlRouting, urlPipeline, urlSource)
+			itemsBuf, isErr = s.runBulkActionInto(itemsBuf, a, rv, requireAliasURL, urlRouting, urlPipeline, urlSource, access)
 			if isErr {
 				hasErrors = true
 			}
@@ -601,7 +602,10 @@ func appendBulkOKItem(dst []byte, op, index, id string, version, seq, term int64
 	return dst
 }
 
-func (s *Server) runBulkActionInto(dst []byte, a bulkAction, rv string, requireAliasURL bool, urlRouting, urlPipeline, urlSource string) ([]byte, bool) {
+func (s *Server) runBulkActionInto(dst []byte, a bulkAction, rv string, requireAliasURL bool, urlRouting, urlPipeline, urlSource string, access *indexAccess) ([]byte, bool) {
+	if err := s.authorizeWriteTarget(access, a.indexName, bulkDocumentAction(a.op), true); err != nil {
+		return append(dst, ojson.Marshal(bulkErrItem(a.op, a.indexName, a.id, err))...), true
+	}
 	if a.sourceErr == nil && a.nonStdSource == nil && a.updateErr == nil && (a.op == "index" || a.op == "create") && !(a.idGiven && a.id == "") {
 		requireAlias := metaBool(a.meta, "require_alias") || requireAliasURL
 		idx, apiErr := s.bulkResolve(a.indexName, requireAlias)
@@ -633,13 +637,13 @@ func (s *Server) runBulkActionInto(dst []byte, a bulkAction, rv string, requireA
 		if id == "" {
 			id = randomID20(s)
 		}
-		return s.runBulkIndexInto(dst, idx, a, id, routing, rv, urlPipeline)
+		return s.runBulkIndexInto(dst, idx, a, id, routing, rv, urlPipeline, access)
 	}
-	item, isErr := s.runBulkAction(a, rv, requireAliasURL, urlRouting, urlPipeline, urlSource)
+	item, isErr := s.runBulkAction(a, rv, requireAliasURL, urlRouting, urlPipeline, urlSource, access)
 	return append(dst, ojson.Marshal(item)...), isErr
 }
 
-func (s *Server) runBulkIndexInto(dst []byte, idx *model.Index, a bulkAction, id, routing, rv, urlPipeline string) ([]byte, bool) {
+func (s *Server) runBulkIndexInto(dst []byte, idx *model.Index, a bulkAction, id, routing, rv, urlPipeline string, access *indexAccess) ([]byte, bool) {
 	_, exists := idx.Docs[id]
 	if a.op == "create" && exists {
 		return append(dst, ojson.Marshal(bulkErrItem("create", idx.Name, id, versionConflict(idx, id,
@@ -686,6 +690,11 @@ func (s *Server) runBulkIndexInto(dst []byte, idx *model.Index, a bulkAction, id
 				return append(dst, ojson.Marshal(item)...), false
 			}
 			return append(dst, ojson.Marshal(bulkErrItem(a.op, idx.Name, id, apiErr))...), true
+		}
+		if target, _ := params["_index"].(string); access != nil && target != "" && target != idx.Name {
+			if err := s.authorizeWriteTarget(access, target, documentIndexAction, true); err != nil {
+				return append(dst, ojson.Marshal(bulkErrItem(a.op, idx.Name, id, err))...), true
+			}
 		}
 	}
 	if derr := validatePercolatorDocs(idx, src, nil); derr != nil {
@@ -741,7 +750,7 @@ func (s *Server) runBulkIndexInto(dst []byte, idx *model.Index, a bulkAction, id
 	return appendBulkOKItem(dst, a.op, idx.Name, id, ver, seq, 1, result, status, rv == "true"), false
 }
 
-func (s *Server) runBulkAction(a bulkAction, rv string, requireAliasURL bool, urlRouting, urlPipeline, urlSource string) (any, bool) {
+func (s *Server) runBulkAction(a bulkAction, rv string, requireAliasURL bool, urlRouting, urlPipeline, urlSource string, access *indexAccess) (any, bool) {
 	if a.sourceErr != nil && a.nonStdSource == nil {
 		return bulkErrItem(a.op, a.indexName, a.id, a.sourceErr), true
 	}
@@ -818,11 +827,11 @@ func (s *Server) runBulkAction(a bulkAction, rv string, requireAliasURL bool, ur
 	case "update":
 		return s.runBulkUpdate(idx, a, id, routing, rv, urlSource)
 	default:
-		return s.runBulkIndex(idx, a, id, routing, rv, urlPipeline)
+		return s.runBulkIndex(idx, a, id, routing, rv, urlPipeline, access)
 	}
 }
 
-func (s *Server) runBulkIndex(idx *model.Index, a bulkAction, id, routing, rv, urlPipeline string) (any, bool) {
+func (s *Server) runBulkIndex(idx *model.Index, a bulkAction, id, routing, rv, urlPipeline string, access *indexAccess) (any, bool) {
 	_, exists := idx.Docs[id]
 	if a.op == "create" && exists {
 		return bulkErrItem("create", idx.Name, id, versionConflict(idx, id,
@@ -871,6 +880,11 @@ func (s *Server) runBulkIndex(idx *model.Index, a bulkAction, id, routing, rv, u
 					"result": "noop", "status": 200, "_shards": map[string]any{"total": 0, "successful": 0, "failed": 0}}}, false
 			}
 			return bulkErrItem(a.op, idx.Name, id, apiErr), true
+		}
+		if target, _ := params["_index"].(string); access != nil && target != "" && target != idx.Name {
+			if err := s.authorizeWriteTarget(access, target, documentIndexAction, true); err != nil {
+				return bulkErrItem(a.op, idx.Name, id, err), true
+			}
 		}
 	}
 	if derr := validatePercolatorDocs(idx, src, nil); derr != nil {

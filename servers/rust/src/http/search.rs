@@ -10,6 +10,7 @@ use crate::errors::{err_response, json_response};
 use crate::search::eval::{wildcard_regex, QueryCtx};
 use crate::mapping::mapping_field_def;
 use crate::http::shared;
+use crate::http::security::SEARCH;
 use crate::errors::ApiError;
 use crate::jsonv::{field_value, to_f64};
 use crate::model::{Index, PitState, ScrollState, Store, now_millis};
@@ -47,6 +48,18 @@ pub fn run_search(
     body: &Value,
     req: &Req,
 ) -> Result<Value, ApiError> {
+    if let Some(access) = &req.index_access {
+        access.check_indices(names)?;
+        access.check_lookups(body)?;
+        if body.get("pit").is_some() || req.param("scroll").is_some() {
+            return Err(access.denied(SEARCH));
+        }
+        for name in names {
+            if let Some(filter) = search_alias_filter(&store.indices[name], url_name) {
+                access.check_lookups(&filter)?;
+            }
+        }
+    }
     let mut bodym = body.as_object().map(Cow::Borrowed).unwrap_or_default();
     // Script contexts resolve stored ids themselves (and report the id in errors);
     // aggregations still need their stored scripts inlined.
@@ -611,6 +624,13 @@ pub fn run_search(
             _ => {}
         }
         for (pattern, boost) in entries {
+            if let Some(access) = &req.index_access {
+                match shared::resolve_spec2(store, &pattern, &shared::ResolveOpts2::default()) {
+                    Ok(names) => access.check_indices(&names)?,
+                    Err(_) if !access.allowed(SEARCH, &pattern) => return Err(access.denied(SEARCH)),
+                    Err(_) => {}
+                }
+            }
             if pattern.contains('*') || pattern.contains('?') {
                 let re = wildcard_regex(&pattern);
                 for h in matched.iter_mut() {
@@ -2445,7 +2465,7 @@ fn scroll_search(store: &mut Store, state: &mut ScrollState, req: &Req) -> Resul
     // the starting request's parameters, then the page request's own
     let mut query = state.params.clone();
     query.extend(scroll_pages::carried_params(&req.query).into_iter().filter(|(k, _)| k != "scroll_id"));
-    let preq = Req { method: req.method.clone(), path: req.path.clone(), query, headers: req.headers.clone(), body: state.raw_body.clone(), cancel: req.cancel.clone() };
+    let preq = Req { method: req.method.clone(), path: req.path.clone(), query, headers: req.headers.clone(), body: state.raw_body.clone(), cancel: req.cancel.clone(), index_access: req.index_access.clone() };
     let windowed = state.body.get("profile").is_none();
     if windowed {
         let size = scroll_pages::window_size(state.page);
@@ -2680,18 +2700,58 @@ pub fn handle_search_shared(store: &Store, req: &Req, name: &str) -> Response {
 
 /// Whether `handle_search` would change nothing in the store for this request:
 /// no scroll or point in time to create, no request-level derived fields, and
-/// no index with unrefreshed writes (whose refreshed view a search swaps in, or
-/// that a scheduled refresh would refresh).
-pub fn read_only_search(store: &Store, req: &Req) -> bool {
+/// no unrefreshed writes on the indices whose search views could need a swap.
+pub fn read_only_search(store: &Store, req: &Req, name: &str) -> bool {
     if req.param("scroll").is_some() {
         return false;
     }
-    if req.body.split_inclusive(|&byte| byte == b'"').skip(1)
+    let body = if req.body.iter().all(u8::is_ascii_whitespace) {
+        req.param("source").unwrap_or("").as_bytes()
+    } else {
+        &req.body
+    };
+    // Escaped names can also identify fields that require the write lock.
+    if body.contains(&b'\\') || body.split_inclusive(|&byte| byte == b'"').skip(1)
         .any(|part| part == b"pit\"" || part == b"derived\"")
     {
         return false;
     }
+    if let Some(index) = store.indices.get(name) {
+        return crate::model::visibility::quiescent(index);
+    }
     store.indices.values().all(crate::model::visibility::quiescent)
+}
+
+#[cfg(test)]
+mod read_lock_tests {
+    use super::*;
+
+    #[test]
+    fn concrete_search_needs_only_its_own_refreshed_view() {
+        let mut store = Store::new();
+        store.indices.insert("ready".into(), Index::skeleton("ready"));
+        let mut pending = Index::skeleton("pending");
+        pending.pending.insert("1".into());
+        store.indices.insert("pending".into(), pending);
+        let mut req = Req {
+            method: "POST".into(),
+            path: "/ready/_search".into(),
+            query: vec![],
+            headers: Default::default(),
+            body: b"{}".to_vec(),
+            cancel: Default::default(),
+            index_access: None,
+        };
+        assert!(read_only_search(&store, &req, "ready"));
+        assert!(!read_only_search(&store, &req, "pending"));
+        assert!(!read_only_search(&store, &req, ""));
+
+        req.body = br#"{"\u0064erived": {}}"#.to_vec();
+        assert!(!read_only_search(&store, &req, "ready"));
+        req.body.clear();
+        req.query.push(("source".into(), r#"{"derived": {}}"#.into()));
+        assert!(!read_only_search(&store, &req, "ready"));
+    }
 }
 
 /// The store of a search: exclusive, or shared when [`read_only_search`] holds
@@ -2828,8 +2888,20 @@ fn handle_search_in(st: &mut StoreRef, req: &Req, name: &str) -> Response {
     );
     let names = match shared::resolve_spec2(st.get(), name, &o) {
         Ok(n) => n,
-        Err(e) => return err_response(e),
+        Err(e) => {
+            if let Some(access) = &req.index_access {
+                if !name.is_empty() && !access.allowed(SEARCH, name) {
+                    return err_response(access.denied(SEARCH));
+                }
+            }
+            return err_response(e);
+        }
     };
+    if let Some(access) = &req.index_access {
+        if let Err(e) = access.check_indices(&names) {
+            return err_response(e);
+        }
+    }
     let raw = String::from_utf8_lossy(&req.body);
     if raw.trim().is_empty()
         && req.param("source").is_some()
@@ -2963,6 +3035,9 @@ fn handle_search_in(st: &mut StoreRef, req: &Req, name: &str) -> Response {
         }
     }
     if body.contains_key("pit") {
+        if let Some(access) = &req.index_access {
+            return err_response(access.denied(SEARCH));
+        }
         if !name.is_empty() {
             return err_response(ApiError::validation(
                 "Validation Failed: 1: [indices] cannot be used with point in time;",
@@ -3080,7 +3155,11 @@ fn handle_search_in(st: &mut StoreRef, req: &Req, name: &str) -> Response {
             }
         }
     }
-    let cache_key = crate::model::visibility::cache_key(st.get(), &req.path, &req.query, &names, &body);
+    let cache_key = if req.index_access.is_some() {
+        None
+    } else {
+        crate::model::visibility::cache_key(st.get(), &req.path, &req.query, &names, &body)
+    };
     let result = match cache_key.as_ref().and_then(|k| crate::model::visibility::cache_get(st.get(), &names, k)) {
         Some(v) => Ok(v),
         None => {

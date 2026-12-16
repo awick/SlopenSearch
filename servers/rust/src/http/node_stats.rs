@@ -120,7 +120,7 @@ fn pct(part: u64, whole: u64) -> i64 {
 }
 
 /// ByteSizeValue's string: "614.3mb", "1gb".
-fn human_size(n: i64) -> String {
+pub(super) fn human_size(n: i64) -> String {
     let units = [("pb", 1i64 << 50), ("tb", 1 << 40), ("gb", 1 << 30), ("mb", 1 << 20), ("kb", 1 << 10)];
     for (u, f) in units {
         if n >= f {
@@ -293,11 +293,19 @@ fn breaker_stats() -> Value {
         json!({"limit_size_in_bytes": limit, "limit_size": human_size(limit), "estimated_size_in_bytes": 0,
             "estimated_size": "0b", "overhead": overhead, "tripped": 0})
     };
+    let mut parent = b(max * 95 / 100, 1.0);
+    if let Some((limit, used, tripped)) = super::memory_breaker::stats() {
+        parent["limit_size_in_bytes"] = json!(limit);
+        parent["limit_size"] = json!(human_size(limit as i64));
+        parent["estimated_size_in_bytes"] = json!(used);
+        parent["estimated_size"] = json!(human_size(used as i64));
+        parent["tripped"] = json!(tripped);
+    }
     json!({
         "request": b(max * 6 / 10, 1.0),
         "fielddata": b(max * 4 / 10, 1.03),
         "in_flight_requests": b(max, 2.0),
-        "parent": b(max * 95 / 100, 1.0),
+        "parent": parent,
     })
 }
 

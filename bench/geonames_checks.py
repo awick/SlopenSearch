@@ -33,8 +33,17 @@ PROBES = {
 }
 
 
-def response_digest(response: dict) -> str:
+def response_digest(response: dict, *, stable_ids: bool = False) -> str:
     payload = {k: v for k, v in response.items() if k not in ("took", "_scroll_id")}
+    hits = payload.get("hits")
+    if stable_ids and hits and hits["hits"]:
+        normalized = []
+        for hit in hits["hits"]:
+            if "geonameid" not in hit.get("_source", {}):
+                raise ValueError("GeoNames hit is missing its corpus identifier")
+            # The corpus identity remains in _source and the sort values.
+            normalized.append({k: v for k, v in hit.items() if k != "_id"})
+        payload["hits"] = {**hits, "hits": normalized}
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(encoded).hexdigest()
 
@@ -75,6 +84,9 @@ def measure_probes(port: int, timeout: float, sampler) -> dict:
             result[name] = {"samples": len(samples), "p50_ms": statistics.median(samples),
                             "p95_ms": statistics.quantiles(samples, n=20, method="inclusive")[-1],
                             "peak_bytes": resources.get("mem_peak"), "returned": len(matches), "sha256": check}
+            if name != "country_metrics":
+                result[name].update(sha256=response_digest(response, stable_ids=True),
+                                    raw_sha256=check, hit_id_basis="geonameid")
         except (KeyError, ValueError, RuntimeError) as exc:
             result[name] = {"error": str(exc)}
         print(f"    probe {name}: {result[name]}", flush=True)

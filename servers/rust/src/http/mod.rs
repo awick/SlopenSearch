@@ -16,6 +16,7 @@ pub(crate) mod human;
 pub(crate) mod ingest_api;
 pub(crate) mod knn_api;
 pub(crate) mod maintenance;
+pub(crate) mod memory_breaker;
 pub(crate) mod meta;
 pub(crate) mod net_io;
 pub(crate) mod node_stats;
@@ -30,12 +31,14 @@ pub(crate) mod scripts;
 pub(crate) mod scroll_pages;
 pub(crate) mod search;
 pub(crate) mod search_templates;
+pub(crate) mod security;
 pub(crate) mod shared;
 pub(crate) mod tasks_async;
 pub(crate) mod templates;
+pub(crate) mod tls;
 pub(crate) mod xcontent;
 
-use axum::extract::State;
+use axum::extract::{ConnectInfo, State};
 use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
@@ -53,6 +56,12 @@ use resp::{filter_path_value, pretty_json};
 
 pub type Shared = Arc<RwLock<Store>>;
 
+#[derive(Clone)]
+struct RestState {
+    store: Shared,
+    security: Option<Arc<security::Security>>,
+}
+
 /// Common request abstraction shared by all handlers.
 pub struct Req {
     pub method: String,
@@ -61,6 +70,7 @@ pub struct Req {
     pub headers: HeaderMap,
     pub body: Vec<u8>,
     pub cancel: Arc<AtomicBool>,
+    index_access: Option<Arc<security::IndexAccess>>,
 }
 
 /// Marks `cancel` true if the request future is dropped before completion
@@ -209,7 +219,16 @@ fn reparse_body(body: &[u8]) -> Option<Value> {
     Some(v)
 }
 
-async fn handle(State(store): State<Shared>, request: axum::extract::Request) -> axum::response::Response {
+async fn handle(
+    State(state): State<RestState>,
+    ConnectInfo(peer): ConnectInfo<net_io::Peer>,
+    mut request: axum::extract::Request,
+) -> axum::response::Response {
+    if let Some(security) = &state.security {
+        if let Some(response) = security.authorize(&mut request, peer).await {
+            return response;
+        }
+    }
     let head = request.method() == axum::http::Method::HEAD;
     let accept = request
         .headers()
@@ -217,7 +236,7 @@ async fn handle(State(store): State<Shared>, request: axum::extract::Request) ->
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let resp = handle_plain(store, request).await;
+    let resp = handle_plain(state.store, request).await;
     if head {
         return resp;
     }
@@ -228,6 +247,7 @@ async fn handle_plain(store: Shared, request: axum::extract::Request) -> axum::r
     let method = request.method().clone();
     let uri = request.uri().clone();
     let headers = request.headers().clone();
+    let index_access = request.extensions().get::<Arc<security::IndexAccess>>().cloned();
     // http.max_content_length: OpenSearch answers 413 with an empty body, as
     // soon as the announced length is known to be too large
     let announced = headers
@@ -238,6 +258,9 @@ async fn handle_plain(store: Shared, request: axum::extract::Request) -> axum::r
         let mut resp = StatusCode::PAYLOAD_TOO_LARGE.into_response();
         resp.headers_mut().insert("content-length", 0.into());
         resp.headers_mut().insert("connection", "close".parse().unwrap());
+        return resp;
+    }
+    if let Some(resp) = memory_breaker::check(method.as_str(), uri.path(), announced.unwrap_or(0)) {
         return resp;
     }
     let body = match axum::body::to_bytes(request.into_body(), MAX_CONTENT_LENGTH).await {
@@ -261,6 +284,7 @@ async fn handle_plain(store: Shared, request: axum::extract::Request) -> axum::r
         headers,
         body: body.to_vec(),
         cancel: cancel.clone(),
+        index_access,
     };
     if req.path.starts_with("/_slop/profile") {
         return crate::profiler::handle(&req);
@@ -321,6 +345,14 @@ async fn handle_plain(store: Shared, request: axum::extract::Request) -> axum::r
             return resp;
         }
     }
+    if req.body.len() > MAX_CONTENT_LENGTH {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    if !req.body.is_empty() {
+        if let Some(resp) = memory_breaker::check(&req.method, &req.path, req.body.len() as u64) {
+            return resp;
+        }
+    }
 
     xcontent::transcode_request(&mut req);
 
@@ -350,7 +382,7 @@ async fn handle_plain(store: Shared, request: axum::extract::Request) -> axum::r
             // would change nothing; everything else takes the store exclusively.
             if let Some(name) = plain_search_target(&req) {
                 let guard = store.read().unwrap_or_else(|e| e.into_inner());
-                if search::read_only_search(&guard, &req) {
+                if search::read_only_search(&guard, &req, &name) {
                     crate::search::index::trace("read-locked");
                     let resp = search::handle_search_shared(&guard, &req, &name);
                     crate::search::index::trace("dispatched (shared)");
@@ -363,10 +395,8 @@ async fn handle_plain(store: Shared, request: axum::extract::Request) -> axum::r
             // queries recurse.
             crate::model::visibility::scheduled_refresh(&mut guard);
             crate::search::index::trace("refreshed");
-            let resp = dispatch(&mut guard, &req);
-            crate::search::index::trace("dispatched");
+            let resp = dispatch_persisted(&mut guard, &req);
             crate::model::visibility::scheduled_refresh(&mut guard);
-            storage::after_request(&mut guard, &req.method, &req.path);
             crate::search::index::trace("after request");
             crate::search::index::after_write(&guard);
             crate::search::index::trace("indexed");
@@ -520,7 +550,50 @@ fn plain_search_target(req: &Req) -> Option<String> {
     }
 }
 
-pub fn dispatch(store: &mut Store, req: &Req) -> axum::response::Response {
+fn storage_unavailable() -> Response {
+    errors::err_response(ApiError::new("io_exception", "Storage journal is unavailable", 503))
+}
+
+// Use the operation segment, not an ID that happens to match a read API name.
+fn durable_request(req: &Req) -> bool {
+    if matches!(req.method.as_str(), "HEAD" | "OPTIONS") {
+        return false;
+    }
+    let mut segments = req.path.trim_matches('/').split('/');
+    let first = path_decode(segments.next().unwrap_or(""));
+    let second = path_decode(segments.next().unwrap_or(""));
+    let op = if first.starts_with('_') && first != "_all" { &first } else { &second };
+    if req.method == "GET" {
+        return op == "_forcemerge";
+    }
+    if first == "_search" && second == "pipeline" {
+        return true;
+    }
+    !matches!(
+        op.as_str(),
+        "_search" | "_msearch" | "_count" | "_mget" | "_analyze" | "_field_caps" | "_validate"
+            | "_termvectors" | "_mtermvectors" | "_search_shards" | "_rank_eval" | "_explain"
+            | "_render" | "_refresh" | "_cache" | "_tasks"
+    )
+}
+
+fn dispatch_persisted(store: &mut Store, req: &Req) -> Response {
+    let persist = storage::enabled() && durable_request(req);
+    if persist && storage::failed() {
+        return storage_unavailable();
+    }
+    let response = dispatch(store, req);
+    crate::search::index::trace("dispatched");
+    if persist && storage::after_request(store).is_err() {
+        return storage_unavailable();
+    }
+    response
+}
+
+fn dispatch(store: &mut Store, req: &Req) -> Response {
+    if let Some(resp) = memory_breaker::check(&req.method, &req.path, req.body.len() as u64) {
+        return resp;
+    }
     if req.method != "OPTIONS" && has_bad_escape(&req.path) {
         // the URI cannot be decoded: RestController reports the methods of the route
         let probe = Req {
@@ -530,6 +603,7 @@ pub fn dispatch(store: &mut Store, req: &Req) -> axum::response::Response {
             headers: HeaderMap::new(),
             body: vec![],
             cancel: Arc::new(AtomicBool::new(false)),
+            index_access: req.index_access.clone(),
         };
         let r = dispatch(store, &probe);
         if let Some(allow) = r.headers().get("allow").and_then(|v| v.to_str().ok()) {
@@ -822,8 +896,19 @@ pub(crate) async fn listen(addr: &str) -> std::io::Result<net_io::OsListener> {
 }
 
 /// Serves requests on `listener` until SIGINT/SIGTERM or a listener error.
-pub(crate) async fn serve(listener: net_io::OsListener, store: Shared) -> std::io::Result<()> {
-    let app = Router::new().fallback(any(handle)).with_state(store);
+pub(crate) async fn serve(
+    listener: net_io::OsListener,
+    store: Shared,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+    security: Option<Arc<security::Security>>,
+) -> std::io::Result<()> {
+    let app = Router::new().fallback(any(handle)).with_state(RestState { store, security })
+        .into_make_service_with_connect_info::<net_io::Peer>();
+    if let Some(acceptor) = tls {
+        return axum::serve(net_io::TlsListener::new(listener.0, acceptor), app)
+            .with_graceful_shutdown(shutdown_signal())
+            .await;
+    }
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await

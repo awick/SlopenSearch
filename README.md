@@ -12,8 +12,9 @@ The goal: same REST API, same responses, same errors — faster and leaner, in a
 
 > [!NOTE]
 > SlopenSearch is under active development and not production-ready yet: part of the API
-> is still missing (see [Status](#status)), there is a single node only, and there is no
-> authentication or TLS so far. Until those land, keep it on localhost or a trusted network.
+> is still missing (see [Status](#status)), there is a single node only, and access
+> control currently covers a limited set of permissions. See the
+> [single-node deployment guide](docs/single-node.md) for HTTPS, authentication and recovery.
 > Planned work is listed in [ROADMAP.md](ROADMAP.md).
 
 SlopenSearch aims to speak the OpenSearch 3.9 REST API closely enough that an existing
@@ -22,7 +23,7 @@ client does not notice the difference. There are two independent implementations
 
 Two things are measured, and both matter:
 
-- **Compatibility.** The suite *is* the specification: about 7,100 tests, each verified
+- **Compatibility.** The suite *is* the specification. It includes about 7,200 REST tests verified
   against a real OpenSearch 3.9.0, pinning down status codes, error types, response shapes
   and quirks.
 - **Performance.** Standard [opensearch-benchmark](https://github.com/opensearch-project/opensearch-benchmark)
@@ -33,33 +34,16 @@ Two things are measured, and both matter:
 
 ## Status
 
-Share of the suite passing (2026-11-15, `make go-score` / `make rust-score`):
+Local run on 2026-12-16 using working-tree builds based on `834a159`.
 
-| Area | Go | Rust |
+| Test suite | Go | Rust |
 |---|---:|---:|
-| Cluster, nodes, `_cat` | 100% | 100% |
-| Index administration | 100% | 100% |
-| Documents, bulk, by-query | 100% | 100% |
-| Query DSL (full-text, term-level, compound, geo) | 100% | 100% |
-| Search API (sort, paging, highlight, scroll, PIT) | 100% | 100% |
-| Mappings and field types | 100% | 100% |
-| Aggregations | 100% | 100% |
-| Text analysis, languages | 100% | 100% |
-| Ingest pipelines | 100% | 100% |
-| Scripting (Painless, search templates) | 100% | 100% |
-| Suggesters | 100% | 100% |
-| Concurrency and load | 100% | 100% |
-| HTTP layer, async tasks | 100% | 100% |
-| Vector search (k-NN) | 100% | 100% |
-| Parity details (number text, routing, regex, formats, time zones, geohash) | 100% | 100% |
-| Persistence (opt-in `test_95`) | 100% | 100% |
-| **Total** | **100%** | **100%** |
+| Single-node REST, sequential | 7,201 passed | 7,201 passed |
+| Single-node REST, four parallel workers | 7,201 passed | 7,201 passed |
+| Crash recovery with `SIGKILL` | 31 passed | 31 passed |
+| Server configuration, including storage failures and scoped authorization | 9 passed | 9 passed |
 
-Both servers passed all 7,089 tests covered by the 2026-11-15 score run. On 2026-12-12,
-Rust passed 7,180 single-node REST tests in both normal and `SLOP_VERIFY_INDEX=true`
-modes, plus 29 crash recovery tests and five Rust unit tests.
-Go passed 7,171 single-node REST tests and 29 crash recovery tests. The nine
-failures in `test_65_engine_found.py` also occurred on the Go bulk baseline.
+Use `make go-score` or `make rust-score` for results by area.
 Multi-node and cross-DC support (`test_96` and `test_97`) are planned in the
 [roadmap](ROADMAP.md).
 Both servers store their state on disk by default (`SLOP_DATA_DIR`, default `./data`; in Docker a named volume per server) and survive restarts and crashes; `SLOP_IN_MEMORY=true` keeps everything in memory instead (see [servers/go/README.md](servers/go/README.md#persistence) and [servers/rust/README.md](servers/rust/README.md)).
@@ -598,6 +582,12 @@ run sequentially. Failures are reported one line each; add `TB=long` for full
 tracebacks when debugging a few tests (`make go-test TB=long ARGS="-k terms_order"`). Reports from `*-score` are
 kept in `.score/<server>/`.
 
+[CI](.github/workflows/ci.yml) builds both binaries, runs their unit tests and checks
+the single-node REST suite sequentially and in parallel. Crash-recovery tests run
+separately against on-disk stores and restart each server using `SIGKILL`. CI also
+checks HTTPS, Basic Auth, the memory breaker, journal write failures and restoration
+from an offline copy.
+
 The loop: pick a red area, read what the tests expect and what the real OpenSearch
 answered (`make ref-show T=<test name>`), make it green, check nothing else broke.
 You don't need to run OpenSearch for this — see [Reference answers](#reference-answers).
@@ -640,6 +630,7 @@ Opt-in suites that need more than one server process:
 |---|---|---|
 | `persistence` | `test_95_persistence.py` | `OS_RESTART_CMD="docker compose restart go" OS_PORT=9291 pytest -m persistence` |
 | `multinode`, `crossdc` | `test_96_multinode.py`, `test_97_cross_dc.py` | `servers/opensearch-cluster.sh up` — see the script header |
+| `server_config` | `test_98_server_config.py` | `SLOP_TEST_BINARY=/path/to/slopensearch pytest -m server_config` |
 
 ### Adding a test
 

@@ -122,11 +122,11 @@ func (s *Server) handleMsearch(w http.ResponseWriter, r *http.Request, pathIndex
 			}
 		}
 		bodyBytes, _ := json.Marshal(pr.body)
-		target := "/" + idx + "/_search"
+		target := "/" + url.PathEscape(idx) + "/_search"
 		if idx == "" {
 			target = "/_search"
 		}
-		req := httptest.NewRequest(http.MethodPost, target+"?"+q.Encode(), bytes.NewReader(bodyBytes))
+		req := httptest.NewRequestWithContext(r.Context(), http.MethodPost, target+"?"+q.Encode(), bytes.NewReader(bodyBytes))
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		s.handleSearch(rec, req, idx)

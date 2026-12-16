@@ -470,7 +470,7 @@ func (s *Server) runThrottled(t *storedTask, r *http.Request, segs []string, q u
 			}
 			raw, _ := json.Marshal(sub)
 			rec := &captureWriter{h: http.Header{}}
-			s.route(rec, subRequest(r, subPath, nq, raw))
+			s.runTaskRequest(rec, subRequest(r, subPath, nq, raw))
 			var out map[string]any
 			_ = jsonv.Unmarshal(rec.buf.Bytes(), &out)
 			status := rec.status

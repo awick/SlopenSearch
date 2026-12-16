@@ -3450,9 +3450,11 @@ pub fn apply_request_derived(idx: &mut Index, defs: &Value) -> Result<(), ApiErr
     Ok(())
 }
 
-pub fn recompute_all_doc_values(idx: &mut Index) {
+/// Rebuilds the derived values and reports whether any stored source was rewritten.
+pub fn recompute_all_doc_values(idx: &mut Index) -> bool {
     idx.doc_values.clear();
     idx.doc_ignored.clear();
+    let mut sources_rewritten = false;
     let order = idx.order.clone();
     for id in &order {
         let Some(source) = idx.docs.get_shared(id) else {
@@ -3466,9 +3468,11 @@ pub fn recompute_all_doc_values(idx: &mut Index) {
                 let mut doc = doc.clone();
                 update_source(idx, &mut doc, knn_index);
                 idx.docs.insert(id.clone(), Value::Object(doc));
+                sources_rewritten = true;
             }
         }
     }
+    sources_rewritten
 }
 
 fn insert_dynamic_prop(

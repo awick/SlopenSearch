@@ -1,9 +1,9 @@
 # Security policy
 
-SlopenSearch is experimental software. It has no authentication, no TLS and no access
-control, and it keeps all data in memory. Do not expose it to untrusted networks or store
-sensitive data in it. Reports that it lacks these features are known limitations, not
-vulnerabilities.
+SlopenSearch is experimental software. The default listener accepts unauthenticated
+HTTP requests. Use the [single-node deployment guide](docs/single-node.md) to configure
+HTTPS and Basic Auth. Both servers store state on disk by default and support an opt-in
+in-memory mode.
 
 Things we do treat as security issues: a request that crashes the server, makes it
 consume unbounded memory or CPU, or reads or writes outside its own data.

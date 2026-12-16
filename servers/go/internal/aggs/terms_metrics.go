@@ -23,11 +23,13 @@ type termsMetricsPlan struct {
 	termFielddata bool
 	termAnalyzer  string
 	metrics       []projectedMetric
+	metricFields  []string
 }
 
 type projectedMetric struct {
 	kind, name, field string
 	spec              map[string]any
+	valueSlot         int
 	missing           float64
 	hasMissing        bool
 }
@@ -65,6 +67,8 @@ func prepareTermsMetrics(aggs map[string]any, hits []Hit, idx *model.Index, path
 	}
 	sub := subAggsOf(def)
 	var metrics []projectedMetric
+	var metricFields []string
+	fieldSlots := make(map[string]int, len(sub))
 	if len(sub) > 0 {
 		metrics = make([]projectedMetric, 0, len(sub))
 	}
@@ -94,7 +98,16 @@ func prepareTermsMetrics(aggs map[string]any, hits []Hit, idx *model.Index, path
 			name = kind + "#" + name
 		}
 		missing, hasMissing := jsonv.ToFloat(spec["missing"])
-		metrics = append(metrics, projectedMetric{kind, name, field, spec, missing, hasMissing})
+		slot, exists := fieldSlots[field]
+		if !exists {
+			slot = len(metricFields)
+			fieldSlots[field] = slot
+			metricFields = append(metricFields, field)
+		}
+		metrics = append(metrics, projectedMetric{
+			kind: kind, name: name, field: field, spec: spec, valueSlot: slot,
+			missing: missing, hasMissing: hasMissing,
+		})
 	}
 	for _, hit := range hits {
 		if _, nested := hit.Doc["__slop_nested_ctx"]; nested {
@@ -108,7 +121,7 @@ func prepareTermsMetrics(aggs map[string]any, hits []Hit, idx *model.Index, path
 	analyzer, _ := rootDef["analyzer"].(string)
 	return &termsMetricsPlan{
 		hits: hits, termRoot: root, termChild: child, termRootText: rootType == "text",
-		termFielddata: fielddata, termAnalyzer: analyzer, metrics: metrics,
+		termFielddata: fielddata, termAnalyzer: analyzer, metrics: metrics, metricFields: metricFields,
 	}
 }
 
@@ -296,7 +309,7 @@ func (p *termsMetricsPlan) collect(idx *model.Index, ignoreAbove int, limited bo
 	add func(any, map[string]any, bool) *termBucket) {
 	analysisIndex := mapping.AnalysisIndex(idx)
 	cache := make(map[string][]any)
-	rawMetrics := make([]any, len(p.metrics))
+	rawMetrics := make([]any, len(p.metricFields))
 	var column *model.TermOrdinalColumn
 	var ordinalBuckets []*termBucket
 	if useOrdinals {
@@ -369,10 +382,23 @@ func (p *termsMetricsPlan) collect(idx *model.Index, ignoreAbove int, limited bo
 		}
 		return
 	}
+	var metricColumn *model.NumericSortColumn
+	if column != nil && len(p.metrics) > 1 && len(p.metricFields) == 1 {
+		field := p.metricFields[0]
+		metricColumn = idx.SortNumericColumn(field, !mapping.IsIntegerKind(idx.FieldTypes[field]))
+	}
 	processOne := func(doc map[string]any, id string, pos int) {
-		dv := idx.DocValues[id]
-		for i, metric := range p.metrics {
-			rawMetrics[i], _ = rootAggValue(doc, dv, metric.field)
+		var numeric float64
+		var projected bool
+		if metricColumn != nil {
+			numeric, projected, _ = metricColumn.FloatValue(pos)
+		}
+		var dv model.DocFieldValues
+		if !projected {
+			dv = idx.DocValues[id]
+			for i, field := range p.metricFields {
+				rawMetrics[i], _ = rootAggValue(doc, dv, field)
+			}
 		}
 		accumulate := func(bucket *termBucket) {
 			if bucket == nil || len(p.metrics) == 0 {
@@ -383,7 +409,11 @@ func (p *termsMetricsPlan) collect(idx *model.Index, ignoreAbove int, limited bo
 			}
 			for i, metric := range p.metrics {
 				value := &bucket.metrics[i]
-				if !addProjectedValues(value, metric.kind, rawMetrics[i]) && metric.hasMissing {
+				if projected {
+					value.add(metric.kind, numeric)
+					continue
+				}
+				if !addProjectedValues(value, metric.kind, rawMetrics[metric.valueSlot]) && metric.hasMissing {
 					value.add(metric.kind, metric.missing)
 				}
 			}
@@ -406,6 +436,9 @@ func (p *termsMetricsPlan) collect(idx *model.Index, ignoreAbove int, limited bo
 				}
 				return
 			}
+		}
+		if projected {
+			dv = idx.DocValues[id]
 		}
 		rawTerm, present := p.termValue(doc, dv, analysisIndex, cache)
 		if present && visitProjectedTerms(rawTerm, ignoreAbove, limited, func(v any) {

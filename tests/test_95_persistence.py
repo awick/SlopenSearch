@@ -218,7 +218,7 @@ def _seed(client):
     assert client.post(f"/{CLOSED}/_close").status_code == 200
 
 
-def _restart(client):
+def _restart(client, name=MAIN):
     r = subprocess.run(RESTART_CMD, shell=True, capture_output=True, text=True, timeout=RESTART_TIMEOUT)
     assert r.returncode == 0, f"restart failed: {r.stdout}{r.stderr}"
     deadline = time.time() + RESTART_TIMEOUT
@@ -226,7 +226,7 @@ def _restart(client):
     while time.time() < deadline:
         try:
             r = client.get(
-                f"/_cluster/health/{MAIN}",
+                f"/_cluster/health/{name}",
                 params={"wait_for_status": "yellow", "timeout": "5s"},
             )
             if r.status_code == 200 and r.json()["status"] in ("yellow", "green"):
@@ -263,6 +263,36 @@ def restarted(client):
 
 def test_node_process_was_really_restarted(client, restarted):
     assert _node_pid(client) != restarted["node"]
+
+
+def test_writes_after_recovery_survive_another_restart(client, index_factory):
+    name = index_factory(settings={**SETTINGS, "index.translog.durability": "request"})
+
+    def put(doc_id, value, status):
+        r = client.put(f"/{name}/_doc/{doc_id}", json={"value": value})
+        assert r.status_code == status, r.text
+        return r.json()["_seq_no"]
+
+    def get(doc_id):
+        r = client.get(f"/{name}/_doc/{doc_id}")
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    first_seq = put("before", 1, 201)
+    pid = _node_pid(client)
+    _restart(client, name)
+    assert _node_pid(client) != pid
+    assert get("before")["_source"] == {"value": 1}
+
+    updated_seq = put("before", 2, 200)
+    new_seq = put("after", 3, 201)
+    assert first_seq < updated_seq < new_seq
+    pid = _node_pid(client)
+    _restart(client, name)
+    assert _node_pid(client) != pid
+    before, after = get("before"), get("after")
+    assert (before["_source"], before["_version"], before["_seq_no"]) == ({"value": 2}, 2, updated_seq)
+    assert (after["_source"], after["_version"], after["_seq_no"]) == ({"value": 3}, 1, new_seq)
 
 
 def test_index_still_exists(client, restarted):

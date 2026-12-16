@@ -416,6 +416,7 @@ pub fn route(shared: &Shared, req: &Req) -> Option<Response> {
     match crate::errors::strict_bool(wfc) {
         Err(e) => Some(err_response(e)),
         Ok(true) => None,
+        Ok(false) if crate::storage::failed() => Some(super::storage_unavailable()),
         Ok(false) => Some(start(shared, req, &segs, kind)),
     }
 }
@@ -695,6 +696,7 @@ fn start(shared: &Shared, req: &Req, segs: &[String], kind: Kind) -> Response {
             headers: req.headers.clone(),
             body: req.body.clone(),
             cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            index_access: req.index_access.clone(),
         },
         body,
         batch_size,
@@ -732,6 +734,7 @@ fn sub_req(base: &Req, path: String, body: &Map<String, Value>, drop_slices: boo
         headers: base.headers.clone(),
         body: serde_json::to_vec(&Value::Object(body.clone())).unwrap_or_default(),
         cancel: base.cancel.clone(),
+        index_access: base.index_access.clone(),
     }
 }
 
@@ -767,12 +770,7 @@ fn run(shared: Shared, id: u64, job: Job, q_param: Option<String>, max_docs: Opt
         let req = sub_req(&job.base, job.base.path.clone(), &job.body, false);
         let (status, v) = {
             let mut st = lock_store(&shared);
-            {
-                let r = read_response(crate::http::dispatch(&mut st, &req));
-                // background batches change state outside a request: journal them too
-                crate::storage::after_request(&mut st, &req.method, &req.path);
-                r
-            }
+            read_response(super::dispatch_persisted(&mut st, &req))
         };
         if status >= 400 {
             finish(id, None, error_body(&v), true);
@@ -865,12 +863,7 @@ fn run(shared: Shared, id: u64, job: Job, q_param: Option<String>, max_docs: Opt
             let req = sub_req(&job.base, path, &body, true);
             let (status, v) = {
                 let mut st = lock_store(&shared);
-                {
-                let r = read_response(crate::http::dispatch(&mut st, &req));
-                // background batches change state outside a request: journal them too
-                crate::storage::after_request(&mut st, &req.method, &req.path);
-                r
-            }
+                read_response(super::dispatch_persisted(&mut st, &req))
             };
             if v.get("error").is_some() || (status >= 400 && v.get("failures").is_none()) {
                 {
@@ -985,11 +978,15 @@ fn list_docs(
     if job.kind == Kind::Delete && query.is_none() {
         return Err(ApiError::validation("Validation Failed: 1: query is missing;"));
     }
-    let o = ResolveOpts2 {
-        allow_no_indices: Some(false),
-        ..Default::default()
+    let names = if job.kind == Kind::Reindex {
+        let opts = ResolveOpts2 {
+            allow_no_indices: Some(false),
+            ..Default::default()
+        };
+        resolve_spec2(store, &spec, &opts)?
+    } else {
+        super::byquery_multi::resolve_targets(store, &job.base, &spec)?
     };
-    let names = resolve_spec2(store, &spec, &o)?;
     let qm = query.as_ref().and_then(|q| q.as_object());
     let mut out = Vec::new();
     for name in &names {
@@ -1025,12 +1022,7 @@ fn run_sliced(shared: &Shared, id: u64, job: &Job) {
     let req = sub_req(&job.base, job.base.path.clone(), &job.body, false);
     let (status, v) = {
         let mut st = lock_store(shared);
-        {
-                let r = read_response(crate::http::dispatch(&mut st, &req));
-                // background batches change state outside a request: journal them too
-                crate::storage::after_request(&mut st, &req.method, &req.path);
-                r
-            }
+        read_response(super::dispatch_persisted(&mut st, &req))
     };
     if v.get("error").is_some() || (status >= 400 && v.get("failures").is_none()) {
         return finish_error_value(id, error_body(&v));

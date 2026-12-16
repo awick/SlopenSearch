@@ -305,6 +305,11 @@ fn resolve_header_names(
             Ok(n) => names.extend(n),
             Err(e) => {
                 if !ignore {
+                    if let Some(access) = &req.index_access {
+                        if !access.allowed(super::security::SEARCH, &spec) {
+                            return Err(access.denied(super::security::SEARCH));
+                        }
+                    }
                     return Err(e);
                 }
             }

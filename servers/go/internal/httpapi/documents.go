@@ -519,7 +519,12 @@ func filterRawSource(raw []byte, includes, excludes []string) ([]byte, bool) {
 }
 
 func (s *Server) handleIndexDoc(w http.ResponseWriter, r *http.Request, name, id, opType string) {
-	defer s.lockSingleIndexWrite(name)()
+	access := scopedIndexAccess(r)
+	defer s.lockScopedWrite(name, access)()
+	if err := s.authorizeWriteTarget(access, name, documentIndexAction, false); err != nil {
+		writeError(w, err)
+		return
+	}
 	if err := unknownParams(r, indexDocParams); err != nil {
 		writeError(w, err)
 		return
@@ -643,6 +648,10 @@ func (s *Server) handleIndexDoc(w http.ResponseWriter, r *http.Request, name, id
 		return
 	}
 	if v, ok := params["_index"].(string); ok && v != "" && v != idx.Name {
+		if err := s.authorizeWriteTarget(access, v, documentIndexAction, false); err != nil {
+			writeError(w, err)
+			return
+		}
 		target, terr := s.resolveOrCreateWriteTarget(v)
 		if terr != nil {
 			writeError(w, terr)
@@ -926,7 +935,12 @@ func (s *Server) handleGetSource(w http.ResponseWriter, r *http.Request, name, i
 }
 
 func (s *Server) handleDeleteDoc(w http.ResponseWriter, r *http.Request, name, id string) {
-	defer s.lockSingleIndexWrite(name)()
+	access := scopedIndexAccess(r)
+	defer s.lockScopedWrite(name, access)()
+	if err := s.authorizeWriteTarget(access, name, documentDeleteAction, false); err != nil {
+		writeError(w, err)
+		return
+	}
 	if err := unknownParams(r, deleteDocParams); err != nil {
 		writeError(w, err)
 		return

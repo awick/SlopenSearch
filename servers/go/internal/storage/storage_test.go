@@ -1,6 +1,9 @@
 package storage
 
 import (
+	"errors"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 
@@ -46,7 +49,9 @@ func TestPersistAsyncAndFlush(t *testing.T) {
 	st.Indices["async-idx"] = idx
 	locks.State.Unlock()
 
-	p.Persist()
+	if err := p.Persist(); err != nil {
+		t.Fatalf("Persist: %v", err)
+	}
 	if err := p.Flush(); err != nil {
 		t.Fatalf("Flush: %v", err)
 	}
@@ -80,7 +85,9 @@ func TestIncrementalWALRoundTrip(t *testing.T) {
 	}
 	st.Indices["wal-idx"] = idx
 	locks.State.Unlock()
-	p.Persist()
+	if err := p.Persist(); err != nil {
+		t.Fatalf("Persist: %v", err)
+	}
 
 	// Now perform one incremental update and one incremental delete.
 	locks.State.Lock()
@@ -94,7 +101,9 @@ func TestIncrementalWALRoundTrip(t *testing.T) {
 	idx.SeqNos["ab"] = idx.AllocSeqNo()
 	idx.MarkWalDoc("ab")
 	locks.State.Unlock()
-	p.Persist()
+	if err := p.Persist(); err != nil {
+		t.Fatalf("Persist: %v", err)
+	}
 	p.lock.Close()
 
 	// Recover into a fresh state and verify.
@@ -121,5 +130,68 @@ func TestIncrementalWALRoundTrip(t *testing.T) {
 	}
 	if _, exists := got.Docs["ab"]; exists {
 		t.Fatal("expected deleted doc ab to stay deleted after recovery")
+	}
+}
+
+func newWALTestStore(t *testing.T) *Store {
+	t.Helper()
+	t.Setenv("SLOP_TRANSLOG_DURABILITY", "request")
+	dir := t.TempDir()
+	journal, err := os.Create(filepath.Join(dir, "journal"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { journal.Close() })
+	st := model.NewState()
+	st.Indices["logs"] = model.NewIndex("logs")
+	return &Store{
+		dir: dir, st: &st, journal: journal, indices: make(map[string]*idxPersistState),
+		locks: Locks{State: &sync.RWMutex{}, Ingest: &sync.RWMutex{}, Scripts: &sync.RWMutex{}},
+	}
+}
+
+func TestPersistSyncsChangesAlreadyAppendedByAnotherRequest(t *testing.T) {
+	p := newWALTestStore(t)
+	target, err := p.appendChanges()
+	if err != nil || target == 0 || p.synced.Load() >= target {
+		t.Fatalf("expected an appended, unsynced request frame, target=%d, synced=%d, error=%v", target, p.synced.Load(), err)
+	}
+	if err := p.Persist(); err != nil {
+		t.Fatal(err)
+	}
+	if p.synced.Load() < target || p.written.Load() != target {
+		t.Fatalf("Persist should sync the existing frame, synced=%d, written=%d, target=%d", p.synced.Load(), p.written.Load(), target)
+	}
+}
+
+func TestJournalAppendFailureDisablesFurtherWrites(t *testing.T) {
+	p := newWALTestStore(t)
+	if err := p.journal.Close(); err != nil {
+		t.Fatal(err)
+	}
+	first := p.Persist()
+	if !errors.Is(first, os.ErrClosed) {
+		t.Fatalf("Persist should return the write failure, got %v", first)
+	}
+	if p.Failure() != first || p.Persist() != first || p.Flush() != first {
+		t.Fatal("persistence must stay disabled after a failed append")
+	}
+}
+
+func TestJournalSyncFailureDisablesFurtherWrites(t *testing.T) {
+	p := newWALTestStore(t)
+	target, err := p.appendChanges()
+	if err != nil || target == 0 {
+		t.Fatalf("expected an appended request frame, target=%d, error=%v", target, err)
+	}
+	if err := p.journal.Close(); err != nil {
+		t.Fatal(err)
+	}
+	first := p.Persist()
+	if first == nil || p.synced.Load() >= target {
+		t.Fatalf("failed sync must leave the frame unconfirmed, synced=%d, target=%d, error=%v", p.synced.Load(), target, first)
+	}
+	if p.Failure() != first || p.Persist() != first || p.Flush() != first {
+		t.Fatal("persistence must stay disabled after a failed sync")
 	}
 }

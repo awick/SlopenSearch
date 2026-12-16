@@ -58,6 +58,24 @@ def _by_query(client, name, op, query, **params):
 ALL_SIX = [("1", 1), ("2", 2), ("3", 3), ("4", 4), ("5", 5), ("6", 6)]
 
 
+@pytest.mark.parametrize("refresh", ["true", "wait_for"])
+def test_bulk_refresh_only_affects_written_indices(client, index_factory, refresh):
+    # wait_for needs a refresh on the target. Its sibling has automatic refresh disabled.
+    target_settings = SETTINGS if refresh == "true" else {**SETTINGS, "refresh_interval": "100ms"}
+    target = index_factory(settings=target_settings, mappings=MAPPINGS)
+    other = index_factory(settings=SETTINGS, mappings=MAPPINGS)
+    r = client.put(f"/{other}/_doc/1", json={"quantity": 1})
+    assert r.status_code == 201, r.text
+
+    r = client.post("/_bulk", params={"refresh": refresh},
+                    content=f'{{"index":{{"_index":"{target}","_id":"2"}}}}\n{{"quantity":2}}\n',
+                    headers={"Content-Type": "application/x-ndjson"})
+    assert r.status_code == 200 and not r.json()["errors"], r.text
+    assert _hits(client, target) == [("2", 2)]
+    assert _hits(client, other) == []
+    assert client.get(f"/{other}/_doc/1").json()["found"] is True
+
+
 # ------------------------------------------------------------ deleted, not refreshed
 
 

@@ -4,11 +4,14 @@ package httpapi
 // requests are followed by a journal write.
 
 import (
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"slopensearch/internal/apierr"
 	"slopensearch/internal/mapping"
 	"slopensearch/internal/model"
 	"slopensearch/internal/storage"
@@ -66,29 +69,53 @@ func (s *Server) markWalDoc(idx *model.Index, id string) {
 	}
 }
 
-// persistAfterRequest makes the changes of a finished request durable before
-// its response is sent.
-func (s *Server) persistAfterRequest(method, path string) {
-	if s.persist == nil || method == "GET" || method == "HEAD" || readOnlyPath(path) {
-		return
-	}
-	s.persist.Persist()
+func writePersistenceError(w *captureWriter) {
+	w.status = 0
+	w.ordered = false
+	w.buf.Reset()
+	w.h.Del("Location")
+	w.h.Del("Content-Length")
+	writeError(w, &apierr.Error{Type: "io_exception", Status: http.StatusServiceUnavailable,
+		Reason: "Storage journal is unavailable"})
 }
 
-// readOnlyPath reports requests that never change durable state.
-func readOnlyPath(path string) bool {
-	segs := strings.Split(strings.Trim(path, "/"), "/")
-	for i := 0; i < len(segs) && i < 2; i++ {
-		switch segs[i] {
-		case "_search", "_msearch", "_count", "_analyze", "_mget", "_explain",
-			"_field_caps", "_validate", "_termvectors", "_mtermvectors", "_rank_eval",
-			"_render", "_refresh", "_cache", "_search_shards":
-			// /_search/pipeline/<id> stores a search pipeline
-			if segs[i] == "_search" && i+1 < len(segs) && segs[i+1] == "pipeline" {
-				return false
-			}
-			return true
-		}
+// durableRequest matches the operation segment, so document, alias and script
+// IDs that share names with read APIs still go through the journal.
+func durableRequest(r *http.Request) bool {
+	if r.Method == http.MethodHead || r.Method == http.MethodOptions {
+		return false
 	}
-	return false
+	first, rest, _ := strings.Cut(strings.Trim(r.URL.EscapedPath(), "/"), "/")
+	second, _, _ := strings.Cut(rest, "/")
+	first, _ = url.PathUnescape(first)
+	second, _ = url.PathUnescape(second)
+	op := first
+	if !strings.HasPrefix(first, "_") || first == "_all" {
+		op = second
+	}
+	if r.Method == http.MethodGet {
+		return op == "_forcemerge"
+	}
+	if first == "_search" && second == "pipeline" {
+		return true
+	}
+	switch op {
+	case "_search", "_msearch", "_count", "_analyze", "_mget", "_explain",
+		"_field_caps", "_validate", "_termvectors", "_mtermvectors", "_rank_eval",
+		"_render", "_refresh", "_cache", "_search_shards", "_tasks":
+		return false
+	}
+	return true
+}
+
+// runTaskRequest journals each background operation before it reports completion.
+func (s *Server) runTaskRequest(w *captureWriter, r *http.Request) {
+	if s.persist != nil && s.persist.Failure() != nil {
+		writePersistenceError(w)
+		return
+	}
+	s.route(w, r)
+	if s.persist != nil && s.persist.Persist() != nil {
+		writePersistenceError(w)
+	}
 }

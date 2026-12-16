@@ -355,11 +355,31 @@ def test_delete_by_query_over_two_indices(client, two, expr):
         assert client.get(f"/{name}/_count").json()["count"] == 0
 
 
-def test_all_by_query_with_nothing_resolved(client):
-    r = client.post("/_all/_delete_by_query", params=NOTHING, json={"query": {"match_all": {}}})
+@pytest.mark.parametrize("operation,counter", [("delete", "deleted"), ("update", "updated")], ids=["delete", "update"])
+@pytest.mark.parametrize("target", ["_all", "slopensearch-test-*"])
+@pytest.mark.parametrize("async_job", [False, True], ids=["sync", "async"])
+def test_by_query_with_nothing_resolved(client, two, operation, counter, target, async_job):
+    names, marker = two
+    params = {**NOTHING, "refresh": "true", "wait_for_completion": str(not async_job).lower()}
+    body = {"query": {"term": {"marker.keyword": marker}}}
+    if operation == "update":
+        body["script"] = {"source": "ctx._source.n += 10"}
+    r = client.post(f"/{target}/_{operation}_by_query", params=params, json=body)
     assert r.status_code == 200, r.text
+    if async_job:
+        r = client.get(f"/_tasks/{r.json()['task']}", params={"wait_for_completion": "true"})
+        assert r.status_code == 200, r.text
+        assert r.json()["completed"] is True, r.text
     body = r.json()
-    assert (body["total"], body["deleted"], body["batches"], body["failures"]) == (0, 0, 0, [])
+    if async_job:
+        body = body["response"]
+    assert (body["total"], body[counter], body["batches"], body["failures"]) == (0, 0, 0, [])
+    for i, name in enumerate(names):
+        r = client.post(f"/{name}/_search", json={"sort": ["n"]})
+        assert r.status_code == 200, r.text
+        assert [hit["_source"] for hit in r.json()["hits"]["hits"]] == [
+            {"marker": marker, "n": j} for j in range(i + 1)
+        ]
 
 
 def test_all_is_not_a_document_index(client):

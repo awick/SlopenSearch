@@ -327,7 +327,7 @@ func (s *Server) startAsync(w http.ResponseWriter, r *http.Request, segs []strin
 	}
 	go func() {
 		rec := &captureWriter{h: http.Header{}}
-		s.route(rec, r2)
+		s.runTaskRequest(rec, r2)
 		var out map[string]any
 		_ = json.Unmarshal(rec.buf.Bytes(), &out)
 		status := rec.status

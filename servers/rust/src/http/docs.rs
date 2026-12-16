@@ -2,6 +2,7 @@ use axum::response::Response;
 use serde_json::{json, Map, Value};
 
 use crate::errors::{err_response, json_response, ApiError};
+use crate::http::security::{self, DELETE, INDEX, UPDATE};
 use crate::search::fetch::{eval_doc, precompute_doc_values};
 use crate::http::shared::{
     parse_resolve_params, resolve_read_target, resolve_write_target, ResolveOpts2,
@@ -400,6 +401,11 @@ fn check_if_seq(req: &Req, idx: &Index, id: &str) -> Option<ApiError> {
 pub fn handle_index_doc(store: &mut Store, req: &Req, name: &str, id: &str, op_type: &str) -> Response {
     if let Some(r) = bad_param(req) { return r; }
     if let Some(r) = check_refresh(req) { return r; }
+    if let Some(access) = &req.index_access {
+        if let Err(e) = access.write_target(store, name, INDEX, false) {
+            return err_response(e);
+        }
+    }
     if id.len() > 512 {
         return err_response(ApiError::new(
             "action_request_validation_exception",
@@ -555,7 +561,14 @@ pub fn handle_index_doc(store: &mut Store, req: &Req, name: &str, id: &str, op_t
     }
     if let Some(idxname) = pmeta.get("_index").and_then(|v| v.as_str()) {
         if idxname != target {
-            target = idxname.to_string();
+            target = if let Some(access) = &req.index_access {
+                match access.write_target(store, idxname, INDEX, false) {
+                    Ok(name) => name,
+                    Err(e) => return err_response(e),
+                }
+            } else {
+                idxname.to_string()
+            };
         }
     }
     if let Some(nid) = pmeta.get("_id").and_then(|v| v.as_str()) {
@@ -1147,6 +1160,11 @@ fn get_source_at(store: &mut Store, req: &Req, name: &str, id: &str) -> Response
 pub fn handle_delete_doc(store: &mut Store, req: &Req, name: &str, id: &str) -> Response {
     if let Some(r) = bad_param(req) { return r; }
     if let Some(r) = check_refresh(req) { return r; }
+    if let Some(access) = &req.index_access {
+        if let Err(e) = access.write_target(store, name, DELETE, false) {
+            return err_response(e);
+        }
+    }
     let target = match resolve_write_target(store, name) {
         Ok(t) => t.name.clone(),
         Err(e) => return err_response(e),
@@ -1485,6 +1503,11 @@ fn deep_merge(dst: &mut Map<String, Value>, patch: &Map<String, Value>) {
 pub fn handle_update_doc(store: &mut Store, req: &Req, name: &str, id: &str) -> Response {
     if let Some(r) = bad_param(req) { return r; }
     if let Some(r) = check_refresh(req) { return r; }
+    if let Some(access) = &req.index_access {
+        if let Err(e) = access.write_target(store, name, UPDATE, false) {
+            return err_response(e);
+        }
+    }
     if req.param("version").is_some() {
         return err_response(ApiError::new(
             "action_request_validation_exception",
@@ -1651,6 +1674,13 @@ pub fn handle_update_doc(store: &mut Store, req: &Req, name: &str, id: &str) -> 
                                 "_version": old_version, "result": "noop",
                                 "_shards": {"total": 0, "successful": 0, "failed": 0},
                                 "_seq_no": new_seq, "_primary_term": 1}));
+                        }
+                        if let Some((access, redirected)) = req.index_access.as_ref()
+                            .zip(out.meta.get("_index").and_then(Value::as_str).filter(|name| *name != target))
+                        {
+                            if let Err(e) = access.write_target(store, redirected, UPDATE, false) {
+                                return err_response(e);
+                            }
                         }
                         cur = out.source;
                     }
@@ -2452,6 +2482,8 @@ pub fn handle_bulk(store: &mut Store, req: &Req, name: &str) -> Response {
     let mut items: Vec<Value> = vec![];
     let mut has_errors = false;
     let refresh = req.bool_param("refresh");
+    let refresh_after_bulk = refresh || req.param("refresh") == Some("wait_for");
+    let mut written_indices = std::collections::HashSet::new();
     let mut ingest_ran = false;
     let mut i = 0;
     let mut pending_requests = 0usize;
@@ -2579,6 +2611,18 @@ pub fn handle_bulk(store: &mut Store, req: &Req, name: &str) -> Response {
             }
             continue;
         }
+        if let Some(access) = &req.index_access {
+            if let Err(e) = access.write_target(store, &idx_name, security::bulk_action(&op), true) {
+                has_errors = true;
+                pending_requests += 1;
+                items.push(bulk_err_api(&op, &idx_name, &doc_id, &e));
+                if op != "delete" && i < lines.len() {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+
         let require_alias = meta
             .as_ref()
             .and_then(|m| m.get("require_alias"))
@@ -2659,6 +2703,9 @@ pub fn handle_bulk(store: &mut Store, req: &Req, name: &str) -> Response {
             idx.seq_nos.insert(doc_id.clone(), seq);
             idx.index_total += 1;
             idx.delete_total += 1;
+            if refresh_after_bulk {
+                written_indices.insert(target);
+            }
             let result = if existed { "deleted" } else { "not_found" };
             items.push(json!({"delete": {"_index": idx.name, "_id": doc_id,
                 "_version": planned, "result": result,
@@ -2849,6 +2896,9 @@ pub fn handle_bulk(store: &mut Store, req: &Req, name: &str) -> Response {
                 version = old_ver;
                 out_source = Some(new_doc.clone());
             }
+            if refresh_after_bulk && (changed || deleted) {
+                written_indices.insert(target);
+            }
             let mut item = Map::new();
             item.insert("_index".to_string(), json!(idx.name));
             item.insert("_id".to_string(), json!(doc_id));
@@ -3002,7 +3052,18 @@ pub fn handle_bulk(store: &mut Store, req: &Req, name: &str) -> Response {
                     source = out.source;
                     if let Some(ni) = out.meta.get("_index").and_then(|v| v.as_str()) {
                         if ni != target {
-                            target = ni.to_string();
+                            target = if let Some(access) = &req.index_access {
+                                match access.write_target(store, ni, INDEX, true) {
+                                    Ok(name) => name,
+                                    Err(e) => {
+                                        has_errors = true;
+                                        items.push(bulk_err_api(&op, &target, &doc_id, &e));
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                ni.to_string()
+                            };
                         }
                     }
                     if let Some(nid) = out.meta.get("_id").and_then(|v| v.as_str()) {
@@ -3150,6 +3211,9 @@ pub fn handle_bulk(store: &mut Store, req: &Req, name: &str) -> Response {
             idx.pending.remove(&doc_id);
         }
         idx.docs.insert(doc_id.clone(), source);
+        if refresh_after_bulk {
+            written_indices.insert(target);
+        }
         let status = if exists { 200 } else { 201 };
         let result = if exists { "updated" } else { "created" };
         let mut item = Map::with_capacity(if refresh { 9 } else { 8 });
@@ -3176,10 +3240,8 @@ pub fn handle_bulk(store: &mut Store, req: &Req, name: &str) -> Response {
             400,
         ));
     }
-    if refresh || req.param("refresh") == Some("wait_for") {
-        for idx in store.indices.values_mut() {
-            crate::model::visibility::refresh(idx);
-        }
+    for name in written_indices {
+        crate::model::visibility::refresh(store.indices.get_mut(&name).unwrap());
     }
     let mut resp = Map::with_capacity(4);
     resp.insert("took".to_string(), json!(1));

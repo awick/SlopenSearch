@@ -303,6 +303,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	persist := s.persist != nil && durableRequest(r)
+	if persist && s.persist.Failure() != nil {
+		writePersistenceError(cw)
+		finish()
+		return
+	}
 	s.scheduledRefresh()
 	if !s.handleTaskRoutes(cw, r) && !s.serveRequestCache(cw, r) {
 		s.route(cw, r)
@@ -319,7 +325,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			cw.ordered = gw.ordered
 		}
 	}
-	s.persistAfterRequest(r.Method, r.URL.Path)
+	if persist && s.persist.Persist() != nil {
+		writePersistenceError(cw)
+	}
 	status := cw.status
 	if status == 0 {
 		status = 200

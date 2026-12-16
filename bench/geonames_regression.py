@@ -46,8 +46,13 @@ def digest_errors(profile: str, target: str, current: dict, baseline: dict) -> l
         return [f"{profile}/{target}: baseline uses a different document count"]
     errors = []
     for name, probe in current["response_probes"].items():
-        expected = baseline["response_probes"].get(name, {}).get("sha256")
-        if not expected or probe.get("sha256") != expected:
+        expected = baseline["response_probes"].get(name, {})
+        expected_digest = expected.get("sha256")
+        if probe.get("hit_id_basis") and not expected.get("hit_id_basis") and expected_digest:
+            if probe.get("raw_sha256") != expected_digest:
+                errors.append(f"{profile}/{target}/{name}: refresh the baseline to compare hits by GeoNames ID")
+            continue
+        if not expected_digest or probe.get("sha256") != expected_digest:
             errors.append(f"{profile}/{target}/{name}: response digest differs from baseline")
     return errors
 

@@ -6,6 +6,100 @@ How to reproduce and extend: [bench/README.md](../bench/README.md). In short:
 committed `bench/history.jsonl`). **All ratios: > 1.0 = the SlopenSearch server is better**
 (throughput ours/ref; latency, CPU per operation, memory and disk ref/ours).
 
+## 2026-12-16 GeoNames and mixed reads and writes
+
+The GeoNames regression harness used the working-tree builds based on `834a159`
+after the journal fixes and before the aggregation changes below. Each target used
+four pinned CPUs and a 24 GiB container limit. OpenSearch used a 12 GiB JVM heap.
+All six runs reached their expected document count and completed their tasks with
+zero request errors and zero OOM kills.
+
+| Documents | Engine | Bulk docs/s | Peak memory (GiB) | Country metrics p95 (ms) |
+|---:|---|---:|---:|---:|
+| 120,000 | OpenSearch | 28,722 | 12.80 | 17.87 |
+| 120,000 | Go | 14,051 | 0.89 | 61.19 |
+| 120,000 | Rust | 28,807 | 1.72 | 147.92 |
+| 1,000,000 | OpenSearch | 35,836 | 12.81 | 101.69 |
+| 1,000,000 | Go | 11,684 | 6.26 | 1,038.88 |
+| 1,000,000 | Rust | 11,404 | 12.52 | 3,185.91 |
+
+The historical comparison flagged the hit probes in Go and OpenSearch. The old
+digest included generated document IDs, which change when the corpus is indexed
+again. The country metrics matched the historical digest in every run. The
+comparison now uses `geonameid` for hit identity across runs and retains the
+original response digest to check stability within each run.
+
+In a separate in-memory A/B check, both builds used four pinned CPUs and a fresh
+index loaded from the same GeoNames corpus. Each run used four warmups and 20
+measured requests for the same country metrics aggregation. Go reused its numeric
+column when multiple metrics used the same field. Rust reused the bucket's
+document numbers for the metrics used to order buckets. The aggregation response
+digests matched across all runs of each engine and corpus size.
+
+| Documents | Engine | p95 before (ms) | p95 after (ms) | Peak memory before → after (GiB) |
+|---:|---|---:|---:|---:|
+| 120,000 | Go | 81–225 | 26–30 | 0.54–0.56 → 0.50–0.56 |
+| 120,000 | Rust | 173–179 | 22 | 1.49–1.50 → 1.49 |
+| 1,000,000 | Go | 1,162 | 329 | 4.38 → 3.98 |
+| 1,000,000 | Rust | 1,314 | 165 | 11.89 → 11.96 |
+
+The 120,000-document runs alternated build order over two repeats. The
+1,000,000-document runs used one repeat. The host ran other workloads during
+these measurements.
+
+A separate mixed-load check used two 20,000-document indices. Each eight-second
+phase sent 400 searches to one index. In the mixed phases a second client also
+updated the other index in 16 batches of 2,000 documents. The read-only and
+mixed phases each ran twice and every search returned the expected document.
+
+| Engine | Read-only p95 (ms) | Mixed p95 (ms) | Read-only p99 (ms) | Mixed p99 (ms) |
+|---|---:|---:|---:|---:|
+| Go | 2.9–3.0 | 2.9–3.0 | 4.1–4.8 | 4.7–6.4 |
+| Rust | 2.7–6.3 | 6.6–13.4 | 4.4–8.3 | 40.2–130.8 |
+
+## 2026-12-14 GeoNames baseline
+
+The regression harness ran OpenSearch 3.9.0 and the working-tree Go and Rust
+builds from the compatibility fixes at `834a159`. Each server used four pinned
+CPUs and a 24 GiB container limit. OpenSearch used a 12 GiB JVM heap. These runs
+preceded the Rust admission breaker and the Go aggregation change below. All six
+runs verified document counts, finished without task errors or OOM kills, and
+produced stable fixed-query response digests within each run.
+
+| Documents | Engine | Bulk docs/s | Peak RAM (GiB) | Fixed phrase p95 (ms) | Fixed country metrics p95 (ms) |
+|---:|---|---:|---:|---:|---:|
+| 120,000 | OpenSearch | 29,883 | 12.84 | 6.63 | 34.25 |
+| 120,000 | Go | 17,664 | 0.89 | 3.90 | 80.07 |
+| 120,000 | Rust | 32,200 | 1.71 | 1.24 | 162.42 |
+| 1,000,000 | OpenSearch | 45,945 | 12.80 | 9.67 | 62.46 |
+| 1,000,000 | Go | 17,929 | 6.91 | 30.42 | 1,225.25 |
+| 1,000,000 | Rust | 12,545 | 12.48 | 2.39 | 1,682.76 |
+
+With the Rust breaker enabled, a separate in-memory run used an 8 GiB container
+limit, four pinned CPUs and one bulk client. The server acknowledged 635,000
+GeoNames documents before a 5,000-document batch returned `429`. Raw cgroup
+memory peaked at 7.67 GiB. The node stayed green and Docker reported zero OOM kills.
+
+On the 120,000-document corpus, Go spent 42% of CPU samples under heap object
+scanning in the fixed phrase profile. The match profile contained tokenizer work
+and heap scanning. The country-metrics profile spent 56% of samples under the
+per-document aggregation collector, with document-value and map lookups among
+its largest costs.
+
+Go now reads each source field once per document when multiple metrics in a terms
+aggregation use the field. On four alternating native runs with a fresh
+120,000-document index, the median of the two run results per build changed from
+83.90 to 55.21 ms for request p95 and from 15.17 to 20.65 requests/s. Median peak
+RSS was 555.9 and 555.1 MiB, respectively. The normalized response digest matched
+on all 240 measured requests.
+
+In a separate single-run mixed-load check, one client searched a fixed
+20,000-document index for eight seconds per phase. A second client updated
+another index in 2,000-document batches during the mixed phase. Search p95 went
+from 54.93 to 95.59 ms on Rust and from 17.82 to 20.49 ms on Go. Both returned
+the same expected document throughout their runs. The two engines sustained
+different write rates, so compare each engine with its own read-only phase.
+
 ## 2026-11-15: opensearch-benchmark geonames and the quick level
 
 - Host `p7760`: Intel i7-11850H (8 cores / 16 threads), 91 GB RAM, NVMe, Linux 7.0, Docker.

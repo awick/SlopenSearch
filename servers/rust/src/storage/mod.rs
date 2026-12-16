@@ -13,9 +13,10 @@
 //!   writes survive a crash (`kill -9`). A torn last line (crash mid-write) belongs to a
 //!   request that was never acknowledged and is dropped on load.
 //!
-//! On startup the snapshot is loaded, its journal replayed, and a fresh snapshot of
-//! generation `G+1` written (the journal is also compacted that way when it grows
-//! large). Durable: indices (settings, mappings, aliases, open/closed state, documents
+//! On startup the snapshot is loaded and its journal replayed. A complete journal
+//! can be reopened when recovery keeps the durable state intact. Recovery writes a
+//! fresh snapshot when the journal needs compaction or durable state is rebuilt.
+//! Durable: indices (settings, mappings, aliases, open/closed state, documents
 //! with versions, seq_nos, routing and exact `_source` bytes, delete tombstones), index,
 //! component and legacy templates, data streams, ingest and search pipelines, stored
 //! scripts and persistent cluster settings. Not durable, as in OpenSearch: transient
@@ -39,7 +40,7 @@ use serde_json::{json, Map, Value};
 use base64::Engine as _;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -109,6 +110,8 @@ struct Persister {
     indices: HashMap<String, Persisted>,
     /// True when async-durability frames have been written without sync_data yet.
     dirty_unsynced: bool,
+    /// A partial write or a failed sync leaves durability uncertain until restart.
+    failed: bool,
     /// Held (locked) for the lifetime of the process.
     _lock: File,
 }
@@ -178,12 +181,16 @@ fn recover(dir: &Path) -> Result<Store, String> {
         .map_err(|_| "it is in use by another slopensearch (rust) process".to_string())?;
     let mut store = Store::new();
     let mut gen = 0u64;
+    let mut has_snapshot = false;
     let snap_path = dir.join(SNAPSHOT);
     if snap_path.exists() {
         let bytes = fs::read(&snap_path).map_err(|e| e.to_string())?;
         let mut snap: Value = serde_json::from_slice(&bytes).map_err(|e| format!("{}: {}", SNAPSHOT, e))?;
         drop(bytes);
-        gen = snap.get("gen").and_then(|v| v.as_u64()).unwrap_or(0);
+        if let Some(snapshot_gen) = snap.get("gen").and_then(Value::as_u64) {
+            gen = snapshot_gen;
+            has_snapshot = true;
+        }
         if let Some(g) = snap.get("global") {
             apply_global(&mut store, g);
         }
@@ -192,51 +199,88 @@ fn recover(dir: &Path) -> Result<Store, String> {
         }
     }
     let journal_path = dir.join(journal_name(gen));
-    if let Ok(bytes) = fs::read(&journal_path) {
+    let mut reusable_bytes = None;
+    let journal_bytes = match fs::read(&journal_path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("{}: {}", journal_path.display(), e)),
+    };
+    if let Some(bytes) = journal_bytes {
         let mut start = 0;
         while let Some(off) = bytes[start..].iter().position(|&b| b == b'\n') {
-            let line = &bytes[start..start + off];
-            start += off + 1;
+            let end = start + off;
+            let line = &bytes[start..end];
             match serde_json::from_slice::<Value>(line) {
                 Ok(mut v) => {
                     for rec in v.get_mut("recs").and_then(Value::as_array_mut).into_iter().flatten() {
                         apply_record(&mut store, rec);
                     }
+                    start = end + 1;
                 }
                 // a torn write: the request was never acknowledged
                 Err(_) => break,
             }
         }
+        let len = bytes.len() as u64;
+        if has_snapshot && start == bytes.len() && len <= COMPACT_BYTES {
+            reusable_bytes = Some(len);
+        }
     }
     use rayon::prelude::*;
-    store.indices.par_iter_mut().for_each(|(_, idx)| {
-        idx.ensure_field_types();
-        crate::mapping::fields::recompute_all_doc_values(idx);
-    });
+    let durable_changes = store.indices.par_iter_mut()
+        .map(|(_, idx)| {
+            let previous = reusable_bytes.map(|_| (idx.mappings.clone(), idx.field_types.clone()));
+            idx.ensure_field_types();
+            let sources_rewritten = crate::mapping::fields::recompute_all_doc_values(idx);
+            sources_rewritten
+                || previous.is_some_and(|(mappings, fields)| {
+                    *mappings != *idx.mappings || *fields != *idx.field_types
+                })
+        })
+        .reduce(|| false, |a, b| a || b);
     crate::scripting::sync_stored(&store.scripts);
     crate::model::reseed_uuid(crate::model::now_millis() as u64 ^ ((std::process::id() as u64) << 32));
 
-    // start a new generation from the recovered state
-    let journal = create_journal(dir, gen + 1)?;
+    let existing = reusable_bytes.filter(|_| !durable_changes).and_then(|len| {
+        let journal = OpenOptions::new().append(true).open(&journal_path).ok()?;
+        if journal.metadata().ok()?.len() != len {
+            return None;
+        }
+        journal.sync_all().ok()?;
+        Some((journal, len))
+    });
+    let (active_gen, journal, journal_bytes) = match existing {
+        Some((journal, len)) => (gen, journal, len),
+        None => (gen + 1, create_journal(dir, gen + 1).map_err(|e| e.to_string())?, 0),
+    };
     let mut p = Persister {
         dir: dir.to_path_buf(),
-        gen: gen + 1,
+        gen: active_gen,
         journal,
-        journal_bytes: 0,
+        journal_bytes,
         global_scalars: [0; 4],
         global_rest: String::new(),
         indices: HashMap::new(),
         dirty_unsynced: false,
+        failed: false,
         _lock: lock,
     };
-    p.write_snapshot(&mut store)?;
+    if active_gen == gen {
+        let scalars = global_scalars(&store);
+        let rest = global_rest(&store);
+        p.reset_persisted_state(&mut store, scalars, rest);
+    } else {
+        p.write_snapshot(&mut store, active_gen).map_err(|e| e.to_string())?;
+    }
     crate::model::tracked::enable_write_log();
     remove_stale_journals(dir, p.gen);
     let _ = PERSISTER.set(Mutex::new(p));
     // Background syncer for indices configured with index.translog.durability: async.
     std::thread::spawn(|| loop {
         std::thread::sleep(std::time::Duration::from_secs(5));
-        flush();
+        if flush().is_err() {
+            break;
+        }
     });
     Ok(store)
 }
@@ -245,15 +289,14 @@ fn journal_name(gen: u64) -> String {
     format!("rust-journal-{}.log", gen)
 }
 
-fn create_journal(dir: &Path, gen: u64) -> Result<File, String> {
+fn create_journal(dir: &Path, gen: u64) -> io::Result<File> {
     let f = OpenOptions::new()
         .create(true)
         .truncate(true)
         .write(true)
-        .open(dir.join(journal_name(gen)))
-        .map_err(|e| e.to_string())?;
-    f.sync_all().map_err(|e| e.to_string())?;
-    sync_dir(dir);
+        .open(dir.join(journal_name(gen)))?;
+    f.sync_all()?;
+    sync_dir(dir)?;
     Ok(f)
 }
 
@@ -269,10 +312,8 @@ fn remove_stale_journals(dir: &Path, keep: u64) {
     }
 }
 
-fn sync_dir(dir: &Path) {
-    if let Ok(d) = File::open(dir) {
-        let _ = d.sync_all();
-    }
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
 }
 
 fn global_async_durability() -> bool {
@@ -289,82 +330,81 @@ fn index_async_durability(idx: &Index) -> bool {
         .unwrap_or(false)
 }
 
+pub fn enabled() -> bool {
+    PERSISTER.get().is_some()
+}
+
+pub fn failed() -> bool {
+    PERSISTER.get().is_some_and(|p| p.lock().unwrap_or_else(|e| e.into_inner()).failed)
+}
+
 /// Syncs any buffered async-durability journal writes to disk.
-pub fn flush() {
-    let cell = match PERSISTER.get() {
-        Some(c) => c,
-        None => return,
-    };
-    let mut p = cell.lock().unwrap_or_else(|e| e.into_inner());
-    if p.dirty_unsynced {
-        if let Err(e) = p.journal.sync_data() {
-            eprintln!("slopensearch (rust): journal flush failed: {}", e);
-        } else {
-            p.dirty_unsynced = false;
-        }
+pub fn flush() -> io::Result<()> {
+    if let Some(p) = PERSISTER.get() {
+        return p.lock().unwrap_or_else(|e| e.into_inner()).flush();
     }
+    Ok(())
 }
 
-/// Records what the request changed. Called with the store lock held, before the
-/// response is sent.
-pub fn after_request(store: &mut Store, method: &str, path: &str) {
-    if method == "GET" || method == "HEAD" || read_only_post(path) {
-        return;
+/// Journals a potentially mutating request while the caller holds the store lock.
+pub fn after_request(store: &mut Store) -> io::Result<()> {
+    if let Some(p) = PERSISTER.get() {
+        return p.lock().unwrap_or_else(|e| e.into_inner()).persist(store);
     }
-    let cell = match PERSISTER.get() {
-        Some(c) => c,
-        None => return,
-    };
-    let mut p = cell.lock().unwrap_or_else(|e| e.into_inner());
-    let (recs, sync_needed) = p.diff(store);
-    if recs.is_empty() {
-        return;
-    }
-    let mut line = Vec::with_capacity(recs.iter().map(|r| r.len() + 1).sum::<usize>() + 12);
-    line.extend_from_slice(b"{\"recs\":[");
-    for (i, r) in recs.iter().enumerate() {
-        if i > 0 {
-            line.push(b',');
-        }
-        line.extend_from_slice(r.as_bytes());
-    }
-    line.extend_from_slice(b"]}\n");
-    let do_sync = sync_needed && !global_async_durability();
-    let res = if do_sync {
-        p.journal.write_all(&line).and_then(|_| p.journal.sync_data())
-    } else {
-        p.journal.write_all(&line)
-    };
-    if let Err(e) = res {
-        eprintln!("slopensearch (rust): journal write failed: {}", e);
-        return;
-    }
-    p.dirty_unsynced = !do_sync;
-    p.journal_bytes += line.len() as u64;
-    if p.journal_bytes > COMPACT_BYTES {
-        if let Err(e) = p.compact(store) {
-            eprintln!("slopensearch (rust): journal compaction failed: {}", e);
-        } else {
-            p.dirty_unsynced = false;
-        }
-    }
-}
-
-/// Read APIs that are often sent as POST and never change durable state; skipping
-/// them saves the comparison of the whole store.
-fn read_only_post(path: &str) -> bool {
-    let last = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
-    let prev = path.trim_end_matches('/').rsplit('/').nth(1).unwrap_or("");
-    matches!(
-        last,
-        "_search" | "_msearch" | "_count" | "_mget" | "_analyze" | "_field_caps" | "_validate"
-            | "_termvectors" | "_mtermvectors" | "_search_shards" | "_rank_eval"
-    ) || matches!(prev, "_explain" | "_termvectors" | "_validate" | "_render")
-        || (prev == "_search" && last == "template")
-        || (prev == "_msearch" && last == "template")
+    Ok(())
 }
 
 impl Persister {
+    fn check_failure(&self) -> io::Result<()> {
+        if self.failed {
+            return Err(io::Error::other("storage journal is unavailable"));
+        }
+        Ok(())
+    }
+
+    fn fail(&mut self, operation: &str, error: io::Error) -> io::Error {
+        self.failed = true;
+        eprintln!("slopensearch (rust): {}: {}", operation, error);
+        error
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.check_failure()?;
+        if self.dirty_unsynced {
+            self.journal.sync_data().map_err(|e| self.fail("sync journal", e))?;
+            self.dirty_unsynced = false;
+        }
+        Ok(())
+    }
+
+    fn persist(&mut self, store: &mut Store) -> io::Result<()> {
+        self.check_failure()?;
+        let (recs, sync_needed) = self.diff(store);
+        if recs.is_empty() {
+            return Ok(());
+        }
+        let mut line = Vec::with_capacity(recs.iter().map(|r| r.len() + 1).sum::<usize>() + 12);
+        line.extend_from_slice(b"{\"recs\":[");
+        for (i, r) in recs.iter().enumerate() {
+            if i > 0 {
+                line.push(b',');
+            }
+            line.extend_from_slice(r.as_bytes());
+        }
+        line.extend_from_slice(b"]}\n");
+        self.journal.write_all(&line).map_err(|e| self.fail("append journal", e))?;
+        self.dirty_unsynced = true;
+        self.journal_bytes += line.len() as u64;
+        if sync_needed && !global_async_durability() {
+            self.flush()?;
+        }
+        if self.journal_bytes > COMPACT_BYTES {
+            self.compact(store).map_err(|e| self.fail("compact journal", e))?;
+            self.dirty_unsynced = false;
+        }
+        Ok(())
+    }
+
     /// The journal records (serialized) of everything that changed since the last call,
     /// plus whether a synchronous fsync is required (false if only async-durability
     /// indices changed).
@@ -477,7 +517,7 @@ impl Persister {
         (recs, sync_needed)
     }
 
-    fn write_snapshot(&mut self, store: &mut Store) -> Result<(), String> {
+    fn write_snapshot(&mut self, store: &mut Store, gen: u64) -> io::Result<()> {
         let mut names: Vec<&String> = store.indices.keys().collect();
         names.sort();
         let indices: Vec<_> = names
@@ -488,39 +528,39 @@ impl Persister {
         let rest = global_rest(store);
         let tmp = self.dir.join(format!("{}.tmp", SNAPSHOT));
         {
-            let file = File::create(&tmp).map_err(|e| e.to_string())?;
+            let file = File::create(&tmp)?;
             let mut writer = BufWriter::new(file);
             write!(
                 writer,
                 "{{\"gen\":{},\"global\":{},\"indices\":",
-                self.gen,
+                gen,
                 global_string(scalars, &rest),
-            )
-            .map_err(|e| e.to_string())?;
-            serde_json::to_writer(&mut writer, &indices).map_err(|e| e.to_string())?;
-            writer.write_all(b"}").map_err(|e| e.to_string())?;
-            writer.flush().map_err(|e| e.to_string())?;
-            writer.get_ref().sync_all().map_err(|e| e.to_string())?;
+            )?;
+            serde_json::to_writer(&mut writer, &indices)?;
+            writer.write_all(b"}")?;
+            writer.flush()?;
+            writer.get_ref().sync_all()?;
         }
-        fs::rename(&tmp, self.dir.join(SNAPSHOT)).map_err(|e| e.to_string())?;
-        sync_dir(&self.dir);
+        fs::rename(&tmp, self.dir.join(SNAPSHOT))?;
+        sync_dir(&self.dir)?;
+        self.reset_persisted_state(store, scalars, rest);
+        Ok(())
+    }
+
+    fn reset_persisted_state(&mut self, store: &mut Store, scalars: [i64; 4], rest: String) {
         take_global_dirty(store);
         self.global_scalars = scalars;
         self.global_rest = rest;
         self.indices = store.indices.iter_mut().map(|(n, idx)| (n.clone(), persisted(idx))).collect();
-        Ok(())
     }
 
-    fn compact(&mut self, store: &mut Store) -> Result<(), String> {
+    fn compact(&mut self, store: &mut Store) -> io::Result<()> {
         let next = self.gen + 1;
         let journal = create_journal(&self.dir, next)?;
-        let prev = self.gen;
+        // Keep both journals if the snapshot rename or directory sync fails.
+        // The surviving snapshot determines the generation to replay.
+        self.write_snapshot(store, next)?;
         self.gen = next;
-        if let Err(e) = self.write_snapshot(store) {
-            self.gen = prev;
-            let _ = fs::remove_file(self.dir.join(journal_name(next)));
-            return Err(e);
-        }
         self.journal = journal;
         self.journal_bytes = 0;
         remove_stale_journals(&self.dir, next);
@@ -853,6 +893,55 @@ fn apply_doc(store: &mut Store, index: &str, d: &mut Value, track_order: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    fn persister_with_journal(journal: File) -> Persister {
+        Persister {
+            dir: std::env::temp_dir(),
+            gen: 1,
+            journal,
+            journal_bytes: 0,
+            global_scalars: [0; 4],
+            global_rest: String::new(),
+            indices: HashMap::new(),
+            dirty_unsynced: false,
+            failed: false,
+            _lock: File::open("/dev/null").unwrap(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn journal_append_failure_disables_further_writes() {
+        let mut p = persister_with_journal(File::open("/dev/null").unwrap());
+        let mut store = Store::new();
+        store.indices.insert("logs".into(), Index::skeleton("logs"));
+        assert!(p.persist(&mut store).is_err());
+        assert!(p.failed);
+        assert_eq!(p.journal_bytes, 0);
+        assert!(p.persist(&mut store).is_err());
+        assert!(p.flush().is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn journal_sync_failure_disables_further_writes() {
+        // /dev/null accepts writes and rejects fdatasync on Linux.
+        let journal = OpenOptions::new().write(true).open("/dev/null").unwrap();
+        let mut p = persister_with_journal(journal);
+        let mut store = Store::new();
+        let scalars = global_scalars(&store);
+        let rest = global_rest(&store);
+        p.reset_persisted_state(&mut store, scalars, rest);
+        let mut index = Index::skeleton("logs");
+        index.settings.insert("index.translog.durability".into(), json!("async"));
+        store.indices.insert("logs".into(), index);
+        p.persist(&mut store).unwrap();
+        assert!(p.journal_bytes > 0 && p.dirty_unsynced);
+        assert!(p.flush().is_err());
+        assert!(p.failed && p.dirty_unsynced);
+        assert!(p.persist(&mut store).is_err());
+    }
 
     #[test]
     fn async_durability_setting_detection() {

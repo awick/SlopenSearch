@@ -68,7 +68,7 @@ func (s *Server) runByQuery(w http.ResponseWriter, r *http.Request, name string,
 		writeError(w, rerr)
 		return
 	}
-	targets, apiErr := s.byQueryTargets(name)
+	targets, apiErr := s.byQueryTargets(r, name)
 	if apiErr != nil {
 		writeError(w, apiErr)
 		return
@@ -412,7 +412,11 @@ func byQueryConflict(idx *model.Index, id string, seq int64, live bool) ojson.Ob
 
 // byQueryTargets resolves the indices of a by-query request: one index, alias
 // or data stream, or an expression over several (`_all`, wildcards, lists).
-func (s *Server) byQueryTargets(name string) ([]*model.Index, *apierr.Error) {
+func (s *Server) byQueryTargets(r *http.Request, name string) ([]*model.Index, *apierr.Error) {
+	expand, err := parseExpandWildcards(r.URL.Query().Get("expand_wildcards"), nil)
+	if err != nil {
+		return nil, err
+	}
 	if name != "_all" && !strings.ContainsAny(name, ",*?") {
 		idx, err := s.resolveReadTarget(name)
 		if err != nil {
@@ -423,7 +427,9 @@ func (s *Server) byQueryTargets(name string) ([]*model.Index, *apierr.Error) {
 		}
 		return []*model.Index{idx}, nil
 	}
-	indices, err := s.resolveIndices(name, resolveOpts{})
+	opts := s.parseResolveParams(r, specOpts{})
+	opts.expand = expand
+	indices, err := s.resolveSpec(name, opts)
 	if err != nil {
 		return nil, err
 	}

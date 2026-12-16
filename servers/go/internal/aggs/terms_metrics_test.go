@@ -80,15 +80,21 @@ func TestTermsMetricsWithOrdinalBuckets(t *testing.T) {
 			values["region"] = []any{"AT"}
 		case 1:
 			values["region"] = []any{"AT", "DE"}
+			values["value"] = []any{int64(i % 10), int64(i % 7)}
 		case 2:
 			values["region"] = []any{"LONG"}
+		default:
+			delete(values, "value")
 		}
 		idx.DocValues[id] = model.DocFieldValuesFromMap(values)
 		hits[i] = Hit{Idx: idx, ID: id, Doc: doc, Ordinal: i + 1}
 	}
 	agg := map[string]any{"country": map[string]any{
 		"terms": map[string]any{"field": "region", "missing": "AT", "order": map[string]any{"total": "desc"}},
-		"aggs":  map[string]any{"total": map[string]any{"sum": map[string]any{"field": "value"}}},
+		"aggs": map[string]any{
+			"total": map[string]any{"sum": map[string]any{"field": "value"}},
+			"mean":  map[string]any{"avg": map[string]any{"field": "value", "missing": 5}},
+		},
 	}}
 	plan := prepareTermsMetrics(agg, hits, idx, "", false)
 	if plan == nil || plan.ordinalTerms(idx, 3, true) == nil {

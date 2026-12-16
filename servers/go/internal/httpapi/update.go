@@ -26,7 +26,12 @@ func deepMergeDoc(dst, patch map[string]any) {
 }
 
 func (s *Server) handleUpdateDoc(w http.ResponseWriter, r *http.Request, name, id string) {
-	defer s.lockSingleIndexWrite(name)()
+	access := scopedIndexAccess(r)
+	defer s.lockScopedWrite(name, access)()
+	if err := s.authorizeWriteTarget(access, name, documentUpdateAction, false); err != nil {
+		writeError(w, err)
+		return
+	}
 	if err := unknownParams(r, updateDocParams); err != nil {
 		writeError(w, err)
 		return
@@ -155,6 +160,12 @@ func (s *Server) handleUpdateDoc(w http.ResponseWriter, r *http.Request, name, i
 			writeError(w, apiErr)
 			return
 		}
+		if target, _ := pparams["_index"].(string); target != "" && target != idx.Name {
+			if err := s.authorizeWriteTarget(access, target, documentUpdateAction, false); err != nil {
+				writeError(w, err)
+				return
+			}
+		}
 		props := mapping.EnsureProperties(idx.Mappings)
 		if derr := mappingShapeConflict(props, src); derr != nil {
 			writeError(w, derr)
@@ -246,6 +257,12 @@ func (s *Server) handleUpdateDoc(w http.ResponseWriter, r *http.Request, name, i
 	if apiErr != nil {
 		writeError(w, apiErr)
 		return
+	}
+	if target, _ := pparams["_index"].(string); target != "" && target != idx.Name {
+		if err := s.authorizeWriteTarget(access, target, documentUpdateAction, false); err != nil {
+			writeError(w, err)
+			return
+		}
 	}
 	if op == "none" || op == "noop" || (detectNoop && reflect.DeepEqual(old, newDoc)) {
 		resp := ojson.Object{

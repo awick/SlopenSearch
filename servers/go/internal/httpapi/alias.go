@@ -636,6 +636,19 @@ func (s *Server) postAliases(w http.ResponseWriter, r *http.Request) {
 
 // resolveWriteTarget finds the concrete index a write operation targets.
 func (s *Server) resolveWriteTarget(name string) (*model.Index, *apierr.Error) {
+	if idx, err := s.resolveExistingWriteTarget(name); idx != nil || err != nil {
+		return idx, err
+	}
+	if idx, err := s.maybeAutoCreateDataStream(name); idx != nil || err != nil {
+		return idx, err
+	}
+	if verr := validateIndexName(name); verr != nil {
+		return nil, verr
+	}
+	return nil, errIndexNotFoundNamed(name)
+}
+
+func (s *Server) resolveExistingWriteTarget(name string) (*model.Index, *apierr.Error) {
 	if idx, ok := s.Indices[name]; ok {
 		return idx, nil
 	}
@@ -664,13 +677,10 @@ func (s *Server) resolveWriteTarget(name string) (*model.Index, *apierr.Error) {
 		}
 		return nil, errNoWriteIndex(name)
 	}
-	if idx, err := s.maybeAutoCreateDataStream(name); idx != nil || err != nil {
-		return idx, err
+	if ds := s.resolveDataStream(name); ds != nil && len(ds.BackingIndices) != 0 {
+		return s.Indices[ds.BackingIndices[len(ds.BackingIndices)-1]], nil
 	}
-	if verr := validateIndexName(name); verr != nil {
-		return nil, verr
-	}
-	return nil, errIndexNotFoundNamed(name)
+	return nil, nil
 }
 
 // aliasRoutingFor returns the index_routing configured for name-as-alias on idx.

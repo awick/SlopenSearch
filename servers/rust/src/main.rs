@@ -73,6 +73,24 @@ fn parse_host_port() -> (String, String) {
 }
 
 async fn run() {
+    if let Err(err) = http::memory_breaker::configure() {
+        eprintln!("slopensearch (rust): {err}");
+        std::process::exit(1);
+    }
+    let tls = match http::tls::load_from_env() {
+        Ok(tls) => tls,
+        Err(err) => {
+            eprintln!("slopensearch (rust): {err}");
+            std::process::exit(1);
+        }
+    };
+    let security = match http::security::Security::load_from_env(tls.is_some()) {
+        Ok(config) => config,
+        Err(err) => {
+            eprintln!("slopensearch (rust): {err}");
+            std::process::exit(1);
+        }
+    };
     let (host, port) = parse_host_port();
     let addr = format!("{}:{}", host, port);
     let store: http::Shared = Arc::new(RwLock::new(storage::open()));
@@ -97,10 +115,12 @@ async fn run() {
         }
     };
     println!("slopensearch (rust) listening on {}", addr);
-    if let Err(e) = http::serve(listener, store).await {
+    if let Err(e) = http::serve(listener, store, tls, security).await {
         eprintln!("slopensearch (rust): {}", e);
-        storage::flush();
+        let _ = storage::flush();
         std::process::exit(1);
     }
-    storage::flush();
+    if storage::flush().is_err() {
+        std::process::exit(1);
+    }
 }

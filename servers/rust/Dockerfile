@@ -4,7 +4,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release && cp target/release/slopensearch /slopensearch
+    cargo build --release --locked && cp target/release/slopensearch /slopensearch
 
 FROM debian:bookworm-slim
 COPY --from=build /slopensearch /usr/local/bin/slopensearch

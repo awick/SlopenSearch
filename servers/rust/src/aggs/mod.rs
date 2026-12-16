@@ -1604,7 +1604,7 @@ struct TermBucket<'a> {
     ord: OrdKey,
     count: usize,
     docs: Vec<&'a Value>,
-    doc_numbers: Option<Vec<u32>>,
+    doc_numbers: Option<std::sync::Arc<Vec<u32>>>,
 }
 
 fn check_global_in_sub(name: &str, def: &Map<String, Value>) -> Result<(), ApiError> {
@@ -2402,8 +2402,8 @@ fn docs_numbers(docs: &[&Value]) -> Option<(u64, std::sync::Arc<Vec<u32>>)> {
 /// Runs `f` with the doc numbers of the bucket documents `docs` known (the
 /// registration ends with `f`: the slice address is only meaningful while
 /// it lives).
-fn with_bucket_docs<R>(docs: &[&Value], version: u64, nums: Vec<u32>, f: impl FnOnce() -> R) -> R {
-    ROOT_DOCS.with(|r| r.borrow_mut().push((docs.as_ptr() as usize, docs.len(), version, std::sync::Arc::new(nums))));
+fn with_bucket_docs<R>(docs: &[&Value], version: u64, nums: std::sync::Arc<Vec<u32>>, f: impl FnOnce() -> R) -> R {
+    ROOT_DOCS.with(|r| r.borrow_mut().push((docs.as_ptr() as usize, docs.len(), version, nums)));
     let out = f();
     ROOT_DOCS.with(|r| {
         r.borrow_mut().pop();
@@ -5512,7 +5512,7 @@ fn terms_agg<'a>(
             buckets.push(TermBucket {
                 count: g.count,
                 docs: g.docs,
-                doc_numbers: collect_docs.then_some(g.nums),
+                doc_numbers: collect_docs.then(|| std::sync::Arc::new(g.nums)),
                 ..make_bucket(g.raw)
             });
         }
@@ -5632,9 +5632,13 @@ fn terms_agg<'a>(
     for (path, _) in &orders {
         let values = match path.as_str() {
             "_key" | "_count" => Vec::new(),
-            _ => buckets.iter()
-                .map(|b| resolve_order_value(path, def, &b.docs, idx, prefix, typed))
-                .collect::<Result<_, _>>()?,
+            _ => buckets.iter().map(|bucket| {
+                let evaluate = || resolve_order_value(path, def, &bucket.docs, idx, prefix, typed);
+                match &bucket.doc_numbers {
+                    Some(nums) => with_bucket_docs(&bucket.docs, fast_version, nums.clone(), evaluate),
+                    None => evaluate(),
+                }
+            }).collect::<Result<_, _>>()?,
         };
         metric_vals.push(values);
     }
@@ -6584,7 +6588,7 @@ impl<'a> BucketMatches<'a> {
         let Self { docs, numbers, .. } = self;
         let evaluate = || eval_aggs_typed(sub, &docs, idx, prefix, typed);
         match version {
-            Some(version) => with_bucket_docs(&docs, version, numbers, evaluate),
+            Some(version) => with_bucket_docs(&docs, version, std::sync::Arc::new(numbers), evaluate),
             None => evaluate(),
         }
     }

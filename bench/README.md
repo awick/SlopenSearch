@@ -54,9 +54,11 @@ documents/s, sampled bulk and query working-set peaks in bytes, and the fixed
 query results. The OSB comparison uses service time. OSB also emits scheduled
 latency p95 when the sample count permits it. The four fixed HTTP probes use
 two warmups and 20 measured requests per probe, reporting their client p50 and
-p95 separately from OSB. Each probe requires matching hits or buckets, hashes
-canonical JSON after removing `took`, and checks that every response in the run
-is identical. Run the candidate build into a fresh output directory and pass
+p95 separately from OSB. Each probe requires matching hits or buckets and checks
+that every response in the run is identical after removing `took`. Comparisons
+between runs use the corpus `geonameid` and omit generated hit `_id` values.
+Refresh older baselines if they report a hit digest mismatch after reindexing.
+Run the candidate build into a fresh output directory and pass
 `--baseline bench/results/go-baseline` to compare the
 digests for each engine and corpus size. Digest mismatches or task failures
 make the command exit nonzero.

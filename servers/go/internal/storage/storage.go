@@ -100,6 +100,11 @@ type Store struct {
 	syncMu  sync.Mutex
 	written atomic.Int64
 	synced  atomic.Int64
+	// The latest frame requiring request durability, guarded by mu.
+	syncTarget int64
+	// Stop writing after an I/O failure. The diff has already consumed dirty
+	// state and a partial journal frame or failed sync has an uncertain outcome.
+	failure atomic.Pointer[error]
 
 	global, pipelines, scripts []byte
 	indices                    map[string]*idxPersistState
@@ -147,12 +152,14 @@ func Open(dir string, st *model.State, locks Locks, recovered func(*model.Index)
 		// flushes async-durability translog frames every 5 seconds.
 		ticks := 0
 		for range time.Tick(time.Second) {
-			p.Persist()
+			if p.Persist() != nil {
+				return
+			}
 			ticks++
 			if ticks >= 5 {
 				ticks = 0
-				if err := p.Flush(); err != nil {
-					fmt.Fprintln(os.Stderr, "persistence: background flush failed:", err)
+				if p.Flush() != nil {
+					return
 				}
 			}
 		}
@@ -162,6 +169,22 @@ func Open(dir string, st *model.State, locks Locks, recovered func(*model.Index)
 
 // Dir is the data directory.
 func (p *Store) Dir() string { return p.dir }
+
+// Failure reports the first storage I/O error, which disables writes until restart.
+func (p *Store) Failure() error {
+	if err := p.failure.Load(); err != nil {
+		return *err
+	}
+	return nil
+}
+
+func (p *Store) fail(operation string, cause error) error {
+	err := fmt.Errorf("persistence: %s: %w", operation, cause)
+	if p.failure.CompareAndSwap(nil, &err) {
+		fmt.Fprintln(os.Stderr, err)
+	}
+	return p.Failure()
+}
 
 // Flush ensures every frame written to the journal so far is synced to disk.
 func (p *Store) Flush() error {
@@ -184,11 +207,23 @@ func indexAsyncDurability(idx *model.Index) bool {
 	return ok && strings.EqualFold(strings.TrimSpace(s), "async")
 }
 
-// Persist appends the changes since the last call to the journal and returns
-// once they are durable. It takes the state locks itself.
-func (p *Store) Persist() {
+// Persist appends changes to the journal and waits for request-durability frames.
+func (p *Store) Persist() error {
+	target, err := p.appendChanges()
+	if err != nil {
+		return err
+	}
+	// Other requests can append to the journal while this one waits.
+	return p.syncTo(target)
+}
+
+func (p *Store) appendChanges() (int64, error) {
 	s := p.st
 	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.Failure(); err != nil {
+		return 0, err
+	}
 	var buf pbuf
 	syncNeeded := false
 	// pipelines and scripts have their own locks
@@ -211,49 +246,49 @@ func (p *Store) Persist() {
 		syncNeeded = true
 	}
 	p.locks.State.Lock()
+	defer p.locks.State.Unlock()
 	if p.diffLocked(&buf) {
 		syncNeeded = true
 	}
 	if len(buf.b) > 0 {
 		if err := p.appendFrame(buf.b); err != nil {
-			fmt.Fprintln(os.Stderr, "persistence: journal write failed:", err)
+			return 0, p.fail("append journal", err)
+		}
+		if syncNeeded && !globalAsyncDurability() {
+			p.syncTarget = p.written.Load()
 		}
 	}
 	if p.jsize > persistMinCompact && p.jsize > 2*p.snapSize {
 		if err := p.compactLocked(); err != nil {
-			fmt.Fprintln(os.Stderr, "persistence: snapshot failed:", err)
+			return 0, p.fail("compact journal", err)
 		}
 	}
-	target := p.written.Load()
-	p.locks.State.Unlock()
-	p.mu.Unlock()
-	// other requests proceed while this one waits for its frame to be durable
-	if syncNeeded && !globalAsyncDurability() {
-		if err := p.syncTo(target); err != nil {
-			fmt.Fprintln(os.Stderr, "persistence: journal sync failed:", err)
-		}
-	}
+	// Another request may have already appended this request's changes.
+	return p.syncTarget, nil
 }
 
 // syncTo returns once the first target journal bytes are durable. One sync
 // covers every frame written before it starts (group commit).
 func (p *Store) syncTo(target int64) error {
 	if p.synced.Load() >= target {
-		return nil
+		return p.Failure()
 	}
 	p.syncMu.Lock()
 	defer p.syncMu.Unlock()
+	if err := p.Failure(); err != nil {
+		return err
+	}
 	if p.synced.Load() >= target {
 		return nil
 	}
 	upto := p.written.Load()
 	if err := fdatasync(p.journal); err != nil {
-		return err
+		return p.fail("sync journal", err)
 	}
 	if upto > p.synced.Load() {
 		p.synced.Store(upto)
 	}
-	return nil
+	return p.Failure()
 }
 
 // diffLocked appends the records that bring the stored state up to date with

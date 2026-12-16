@@ -6,9 +6,9 @@ use serde_json::{json, Map, Value};
 
 use axum::response::Response;
 
-use crate::errors::{err_response, json_response};
+use crate::errors::{err_response, json_response, ApiError};
 use crate::http::docs::{delete_by_query_one, update_by_query_one};
-use crate::http::shared::resolve_indices;
+use crate::http::shared::{parse_expand_wildcards, parse_resolve_params, resolve_spec2, ResolveOpts2};
 use crate::http::Req;
 use crate::model::Store;
 
@@ -18,6 +18,19 @@ pub fn handle_delete_by_query(store: &mut Store, req: &Req, name: &str) -> Respo
 
 pub fn handle_update_by_query(store: &mut Store, req: &Req, name: &str) -> Response {
     run(store, req, name, false)
+}
+
+pub(super) fn resolve_targets(store: &Store, req: &Req, name: &str) -> Result<Vec<String>, ApiError> {
+    let opts = target_options(req)?;
+    resolve_spec2(store, name, &opts)
+}
+
+fn target_options(req: &Req) -> Result<ResolveOpts2, ApiError> {
+    let mut opts = parse_resolve_params(req, ResolveOpts2::default());
+    if let Some(expand) = req.param("expand_wildcards") {
+        opts.expand = Some(parse_expand_wildcards(expand, None)?);
+    }
+    Ok(opts)
 }
 
 fn run(store: &mut Store, req: &Req, name: &str, delete: bool) -> Response {
@@ -33,12 +46,16 @@ fn run(store: &mut Store, req: &Req, name: &str, delete: bool) -> Response {
         Err(resp) => resp,
     };
     if name != "_all" && !name.contains([',', '*', '?']) {
+        if let Err(e) = target_options(req) {
+            return err_response(e);
+        }
         return finish(one(store, name));
     }
-    let names: Vec<String> = match resolve_indices(store, name, false, false, false) {
-        Ok(v) => v.iter().filter(|i| !i.closed).map(|i| i.name.clone()).collect(),
+    let mut names = match resolve_targets(store, req, name) {
+        Ok(v) => v,
         Err(e) => return err_response(e),
     };
+    names.retain(|name| !store.indices[name].closed);
     if names.len() == 1 {
         return finish(one(store, &names[0]));
     }

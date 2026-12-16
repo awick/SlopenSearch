@@ -456,8 +456,21 @@ pub fn resolve_write_target<'a>(
     name: &str,
 ) -> Result<&'a Index, ApiError> {
     if store.indices.contains_key(name) {
-        // Find names first to satisfy the borrow checker, then return.
-        return Ok(store.indices.get(name).unwrap());
+        return Ok(&store.indices[name]);
+    }
+    if let Some(target) = existing_write_target(store, name)? {
+        return Ok(&store.indices[&target]);
+    }
+    if let Some(idx_name) = crate::http::datastreams::maybe_auto_create_data_stream(store, name)? {
+        return Ok(&store.indices[&idx_name]);
+    }
+    validate_index_name(name)?;
+    Err(err_index_not_found_named(name))
+}
+
+pub(super) fn existing_write_target(store: &Store, name: &str) -> Result<Option<String>, ApiError> {
+    if store.indices.contains_key(name) {
+        return Ok(Some(name.to_string()));
     }
     let mut with_alias: Vec<String> = vec![];
     let mut write_idx: Option<String> = None;
@@ -472,7 +485,7 @@ pub fn resolve_write_target<'a>(
     }
     if !with_alias.is_empty() {
         if let Some(w) = write_idx {
-            return Ok(&store.indices[&w]);
+            return Ok(Some(w));
         }
         if with_alias.len() == 1 {
             let only = &with_alias[0];
@@ -482,15 +495,12 @@ pub fn resolve_write_target<'a>(
                     return Err(err_no_write_index(name));
                 }
             }
-            return Ok(&store.indices[only]);
+            return Ok(Some(only.clone()));
         }
         return Err(err_no_write_index(name));
     }
-    if let Some(idx_name) = crate::http::datastreams::maybe_auto_create_data_stream(store, name)? {
-        return Ok(&store.indices[&idx_name]);
-    }
-    validate_index_name(name)?;
-    Err(err_index_not_found_named(name))
+    Ok(store.data_streams.get(name).and_then(|stream| stream.backing_indices.last())
+        .filter(|index| store.indices.contains_key(*index)).cloned())
 }
 
 pub fn parse_index_block_error(
