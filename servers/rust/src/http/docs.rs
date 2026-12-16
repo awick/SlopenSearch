@@ -3253,6 +3253,306 @@ pub fn handle_bulk(store: &mut Store, req: &Req, name: &str) -> Response {
     json_response(200, Value::Object(resp))
 }
 
+struct PreparedBulkItem {
+    op: String,
+    doc_id: String,
+    routing: String,
+    source: Map<String, Value>,
+    doc_values: Map<String, Value>,
+    ignored: Vec<String>,
+}
+
+/// Fast path for single-index bulk `index`/`create` requests without ingest
+/// pipelines or optimistic-concurrency options: parses JSON and computes
+/// `doc_values` completely outside the store write lock so concurrent searches
+/// on other indices are not blocked during bulk CPU work. Returns `None` to
+/// fall back to `handle_bulk` for any complex or edge-case request.
+pub(crate) fn try_fast_bulk(
+    store: &crate::http::Shared,
+    req: &Req,
+    path_index: &str,
+) -> Option<Response> {
+    if (req.method != "POST" && req.method != "PUT")
+        || req.index_access.is_some()
+        || req.param("pipeline").is_some_and(|p| !p.is_empty())
+        || req.bool_param("require_alias")
+    {
+        return None;
+    }
+    let persist = crate::storage::enabled();
+    if persist && crate::storage::failed() {
+        return None;
+    }
+    let refresh_param = req.param("refresh").unwrap_or("");
+    if !matches!(refresh_param, "" | "true" | "false" | "wait_for") {
+        return None;
+    }
+    let raw = std::str::from_utf8(&req.body).ok()?;
+    if raw.is_empty() || !raw.ends_with('\n') || raw.trim().is_empty() {
+        return None;
+    }
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut target = path_index.to_string();
+    let mut parsed: Vec<(String, String, String, Map<String, Value>)> = Vec::with_capacity(lines.len() / 2);
+    let mut i = 0usize;
+    while i < lines.len() {
+        let aline = lines[i].trim();
+        i += 1;
+        if aline.is_empty() {
+            continue;
+        }
+        let Value::Object(act) = serde_json::from_str::<Value>(aline).ok()? else {
+            return None;
+        };
+        if act.len() != 1 {
+            return None;
+        }
+        let (op, meta_val) = act.into_iter().next()?;
+        if op != "index" && op != "create" {
+            return None;
+        }
+        let meta = match meta_val {
+            Value::Object(m) => m,
+            Value::Null => Map::new(),
+            _ => return None,
+        };
+        for k in meta.keys() {
+            if !matches!(k.as_str(), "_index" | "_id" | "routing") {
+                return None;
+            }
+        }
+        let idx_name = match meta.get("_index").and_then(Value::as_str) {
+            Some(s) if !s.is_empty() => s,
+            Some(_) => path_index,
+            None => path_index,
+        };
+        if idx_name.is_empty() {
+            return None;
+        }
+        if target.is_empty() {
+            target = idx_name.to_string();
+        } else if target != idx_name {
+            return None;
+        }
+        let doc_id = match meta.get("_id") {
+            Some(Value::String(s)) if !s.is_empty() => s.clone(),
+            Some(_) => return None,
+            None => String::new(),
+        };
+        let routing = match meta.get("routing") {
+            Some(Value::String(s)) => s.clone(),
+            Some(_) => return None,
+            None => req.param("routing").unwrap_or("").to_string(),
+        };
+        if i >= lines.len() {
+            return None;
+        }
+        let doc_line = lines[i].trim();
+        i += 1;
+        if doc_line.is_empty() || crate::mapping::nonstd_json::find(doc_line.as_bytes()).is_some() {
+            return None;
+        }
+        let Value::Object(source) = serde_json::from_str::<Value>(doc_line).ok()? else {
+            return None;
+        };
+        parsed.push((op, doc_id, routing, source));
+    }
+    if parsed.is_empty() || target.is_empty() {
+        return None;
+    }
+
+    // Snapshot only the target index's lightweight metadata under a brief read lock.
+    let (mut shell, orig_uuid, orig_mapping_version, orig_mappings, dynamic) = {
+        let guard = store.read().unwrap_or_else(|e| e.into_inner());
+        let idx = guard.indices.get(&target)?;
+        if idx.closed
+            || !idx.data_stream.is_empty()
+            || crate::http::shared::write_block_error(idx).is_some()
+        {
+            return None;
+        }
+        let default_pipe = crate::settings::find_setting(&idx.settings, "index.default_pipeline")
+            .or_else(|| crate::settings::find_setting(&idx.settings, "default_pipeline"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let final_pipe = crate::settings::find_setting(&idx.settings, "index.final_pipeline")
+            .or_else(|| crate::settings::find_setting(&idx.settings, "final_pipeline"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if (!default_pipe.is_empty() && default_pipe != "_none")
+            || (!final_pipe.is_empty() && final_pipe != "_none")
+        {
+            return None;
+        }
+        let mut shell = Index::skeleton(&target);
+        shell.mappings = idx.mappings.clone();
+        shell.settings = idx.settings.clone();
+        shell.field_types = idx.field_types.clone();
+        let dyn_mode = shell
+            .mappings
+            .get("dynamic")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let orig_mappings = shell.mappings.clone();
+        (shell, idx.uuid.clone(), idx.mapping_version, orig_mappings, dyn_mode)
+    };
+
+    // Compute doc values completely outside any store lock.
+    let mut prepared = Vec::with_capacity(parsed.len());
+    for (n, (op, doc_id, routing, mut source)) in parsed.into_iter().enumerate() {
+        let props = crate::mapping::ensure_properties(&mut shell.mappings);
+        if check_dynamic_strict(dynamic.clone(), props, &source).is_some() {
+            return None;
+        }
+        let tmp_id = if doc_id.is_empty() {
+            format!("__tmp_{n}")
+        } else {
+            doc_id.clone()
+        };
+        let (doc_values, ignored) =
+            crate::mapping::fields::compute_doc_values_detached(&mut shell, &tmp_id, &mut source).ok()?;
+        prepared.push(PreparedBulkItem {
+            op,
+            doc_id,
+            routing,
+            source,
+            doc_values,
+            ignored,
+        });
+    }
+    if *shell.mappings != *orig_mappings {
+        // Dynamic mapping changed; fall back so mapping merge & version bump run normally.
+        return None;
+    }
+
+    // Commit precomputed docs under a brief store write lock.
+    let refresh = refresh_param == "true";
+    let refresh_after_bulk = refresh || refresh_param == "wait_for";
+    let mut items = Vec::with_capacity(prepared.len());
+    let mut has_errors = false;
+    {
+        let mut guard = store.write().unwrap_or_else(|e| e.into_inner());
+        crate::model::visibility::scheduled_refresh(&mut guard);
+        let valid = guard.indices.get(&target).is_some_and(|idx| {
+            idx.uuid == orig_uuid
+                && idx.mapping_version == orig_mapping_version
+                && !idx.closed
+                && idx.data_stream.is_empty()
+                && crate::http::shared::write_block_error(idx).is_none()
+        });
+        if !valid {
+            return None;
+        }
+        let mut auto_ids: Vec<String> = Vec::new();
+        for item in &prepared {
+            if item.doc_id.is_empty() {
+                auto_ids.push(guard.next_id());
+            }
+        }
+        let mut auto_it = auto_ids.into_iter();
+        let idx = guard.indices.get_mut(&target).unwrap();
+        let shards = idx.num_shards();
+        let alias_routing = alias_routing_for(idx, &target);
+        for p in prepared {
+            let doc_id = if p.doc_id.is_empty() {
+                auto_it.next().unwrap()
+            } else {
+                p.doc_id
+            };
+            let exists = idx.docs.contains_key(&doc_id);
+            if p.op == "create" && exists {
+                has_errors = true;
+                let cur = idx.versions.get(&doc_id).copied().unwrap_or(1);
+                items.push(bulk_err(
+                    "create",
+                    &target,
+                    &doc_id,
+                    409,
+                    "version_conflict_engine_exception",
+                    &format!("[{}]: version conflict, document already exists (current version [{}])", doc_id, cur),
+                ));
+                continue;
+            }
+            crate::model::visibility::before_write(idx, &doc_id);
+            let old_ver = idx.versions.get(&doc_id).copied().unwrap_or(0);
+            let planned = if exists || idx.versions.contains_key(&doc_id) {
+                old_ver + 1
+            } else {
+                1
+            };
+            if !exists {
+                crate::model::visibility::push_order(idx, &doc_id);
+            }
+            let seq = idx.index_total;
+            idx.versions.insert(doc_id.clone(), planned);
+            idx.seq_nos.insert(doc_id.clone(), seq);
+            idx.doc_values.insert(doc_id.clone(), p.doc_values);
+            if !p.ignored.is_empty() {
+                idx.doc_ignored.insert(doc_id.clone(), p.ignored);
+            } else {
+                idx.doc_ignored.remove(&doc_id);
+            }
+            idx.clear_raw_source(&doc_id);
+            idx.index_total += 1;
+            let routing = if !p.routing.is_empty() {
+                p.routing
+            } else {
+                alias_routing.clone()
+            };
+            if !routing.is_empty() {
+                idx.routing.insert(doc_id.clone(), routing);
+            }
+            if !refresh_after_bulk {
+                idx.pending.insert(doc_id.clone());
+            } else {
+                idx.pending.remove(&doc_id);
+            }
+            idx.docs.insert(doc_id.clone(), Value::Object(p.source));
+            let status = if exists { 200 } else { 201 };
+            let result = if exists { "updated" } else { "created" };
+            let mut item = Map::with_capacity(if refresh { 9 } else { 8 });
+            item.insert("_index".to_string(), json!(idx.name));
+            item.insert("_id".to_string(), Value::String(doc_id));
+            item.insert("_version".to_string(), json!(planned));
+            item.insert("result".to_string(), json!(result));
+            item.insert("_shards".to_string(), json!({"total": shards, "successful": shards, "failed": 0}));
+            item.insert("_seq_no".to_string(), json!(seq));
+            item.insert("_primary_term".to_string(), json!(1));
+            if refresh {
+                item.insert("forced_refresh".to_string(), json!(true));
+            }
+            item.insert("status".to_string(), json!(status));
+            let mut entry = Map::with_capacity(1);
+            entry.insert(p.op, Value::Object(item));
+            items.push(Value::Object(entry));
+        }
+        if refresh_after_bulk {
+            crate::model::visibility::refresh(idx);
+        }
+        if persist && crate::storage::after_request(&mut guard).is_err() {
+            return Some(err_response(ApiError::new(
+                "io_exception",
+                "Storage journal is unavailable",
+                503,
+            )));
+        }
+        crate::model::visibility::scheduled_refresh(&mut guard);
+    }
+    // Build inverted index postings under a shared read lock so concurrent
+    // searches on other indices run in parallel.
+    {
+        let guard = store.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(idx) = guard.indices.get(&target) {
+            crate::search::index::index_now(idx);
+        }
+    }
+    let mut resp = Map::with_capacity(3);
+    resp.insert("took".to_string(), json!(1));
+    resp.insert("errors".to_string(), Value::Bool(has_errors));
+    resp.insert("items".to_string(), Value::Array(items));
+    Some(json_response(200, Value::Object(resp)))
+}
+
 // -------------------------------------------------------------- termvectors
 
 #[derive(Clone)]

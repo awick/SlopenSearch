@@ -389,17 +389,29 @@ async fn handle_plain(store: Shared, request: axum::extract::Request) -> axum::r
                     return (resp, req);
                 }
             }
-            let mut guard = store.write().unwrap_or_else(|e| e.into_inner());
-            crate::search::index::trace("locked");
-            // Runtime threads have a large stack (main.rs): scripts and nested
-            // queries recurse.
-            crate::model::visibility::scheduled_refresh(&mut guard);
-            crate::search::index::trace("refreshed");
-            let resp = dispatch_persisted(&mut guard, &req);
-            crate::model::visibility::scheduled_refresh(&mut guard);
-            crate::search::index::trace("after request");
-            crate::search::index::after_write(&guard);
-            crate::search::index::trace("indexed");
+            if let Some(name) = fast_bulk_target(&req) {
+                if let Some(resp) = docs::try_fast_bulk(&store, &req, &name) {
+                    return (resp, req);
+                }
+            }
+            let durable = durable_request(&req);
+            let resp = {
+                let mut guard = store.write().unwrap_or_else(|e| e.into_inner());
+                crate::search::index::trace("locked");
+                // Runtime threads have a large stack (main.rs): scripts and nested
+                // queries recurse.
+                crate::model::visibility::scheduled_refresh(&mut guard);
+                crate::search::index::trace("refreshed");
+                let resp = dispatch_persisted(&mut guard, &req);
+                crate::model::visibility::scheduled_refresh(&mut guard);
+                crate::search::index::trace("after request");
+                resp
+            };
+            if durable {
+                let guard = store.read().unwrap_or_else(|e| e.into_inner());
+                crate::search::index::after_write(&guard);
+                crate::search::index::trace("indexed");
+            }
             resp
         };
         (resp, req)
@@ -546,6 +558,22 @@ fn plain_search_target(req: &Req) -> Option<String> {
     match segs.as_slice() {
         [s] if s == "_search" => Some(String::new()),
         [i, s] if s == "_search" && !i.is_empty() && !i.starts_with('_') => Some(i.clone()),
+        _ => None,
+    }
+}
+
+fn fast_bulk_target(req: &Req) -> Option<String> {
+    if req.method != "POST" && req.method != "PUT" {
+        return None;
+    }
+    if has_bad_escape(&req.path) {
+        return None;
+    }
+    let path = req.path.trim_matches('/');
+    let segs: Vec<String> = path.split('/').map(path_decode).collect();
+    match segs.as_slice() {
+        [s] if s == "_bulk" => Some(String::new()),
+        [i, s] if s == "_bulk" && !i.is_empty() && !i.starts_with('_') => Some(i.clone()),
         _ => None,
     }
 }

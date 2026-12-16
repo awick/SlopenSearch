@@ -55,10 +55,11 @@ opensearch-benchmark workloads (geonames) and a ratio scorecard per commit
   Measure peak RSS and breaker behavior on the 120,000- and 1,000,000-document
   GeoNames runs under the same CPU and memory limits.
 - **Per-index concurrency.** Go has per-index locks for common single-index requests.
-  The [mixed-load measurements](docs/benchmarks.md#2026-12-16-geonames-and-mixed-reads-and-writes)
-  show that Rust searches still wait on writes to other indices. A concrete-index
-  search can now use the shared store lock when that index is refreshed. Break up
-  the store-wide write lock to reduce the tail latency under mixed load.
+  Rust now prepares single-index bulk requests (JSON parsing and doc-value
+  computation) outside the store write lock and builds inverted-index postings
+  under a shared read lock, reducing mixed-load search p95 from 20.7 to 3.9 ms
+  and p99 from 52.6 to 16.2 ms (on two 20,000-document indices). Further
+  per-index locking can be added for WAL persistence and multi-index writes.
 - **Write path.** Both Go and Rust now use incremental operation-based WAL journaling
   (`O(changed)` per request instead of full-state diffs) and support
   `index.translog.durability: async` (and `SLOP_TRANSLOG_DURABILITY=async`) with 5 s

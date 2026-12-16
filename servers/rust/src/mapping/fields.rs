@@ -3354,6 +3354,45 @@ pub fn compute_doc_values(
     Ok(())
 }
 
+/// Computes doc values and ignored fields for a single document without
+/// inserting them into `idx.doc_values` / `idx.doc_ignored`, so bulk requests
+/// can prepare documents outside the store write lock.
+pub fn compute_doc_values_detached(
+    idx: &mut Index,
+    id: &str,
+    doc: &mut Map<String, Value>,
+) -> Result<(Map<String, Value>, Vec<String>), ApiError> {
+    if let Some(reason) = invalid_doc_field_name(doc) {
+        return Err(mapper_err(
+            "mapper_parsing_exception",
+            &reason,
+            "illegal_argument_exception",
+            &reason,
+        ));
+    }
+    let derived_defs = idx
+        .mappings
+        .get("derived")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    let mut c = IndexCtx::new(idx, id, doc);
+    c.build_doc_values(idx)?;
+    if !derived_defs.is_empty() {
+        add_derived_values(&derived_defs, &Value::Object(doc.clone()), &mut c.values);
+    }
+    let IndexCtx { values, ignored, knn_index, .. } = c;
+    let values = values
+        .into_iter()
+        .map(|(field, mut values)| {
+            values.shrink_to_fit();
+            (field, Value::Array(values))
+        })
+        .collect();
+    update_source(idx, doc, knn_index);
+    Ok((values, ignored))
+}
+
 fn update_source(idx: &Index, doc: &mut Map<String, Value>, knn_index: bool) {
     if knn_index {
         crate::mapping::knn_index::derive_source(&idx.mappings, doc);
