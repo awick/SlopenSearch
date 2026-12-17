@@ -17,6 +17,7 @@ pub struct ShardCopy {
     pub node_name: String,
     pub relocating_node_id: String,
     pub unassigned_reason: String,
+    pub unassigned_details: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -25,6 +26,7 @@ pub struct AllocationOverride {
     pub replica_nodes: Vec<String>,
     pub cancelled_replicas: usize,
     pub cancel_reason: String,
+    pub left_node_id: String,
 }
 
 #[derive(Clone, Debug)]
@@ -191,6 +193,7 @@ pub fn allocate_index(
                 node_name: snap.local.name.clone(),
                 relocating_node_id: String::new(),
                 unassigned_reason: String::new(),
+                unassigned_details: String::new(),
             });
             for _ in 0..num_replicas {
                 copies.push(ShardCopy {
@@ -202,6 +205,7 @@ pub fn allocate_index(
                     node_name: String::new(),
                     relocating_node_id: String::new(),
                     unassigned_reason: "INDEX_CREATED".to_string(),
+                    unassigned_details: String::new(),
                 });
             }
             alloc.shards[s] = copies;
@@ -283,8 +287,16 @@ pub fn allocate_index(
                 node_name: n.name.clone(),
                 relocating_node_id: String::new(),
                 unassigned_reason: String::new(),
+                unassigned_details: String::new(),
             });
         } else {
+            let (reason, details) = match cfg.overrides.get(&s) {
+                Some(ov) if !ov.left_node_id.is_empty() => (
+                    "NODE_LEFT".to_string(),
+                    format!("node_left [{}]", ov.left_node_id),
+                ),
+                _ => ("INDEX_CREATED".to_string(), String::new()),
+            };
             primaries.push(ShardCopy {
                 index: index_name.to_string(),
                 shard: s,
@@ -293,7 +305,8 @@ pub fn allocate_index(
                 node_id: String::new(),
                 node_name: String::new(),
                 relocating_node_id: String::new(),
-                unassigned_reason: "INDEX_CREATED".to_string(),
+                unassigned_reason: reason,
+                unassigned_details: details,
             });
         }
     }
@@ -323,6 +336,7 @@ pub fn allocate_index(
                     node_name: String::new(),
                     relocating_node_id: String::new(),
                     unassigned_reason: default_reason.to_string(),
+                    unassigned_details: String::new(),
                 });
                 continue;
             }
@@ -340,6 +354,7 @@ pub fn allocate_index(
                             node_name: n.name.clone(),
                             relocating_node_id: String::new(),
                             unassigned_reason: String::new(),
+                            unassigned_details: String::new(),
                         });
                         continue;
                     }
@@ -362,6 +377,7 @@ pub fn allocate_index(
                     node_name: String::new(),
                     relocating_node_id: String::new(),
                     unassigned_reason: reason,
+                    unassigned_details: String::new(),
                 });
                 continue;
             }
@@ -385,8 +401,16 @@ pub fn allocate_index(
                     node_name: n.name.clone(),
                     relocating_node_id: String::new(),
                     unassigned_reason: String::new(),
+                    unassigned_details: String::new(),
                 });
             } else {
+                let (reason, details) = match ov {
+                    Some(o) if !o.left_node_id.is_empty() => (
+                        "NODE_LEFT".to_string(),
+                        format!("node_left [{}]", o.left_node_id),
+                    ),
+                    _ => (default_reason.to_string(), String::new()),
+                };
                 copies.push(ShardCopy {
                     index: index_name.to_string(),
                     shard: s,
@@ -395,7 +419,8 @@ pub fn allocate_index(
                     node_id: String::new(),
                     node_name: String::new(),
                     relocating_node_id: String::new(),
-                    unassigned_reason: default_reason.to_string(),
+                    unassigned_reason: reason,
+                    unassigned_details: details,
                 });
             }
         }
@@ -525,15 +550,19 @@ pub fn explain_unassigned(
         target.unassigned_reason.as_str()
     };
 
+    let mut unassigned_info = Map::new();
+    unassigned_info.insert("reason".into(), json!(reason));
+    unassigned_info.insert("last_allocation_status".into(), json!("no_attempt"));
+    if !target.unassigned_details.is_empty() {
+        unassigned_info.insert("details".into(), json!(target.unassigned_details));
+    }
+
     json!({
         "index": alloc.index,
         "shard": shard,
         "primary": primary,
         "current_state": "unassigned",
-        "unassigned_info": {
-            "reason": reason,
-            "last_allocation_status": "no_attempt",
-        },
+        "unassigned_info": Value::Object(unassigned_info),
         "can_allocate": can_alloc,
         "allocate_explanation": if can_allocate_any {
             "can allocate the shard"

@@ -205,6 +205,9 @@ pub struct Store {
     pub pit_counter: u64,
     pub alloc_overrides: HashMap<String, HashMap<usize, crate::cluster::allocation::AllocationOverride>>,
     pub added_replicas: HashSet<String>,
+    pub last_alloc: HashMap<String, crate::cluster::allocation::IndexAllocation>,
+    pub shard_primary_terms: HashMap<String, HashMap<usize, i64>>,
+    pub doc_primary_terms: HashMap<String, HashMap<String, i64>>,
 }
 
 impl Store {
@@ -228,7 +231,50 @@ impl Store {
             pit_counter: 0,
             alloc_overrides: HashMap::new(),
             added_replicas: HashSet::new(),
+            last_alloc: HashMap::new(),
+            shard_primary_terms: HashMap::new(),
+            doc_primary_terms: HashMap::new(),
         }
+    }
+
+    pub fn doc_primary_term(&self, index: &str, id: &str) -> i64 {
+        self.doc_primary_terms
+            .get(index)
+            .and_then(|m| m.get(id))
+            .copied()
+            .filter(|&t| t > 0)
+            .unwrap_or(1)
+    }
+
+    pub fn set_doc_primary_term(&mut self, index: &str, id: &str, term: i64) {
+        if term == 1 {
+            if let Some(m) = self.doc_primary_terms.get_mut(index) {
+                m.remove(id);
+            }
+            return;
+        }
+        self.doc_primary_terms
+            .entry(index.to_string())
+            .or_default()
+            .insert(id.to_string(), term);
+    }
+
+    pub fn shard_primary_term(&self, index: &str, shard: usize) -> i64 {
+        self.shard_primary_terms
+            .get(index)
+            .and_then(|m| m.get(&shard))
+            .copied()
+            .filter(|&t| t > 0)
+            .unwrap_or(1)
+    }
+
+    pub fn bump_shard_primary_term(&mut self, index: &str, shard: usize) -> i64 {
+        let next = self.shard_primary_term(index, shard) + 1;
+        self.shard_primary_terms
+            .entry(index.to_string())
+            .or_default()
+            .insert(shard, next);
+        next
     }
 
     pub fn next_id(&mut self) -> String {

@@ -285,6 +285,14 @@ struct PersistedMeta {
     last_committed_config: Vec<String>,
     last_accepted_config: Vec<String>,
     voting_config_exclusions: Vec<VotingExclusion>,
+    #[serde(default)]
+    op_seq: i64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ReplicatedOp {
+    seq: i64,
+    req: ForwardedReq,
 }
 
 struct Inner {
@@ -301,6 +309,9 @@ struct Inner {
     committed_config: Vec<String>,
     accepted_config: Vec<String>,
     voting_exclusions: Vec<VotingExclusion>,
+    op_seq: i64,
+    op_log: Vec<ReplicatedOp>,
+    syncing_op_log: bool,
 }
 
 pub struct ClusterManager {
@@ -387,6 +398,9 @@ pub fn init(cfg: Config) -> Arc<ClusterManager> {
             committed_config: committed,
             accepted_config: accepted,
             voting_exclusions: meta.voting_config_exclusions,
+            op_seq: meta.op_seq,
+            op_log: Vec::new(),
+            syncing_op_log: false,
         }),
     });
     if multi {
@@ -462,6 +476,7 @@ impl ClusterManager {
             last_committed_config: g.committed_config.clone(),
             last_accepted_config: g.accepted_config.clone(),
             voting_config_exclusions: g.voting_exclusions.clone(),
+            op_seq: g.op_seq,
         };
         if let Ok(raw) = serde_json::to_vec_pretty(&meta) {
             let tmp = path.with_extension("json.tmp");
@@ -505,6 +520,7 @@ impl ClusterManager {
             .route("/_transport/heartbeat", post(handle_heartbeat))
             .route("/_transport/apply", post(handle_apply))
             .route("/_transport/forward", post(handle_forward))
+            .route("/_transport/oplog", get(handle_oplog))
             .with_state(self.clone());
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
@@ -568,9 +584,17 @@ impl ClusterManager {
             if resp.node.cluster_name != self.cfg.cluster_name || resp.node.id.is_empty() {
                 continue;
             }
-            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            g.peers.insert(resp.node.id.clone(), resp.node.clone());
-            g.peer_seen.insert(resp.node.id, Instant::now());
+            let (existed, nid) = {
+                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let existed = g.peers.contains_key(&resp.node.id);
+                let nid = resp.node.id.clone();
+                g.peers.insert(resp.node.id.clone(), resp.node.clone());
+                g.peer_seen.insert(resp.node.id, Instant::now());
+                (existed, nid)
+            };
+            if !existed {
+                self.notify_node_joined(&nid);
+            }
         }
     }
 
@@ -763,8 +787,22 @@ impl ClusterManager {
         self.send_heartbeats();
     }
 
+    fn notify_node_left(&self, id: &str) {
+        if let Some(shared) = self.store.get() {
+            let mut store = shared.write().unwrap_or_else(|e| e.into_inner());
+            crate::http::allocation_api::on_node_left(&mut store, id);
+        }
+    }
+
+    fn notify_node_joined(&self, id: &str) {
+        if let Some(shared) = self.store.get() {
+            let mut store = shared.write().unwrap_or_else(|e| e.into_inner());
+            crate::http::allocation_api::on_node_joined(&mut store, id);
+        }
+    }
+
     fn send_heartbeats(&self) {
-        let (req_term, req_bytes, targets, needed) = {
+        let (req_term, req_bytes, targets, needed, left_ids) = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if g.manager_id != g.local.id {
                 return;
@@ -773,12 +811,12 @@ impl ClusterManager {
             let stale: Vec<String> = g
                 .peer_seen
                 .iter()
-                .filter(|(id, seen)| *id != &local_id && seen.elapsed() > Duration::from_secs(3))
+                .filter(|(id, seen)| *id != &local_id && seen.elapsed() > Duration::from_millis(1500))
                 .map(|(id, _)| id.clone())
                 .collect();
-            for id in stale {
-                g.peers.remove(&id);
-                g.peer_seen.remove(&id);
+            for id in &stale {
+                g.peers.remove(id);
+                g.peer_seen.remove(id);
             }
             recompute_voting_config_locked(&mut g);
             self.save_meta_locked(&g);
@@ -793,6 +831,7 @@ impl ClusterManager {
                 committed_config: g.committed_config.clone(),
                 accepted_config: g.accepted_config.clone(),
                 voting_exclusions: g.voting_exclusions.clone(),
+                leader_op_seq: g.op_seq,
             };
             let targets: Vec<NodeInfo> = g
                 .peers
@@ -801,8 +840,11 @@ impl ClusterManager {
                 .cloned()
                 .collect();
             let needed = self.quorum_needed_locked(&g);
-            (g.term, serde_json::to_vec(&req).unwrap_or_default(), targets, needed)
+            (g.term, serde_json::to_vec(&req).unwrap_or_default(), targets, needed, stale)
         };
+        for id in &left_ids {
+            self.notify_node_left(id);
+        }
 
         let mut acked_eligible = 1usize;
         for p in targets {
@@ -890,6 +932,8 @@ struct HeartbeatReq {
     committed_config: Vec<String>,
     accepted_config: Vec<String>,
     voting_exclusions: Vec<VotingExclusion>,
+    #[serde(default)]
+    leader_op_seq: i64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -951,39 +995,80 @@ async fn handle_heartbeat(
     if !mgr.check_token(&headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let mut g = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
-    if req.cluster_name != mgr.cfg.cluster_name || req.term < g.term {
-        return Json(HeartbeatResp { ok: false, term: g.term, node: g.local.clone() }).into_response();
+    let (resp, left_ids, joined_ids, sync_leader) = {
+        let mut g = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if req.cluster_name != mgr.cfg.cluster_name || req.term < g.term {
+            return Json(HeartbeatResp { ok: false, term: g.term, node: g.local.clone() }).into_response();
+        }
+        let changed = req.term != g.term
+            || req.cluster_uuid != g.cluster_uuid
+            || g.committed_config != req.committed_config;
+        if req.term > g.term {
+            g.term = req.term;
+            g.voted_for.clear();
+        }
+        g.manager_id = req.manager_id.clone();
+        g.cluster_uuid = req.cluster_uuid;
+        g.has_quorum = true;
+        g.last_leader_ping = Instant::now();
+        let now = Instant::now();
+        let mut next_peers = HashMap::new();
+        let mut next_seen = HashMap::new();
+        next_peers.insert(g.local.id.clone(), g.local.clone());
+        next_seen.insert(g.local.id.clone(), now);
+        let mut leader_addr = String::new();
+        for n in req.nodes {
+            if n.id == req.manager_id {
+                leader_addr = n.transport_addr.clone();
+            }
+            next_seen.insert(n.id.clone(), now);
+            next_peers.insert(n.id.clone(), n);
+        }
+        let left_ids: Vec<String> = g
+            .peers
+            .keys()
+            .filter(|id| !next_peers.contains_key(*id))
+            .cloned()
+            .collect();
+        let joined_ids: Vec<String> = next_peers
+            .keys()
+            .filter(|id| !g.peers.contains_key(*id))
+            .cloned()
+            .collect();
+        g.peers = next_peers;
+        g.peer_seen = next_seen;
+        g.committed_config = req.committed_config;
+        g.accepted_config = req.accepted_config;
+        g.voting_exclusions = req.voting_exclusions;
+        if changed {
+            mgr.save_meta_locked(&g);
+        }
+        let sync_leader = if req.leader_op_seq > g.op_seq && !g.syncing_op_log && !leader_addr.is_empty() {
+            g.syncing_op_log = true;
+            Some(leader_addr)
+        } else {
+            None
+        };
+        (
+            HeartbeatResp { ok: true, term: g.term, node: g.local.clone() },
+            left_ids,
+            joined_ids,
+            sync_leader,
+        )
+    };
+    for id in &left_ids {
+        mgr.notify_node_left(id);
     }
-    let changed = req.term != g.term
-        || req.cluster_uuid != g.cluster_uuid
-        || g.committed_config != req.committed_config;
-    if req.term > g.term {
-        g.term = req.term;
-        g.voted_for.clear();
+    for id in &joined_ids {
+        mgr.notify_node_joined(id);
     }
-    g.manager_id = req.manager_id;
-    g.cluster_uuid = req.cluster_uuid;
-    g.has_quorum = true;
-    g.last_leader_ping = Instant::now();
-    let now = Instant::now();
-    let mut next_peers = HashMap::new();
-    let mut next_seen = HashMap::new();
-    next_peers.insert(g.local.id.clone(), g.local.clone());
-    next_seen.insert(g.local.id.clone(), now);
-    for n in req.nodes {
-        next_seen.insert(n.id.clone(), now);
-        next_peers.insert(n.id.clone(), n);
+    if let Some(addr) = sync_leader {
+        let m = mgr.clone();
+        tokio::spawn(async move {
+            m.catch_up_op_log(addr).await;
+        });
     }
-    g.peers = next_peers;
-    g.peer_seen = next_seen;
-    g.committed_config = req.committed_config;
-    g.accepted_config = req.accepted_config;
-    g.voting_exclusions = req.voting_exclusions;
-    if changed {
-        mgr.save_meta_locked(&g);
-    }
-    Json(HeartbeatResp { ok: true, term: g.term, node: g.local.clone() }).into_response()
+    Json(resp).into_response()
 }
 
 pub fn is_mutating_request(method: &str, path: &str) -> bool {
@@ -1029,6 +1114,8 @@ pub fn is_mutating_request(method: &str, path: &str) -> bool {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct ForwardedReq {
+    #[serde(default)]
+    seq: i64,
     method: String,
     request_uri: String,
     content_type: String,
@@ -1110,8 +1197,19 @@ impl ClusterManager {
                 body: br#"{"error":{"root_cause":[{"type":"master_not_discovered_exception","reason":"cluster manager unreachable"}],"type":"master_not_discovered_exception","reason":"cluster manager unreachable"},"status":503}"#.to_vec(),
             };
         }
+        let mut f = f;
         let resp = self.exec_local(f.clone()).await;
         if resp.status < 400 {
+            {
+                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                g.op_seq += 1;
+                f.seq = g.op_seq;
+                g.op_log.push(ReplicatedOp {
+                    seq: f.seq,
+                    req: f.clone(),
+                });
+                self.save_meta_locked(&g);
+            }
             let raw = serde_json::to_vec(&f).unwrap_or_default();
             let mut handles = Vec::new();
             for p in snap.nodes {
@@ -1131,6 +1229,63 @@ impl ClusterManager {
         }
         resp
     }
+
+    async fn catch_up_op_log(self: Arc<Self>, leader_addr: String) {
+        let since = {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.op_seq
+        };
+        let me = self.clone();
+        let path = format!("/_transport/oplog?since={since}");
+        let ops = tokio::task::spawn_blocking(move || {
+            me.do_rpc::<Vec<ReplicatedOp>>("GET", &leader_addr, &path, None)
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(ops) = ops {
+            for op in ops {
+                let already = {
+                    let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    op.seq <= g.op_seq
+                };
+                if already {
+                    continue;
+                }
+                self.exec_local(op.req.clone()).await;
+                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if op.seq > g.op_seq {
+                    g.op_seq = op.seq;
+                    g.op_log.push(op);
+                    self.save_meta_locked(&g);
+                }
+            }
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.syncing_op_log = false;
+    }
+}
+
+async fn handle_oplog(
+    State(mgr): State<Arc<ClusterManager>>,
+    headers: HeaderMap,
+    axum::extract::RawQuery(raw_q): axum::extract::RawQuery,
+) -> Response {
+    if !mgr.check_token(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let since: i64 = raw_q
+        .as_deref()
+        .unwrap_or("")
+        .split('&')
+        .find_map(|p| p.strip_prefix("since="))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let ops: Vec<ReplicatedOp> = {
+        let g = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.op_log.iter().filter(|op| op.seq > since).cloned().collect()
+    };
+    Json(ops).into_response()
 }
 
 async fn handle_apply(
@@ -1141,7 +1296,17 @@ async fn handle_apply(
     if !mgr.check_token(&headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    Json(mgr.exec_local(req).await).into_response()
+    let seq = req.seq;
+    let resp = mgr.exec_local(req.clone()).await;
+    if seq > 0 {
+        let mut g = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if seq > g.op_seq {
+            g.op_seq = seq;
+            g.op_log.push(ReplicatedOp { seq, req });
+            mgr.save_meta_locked(&g);
+        }
+    }
+    Json(resp).into_response()
 }
 
 async fn handle_forward(
@@ -1167,6 +1332,7 @@ pub async fn coordinate_write(
     }
     let resp = mgr
         .coordinate_as_manager(ForwardedReq {
+            seq: 0,
             method: method.to_string(),
             request_uri: request_uri.to_string(),
             content_type: content_type.to_string(),

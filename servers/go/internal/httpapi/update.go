@@ -190,7 +190,8 @@ func (s *Server) handleUpdateDoc(w http.ResponseWriter, r *http.Request, name, i
 		idx.SetVersion(id, 1, true)
 		seq := idx.AllocSeqNo()
 		idx.SeqNos[id] = seq
-		idx.SetPrimaryTerm(id, 1)
+		updTerm := idx.ShardPrimaryTerm(idx.ShardFor(id, routing))
+		idx.SetPrimaryTerm(id, updTerm)
 		idx.IndexTotal++
 		if routing != "" {
 			idx.Routing[id] = routing
@@ -207,7 +208,7 @@ func (s *Server) handleUpdateDoc(w http.ResponseWriter, r *http.Request, name, i
 			resp = append(resp, ojson.KV{"forced_refresh", true})
 		}
 		resp = append(resp, ojson.KV{"_shards", s.docWriteShards(idx)},
-			ojson.KV{"_seq_no", seq}, ojson.KV{"_primary_term", int64(1)})
+			ojson.KV{"_seq_no", seq}, ojson.KV{"_primary_term", updTerm})
 		if getSpecified(r, body) {
 			resp = append(resp, ojson.KV{"get", updateGetObject(idx, id, src, seq, r, body)})
 		}
@@ -300,7 +301,8 @@ func (s *Server) handleUpdateDoc(w http.ResponseWriter, r *http.Request, name, i
 	delete(idx.RawDocs, id)
 	idx.SetVersion(id, ver, true)
 	idx.SeqNos[id] = seq
-	idx.SetPrimaryTerm(id, 1)
+	updTerm := idx.ShardPrimaryTerm(idx.ShardFor(id, routing))
+	idx.SetPrimaryTerm(id, updTerm)
 	idx.IndexTotal++
 	if routing != "" {
 		idx.Routing[id] = routing
@@ -317,7 +319,7 @@ func (s *Server) handleUpdateDoc(w http.ResponseWriter, r *http.Request, name, i
 		resp = append(resp, ojson.KV{"forced_refresh", true})
 	}
 	resp = append(resp, ojson.KV{"_shards", s.docWriteShards(idx)},
-		ojson.KV{"_seq_no", seq}, ojson.KV{"_primary_term", int64(1)})
+		ojson.KV{"_seq_no", seq}, ojson.KV{"_primary_term", updTerm})
 	if getSpecified(r, body) {
 		resp = append(resp, ojson.KV{"get", updateGetObject(idx, id, newDoc, seq, r, body)})
 	}

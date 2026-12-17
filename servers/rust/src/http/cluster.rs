@@ -657,7 +657,7 @@ pub fn handle_cluster_state(
         resolve_indices(store, "*", false, true, false).unwrap_or_default()
     };
     if want("metadata") {
-        body.insert("metadata".into(), build_state_metadata(&indices));
+        body.insert("metadata".into(), build_state_metadata(store, &indices));
     }
     if want("routing_table") {
         body.insert("routing_table".into(), build_routing_table(store, &indices));
@@ -678,13 +678,20 @@ pub fn handle_cluster_state(
     resp
 }
 
-fn build_state_metadata(indices: &[&Index]) -> Value {
+fn build_state_metadata(store: &Store, indices: &[&Index]) -> Value {
     let mut idx_map = Map::new();
     for idx in indices {
         let state = if idx.closed { "close" } else { "open" };
         let mut aliases = Map::new();
         for (name, def) in &idx.aliases {
             aliases.insert(name.clone(), def.clone());
+        }
+        let mut prim_terms = Map::new();
+        for sh in 0..idx.num_shards().max(0) as usize {
+            prim_terms.insert(
+                sh.to_string(),
+                json!(store.shard_primary_term(&idx.name, sh)),
+            );
         }
         idx_map.insert(
             idx.name.clone(),
@@ -698,6 +705,7 @@ fn build_state_metadata(indices: &[&Index]) -> Value {
                 "settings": index_settings_for_metadata(idx),
                 "mappings": mappings_for_metadata(idx),
                 "aliases": Value::Object(aliases),
+                "primary_terms": Value::Object(prim_terms),
             }),
         );
     }

@@ -1121,16 +1121,39 @@ func (s *Server) handleCount(w http.ResponseWriter, r *http.Request, name string
 	}
 	total := 0
 	shards := 0
+	successfulShards := 0
 	sf := newShardFilter(r, indices)
+	snap := s.clusterSnapshot()
 	for _, idx := range indices {
 		q := query
 		if f := searchAliasFilter(idx, name); f != nil {
 			q = map[string]any{"bool": map[string]any{"must": []any{query, f}}}
 		}
-		if sf != nil {
-			shards += len(sf.allowed[idx])
+		var activeShardSet map[int]bool
+		if snap.MultiNode {
+			alloc := s.indexAllocation(idx)
+			activeShardSet = make(map[int]bool, idx.NumShards())
+			for sh := 0; sh < idx.NumShards(); sh++ {
+				if sf != nil && !sf.allowsShard(idx, sh) {
+					continue
+				}
+				shards++
+				for _, c := range alloc.Shards[sh] {
+					if c.State == "STARTED" {
+						activeShardSet[sh] = true
+						successfulShards++
+						break
+					}
+				}
+			}
 		} else {
-			shards += idx.NumShards()
+			if sf != nil {
+				shards += len(sf.allowed[idx])
+				successfulShards += len(sf.allowed[idx])
+			} else {
+				shards += idx.NumShards()
+				successfulShards += idx.NumShards()
+			}
 		}
 		for _, id := range search.CandidateDocs(idx, q) {
 			doc, live := idx.DocSource(id)
@@ -1138,6 +1161,9 @@ func (s *Server) handleCount(w http.ResponseWriter, r *http.Request, name string
 				continue
 			}
 			if !sf.allows(idx, id) {
+				continue
+			}
+			if activeShardSet != nil && !activeShardSet[idx.DocShard(id)] {
 				continue
 			}
 			if _, pending := idx.Pending[id]; pending {
@@ -1161,7 +1187,7 @@ func (s *Server) handleCount(w http.ResponseWriter, r *http.Request, name string
 	resp := map[string]any{
 		"count": total,
 		"_shards": map[string]any{
-			"total": shards, "successful": shards, "skipped": 0, "failed": 0,
+			"total": shards, "successful": successfulShards, "skipped": 0, "failed": 0,
 		},
 	}
 	if ta := r.URL.Query().Get("terminate_after"); ta != "" {

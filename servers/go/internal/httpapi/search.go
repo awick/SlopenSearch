@@ -724,6 +724,75 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 			shardChosenNode[idx.Name] = m
 		}
 	}
+	missingShardCount := 0
+	if snap.MultiNode {
+		var missingLabels []string
+		activeCount := 0
+		var activeIndices []*model.Index
+		for _, idx := range indices {
+			alloc := s.indexAllocation(idx)
+			idxActive := 0
+			for sh := 0; sh < idx.NumShards(); sh++ {
+				if !sf.allowsShard(idx, sh) {
+					continue
+				}
+				hasStarted := false
+				for _, c := range alloc.Shards[sh] {
+					if c.State == "STARTED" {
+						hasStarted = true
+						break
+					}
+				}
+				if hasStarted {
+					activeCount++
+					idxActive++
+				} else {
+					missingLabels = append(missingLabels, fmt.Sprintf("[%s][%d]", idx.Name, sh))
+				}
+			}
+			if idxActive > 0 {
+				activeIndices = append(activeIndices, idx)
+			}
+		}
+		missingShardCount = len(missingLabels)
+		if missingShardCount > 0 {
+			allowPartial := !strings.EqualFold(urlQuery.Get("allow_partial_search_results"), "false")
+			if !allowPartial {
+				reason := fmt.Sprintf("Search rejected due to missing shards [%s]. Consider using `allow_partial_search_results` setting to bypass this error.", strings.Join(missingLabels, ", "))
+				writeJSON(w, 503, map[string]any{
+					"error": map[string]any{
+						"root_cause": []any{},
+						"type":       "search_phase_execution_exception",
+						"reason":     "all shards failed",
+						"phase":      "query",
+						"grouped":    true,
+						"failed_shards": []any{},
+						"caused_by": map[string]any{
+							"type":   "search_exception",
+							"reason": reason,
+						},
+					},
+					"status": 503,
+				})
+				return
+			}
+			if activeCount == 0 {
+				writeJSON(w, 503, map[string]any{
+					"error": map[string]any{
+						"root_cause":    []any{},
+						"type":          "search_phase_execution_exception",
+						"reason":        "all shards failed",
+						"phase":         "query",
+						"grouped":       true,
+						"failed_shards": []any{},
+					},
+					"status": 503,
+				})
+				return
+			}
+			indices = activeIndices
+		}
+	}
 	typedAggs := urlQuery.Get("typed_keys") != "" && urlQuery.Get("typed_keys") != "false"
 	allDocsDirectAggs := collectTotal && hasAggs && !hasMinScore && len(postFilter) == 0 &&
 		len(indices) == 1 && indices[0].Name == name && sf == nil &&
@@ -1756,10 +1825,15 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		hits = append(hits, entry)
 	}
 
+	shardsObj := shardStatusObject(shards, failedShards, shardFailures)
+	if missingShardCount > 0 {
+		shardsObj["total"] = shards + missingShardCount
+		shardsObj["successful"] = shards - failedShards
+	}
 	resp := map[string]any{
 		"took":      1,
 		"timed_out": false,
-		"_shards":   shardStatusObject(shards, failedShards, shardFailures),
+		"_shards":   shardsObj,
 		"hits": map[string]any{
 			"total":     totalOut,
 			"max_score": maxScore,

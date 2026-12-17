@@ -87,6 +87,7 @@ pub fn create_index(store: &mut Store, req: &Req, name: &str) -> Response {
             if let Some(idx) = store.indices.get_mut(name) {
                 crate::http::allocation_api::apply_auto_expand_setting(idx);
             }
+            crate::http::allocation_api::record_alloc(store, name);
             let shards_ack = store
                 .indices
                 .get(name)
@@ -1045,6 +1046,24 @@ pub fn put_settings_api(store: &mut Store, req: &Req, spec: &str) -> Response {
     }
     for name in &names {
         let old_replicas = store.indices[name].num_replicas();
+        if !store.indices[name].closed && crate::cluster::snapshot().multi_node {
+            let cur_alloc = crate::http::allocation_api::index_allocation(store, &store.indices[name]);
+            for (sh, copies) in cur_alloc.shards.iter().enumerate() {
+                for c in copies {
+                    if c.primary && c.state == "STARTED" && !c.node_id.is_empty() {
+                        let ov = store
+                            .alloc_overrides
+                            .entry(name.clone())
+                            .or_default()
+                            .entry(sh)
+                            .or_default();
+                        if ov.primary_node.is_empty() {
+                            ov.primary_node = c.node_id.clone();
+                        }
+                    }
+                }
+            }
+        }
         let idx = store.indices.get_mut(name).unwrap();
         for (k, v) in &updates {
             if preserve && idx.settings.contains_key(k) {
@@ -1071,6 +1090,7 @@ pub fn put_settings_api(store: &mut Store, req: &Req, spec: &str) -> Response {
         } else if new_replicas < old_replicas {
             store.added_replicas.remove(name);
         }
+        crate::http::allocation_api::record_alloc(store, name);
     }
     store.bump_state();
     json_response(200, json!({"acknowledged": true}))

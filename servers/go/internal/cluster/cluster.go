@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -280,6 +281,12 @@ type persistedMeta struct {
 	LastCommittedConfig    []string          `json:"last_committed_config"`
 	LastAcceptedConfig     []string          `json:"last_accepted_config"`
 	VotingConfigExclusions []VotingExclusion `json:"voting_config_exclusions"`
+	OpSeq                  int64             `json:"op_seq"`
+}
+
+type replicatedOp struct {
+	Seq int64        `json:"seq"`
+	Req forwardedReq `json:"req"`
 }
 
 // Manager runs discovery, election, and transport for one node.
@@ -305,6 +312,11 @@ type Manager struct {
 	committedConfig  []string
 	acceptedConfig   []string
 	votingExclusions []VotingExclusion
+	opSeq            int64
+	opLog            []replicatedOp
+	syncingOpLog     bool
+	onNodeLeft       func(string)
+	onNodeJoined     func(string)
 }
 
 func randomNodeID() string {
@@ -368,6 +380,7 @@ func New(cfg Config) (*Manager, error) {
 		committedConfig:  meta.LastCommittedConfig,
 		acceptedConfig:   meta.LastAcceptedConfig,
 		votingExclusions: meta.VotingConfigExclusions,
+		opSeq:            meta.OpSeq,
 		peers:            map[string]NodeInfo{local.ID: local},
 		peerSeen:         map[string]time.Time{local.ID: time.Now()},
 		lastLeaderPing:   time.Now(),
@@ -409,6 +422,7 @@ func (m *Manager) saveMetaLocked() error {
 		LastCommittedConfig:    m.committedConfig,
 		LastAcceptedConfig:     m.acceptedConfig,
 		VotingConfigExclusions: m.votingExclusions,
+		OpSeq:                  m.opSeq,
 	}, "", "  ")
 	if err != nil {
 		return err
@@ -424,6 +438,14 @@ func (m *Manager) saveMetaLocked() error {
 // writes from peers can execute locally.
 func (m *Manager) SetLocalHandler(h http.Handler) {
 	m.localHandler = h
+}
+
+// SetNodeCallbacks registers hooks fired when a peer leaves or joins.
+func (m *Manager) SetNodeCallbacks(onLeft, onJoined func(string)) {
+	m.mu.Lock()
+	m.onNodeLeft = onLeft
+	m.onNodeJoined = onJoined
+	m.mu.Unlock()
 }
 
 // Start launches the transport listener and background discovery/election loop
@@ -442,6 +464,7 @@ func (m *Manager) Start() error {
 	mux.HandleFunc("/_transport/heartbeat", m.authWrap(m.handleHeartbeat))
 	mux.HandleFunc("/_transport/apply", m.authWrap(m.handleApply))
 	mux.HandleFunc("/_transport/forward", m.authWrap(m.handleForward))
+	mux.HandleFunc("/_transport/oplog", m.authWrap(m.handleOpLog))
 	m.srv = &http.Server{Handler: mux}
 	go func() { _ = m.srv.Serve(ln) }()
 
@@ -584,6 +607,7 @@ type heartbeatReq struct {
 	CommittedConfig  []string          `json:"committed_config"`
 	AcceptedConfig   []string          `json:"accepted_config"`
 	VotingExclusions []VotingExclusion `json:"voting_exclusions"`
+	LeaderOpSeq      int64             `json:"leader_op_seq"`
 }
 
 type heartbeatResp struct {
@@ -599,10 +623,12 @@ func (m *Manager) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if req.ClusterName != m.cfg.ClusterName || req.Term < m.term {
+		term := m.term
+		local := m.local
+		m.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(heartbeatResp{OK: false, Term: m.term, Node: m.local})
+		_ = json.NewEncoder(w).Encode(heartbeatResp{OK: false, Term: term, Node: local})
 		return
 	}
 	changed := req.Term != m.term || req.ClusterUUID != m.clusterUUID ||
@@ -618,9 +644,24 @@ func (m *Manager) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	nextPeers := map[string]NodeInfo{m.local.ID: m.local}
 	nextSeen := map[string]time.Time{m.local.ID: now}
+	var leaderAddr string
 	for _, n := range req.Nodes {
 		nextPeers[n.ID] = n
 		nextSeen[n.ID] = now
+		if n.ID == req.ManagerID {
+			leaderAddr = n.TransportAddr
+		}
+	}
+	var leftIDs, joinedIDs []string
+	for id := range m.peers {
+		if _, ok := nextPeers[id]; !ok {
+			leftIDs = append(leftIDs, id)
+		}
+	}
+	for id := range nextPeers {
+		if _, ok := m.peers[id]; !ok {
+			joinedIDs = append(joinedIDs, id)
+		}
 	}
 	m.peers = nextPeers
 	m.peerSeen = nextSeen
@@ -630,8 +671,30 @@ func (m *Manager) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	if changed {
 		_ = m.saveMetaLocked()
 	}
+	needSync := req.LeaderOpSeq > m.opSeq && !m.syncingOpLog && leaderAddr != ""
+	if needSync {
+		m.syncingOpLog = true
+	}
+	onLeft := m.onNodeLeft
+	onJoined := m.onNodeJoined
+	resp := heartbeatResp{OK: true, Term: m.term, Node: m.local}
+	m.mu.Unlock()
+
+	if onLeft != nil {
+		for _, id := range leftIDs {
+			onLeft(id)
+		}
+	}
+	if onJoined != nil {
+		for _, id := range joinedIDs {
+			onJoined(id)
+		}
+	}
+	if needSync {
+		go m.catchUpOpLog(leaderAddr)
+	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(heartbeatResp{OK: true, Term: m.term, Node: m.local})
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 func (m *Manager) doRPC(method, addr, path string, body any, out any) bool {
@@ -696,9 +759,14 @@ func (m *Manager) discoverPeers() {
 			continue
 		}
 		m.mu.Lock()
+		_, existed := m.peers[resp.Node.ID]
 		m.peers[resp.Node.ID] = resp.Node
 		m.peerSeen[resp.Node.ID] = time.Now()
+		onJoined := m.onNodeJoined
 		m.mu.Unlock()
+		if !existed && onJoined != nil {
+			onJoined(resp.Node.ID)
+		}
 	}
 }
 
@@ -930,10 +998,12 @@ func (m *Manager) sendHeartbeats() {
 		return
 	}
 	now := time.Now()
+	var leftIDs []string
 	for id, seen := range m.peerSeen {
-		if id != m.local.ID && now.Sub(seen) > 3*time.Second {
+		if id != m.local.ID && now.Sub(seen) > 1500*time.Millisecond {
 			delete(m.peers, id)
 			delete(m.peerSeen, id)
+			leftIDs = append(leftIDs, id)
 		}
 	}
 	m.recomputeVotingConfigLocked()
@@ -952,6 +1022,7 @@ func (m *Manager) sendHeartbeats() {
 		CommittedConfig:  append([]string{}, m.committedConfig...),
 		AcceptedConfig:   append([]string{}, m.acceptedConfig...),
 		VotingExclusions: append([]VotingExclusion{}, m.votingExclusions...),
+		LeaderOpSeq:      m.opSeq,
 	}
 	needed := m.quorumNeededLocked()
 	var targets []NodeInfo
@@ -960,7 +1031,14 @@ func (m *Manager) sendHeartbeats() {
 			targets = append(targets, p)
 		}
 	}
+	onLeft := m.onNodeLeft
 	m.mu.Unlock()
+
+	if onLeft != nil {
+		for _, id := range leftIDs {
+			onLeft(id)
+		}
+	}
 
 	ackedEligible := 1 // self
 	for _, p := range targets {
@@ -1030,6 +1108,7 @@ func IsMutatingRequest(method, path string) bool {
 }
 
 type forwardedReq struct {
+	Seq         int64  `json:"seq,omitempty"`
 	Method      string `json:"method"`
 	RequestURI  string `json:"request_uri"`
 	ContentType string `json:"content_type"`
@@ -1057,6 +1136,55 @@ func (m *Manager) execLocal(f forwardedReq) forwardedResp {
 	}
 }
 
+func (m *Manager) handleOpLog(w http.ResponseWriter, r *http.Request) {
+	since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
+	m.mu.Lock()
+	var out []replicatedOp
+	for _, op := range m.opLog {
+		if op.Seq > since {
+			out = append(out, op)
+		}
+	}
+	m.mu.Unlock()
+	if out == nil {
+		out = []replicatedOp{}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(out)
+}
+
+func (m *Manager) catchUpOpLog(leaderAddr string) {
+	defer func() {
+		m.mu.Lock()
+		m.syncingOpLog = false
+		m.mu.Unlock()
+	}()
+	m.mu.Lock()
+	since := m.opSeq
+	m.mu.Unlock()
+
+	var ops []replicatedOp
+	if !m.doRPC(http.MethodGet, leaderAddr, fmt.Sprintf("/_transport/oplog?since=%d", since), nil, &ops) {
+		return
+	}
+	for _, op := range ops {
+		m.mu.Lock()
+		already := op.Seq <= m.opSeq
+		m.mu.Unlock()
+		if already {
+			continue
+		}
+		m.execLocal(op.Req)
+		m.mu.Lock()
+		if op.Seq > m.opSeq {
+			m.opSeq = op.Seq
+			m.opLog = append(m.opLog, op)
+			_ = m.saveMetaLocked()
+		}
+		m.mu.Unlock()
+	}
+}
+
 func (m *Manager) handleApply(w http.ResponseWriter, r *http.Request) {
 	var f forwardedReq
 	if err := json.NewDecoder(r.Body).Decode(&f); err != nil {
@@ -1064,6 +1192,15 @@ func (m *Manager) handleApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := m.execLocal(f)
+	if f.Seq > 0 {
+		m.mu.Lock()
+		if f.Seq > m.opSeq {
+			m.opSeq = f.Seq
+			m.opLog = append(m.opLog, replicatedOp{Seq: f.Seq, Req: f})
+			_ = m.saveMetaLocked()
+		}
+		m.mu.Unlock()
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
 }
@@ -1103,6 +1240,13 @@ func (m *Manager) coordinateAsManager(f forwardedReq) forwardedResp {
 	}
 	resp := m.execLocal(f)
 	if resp.Status < 400 {
+		m.mu.Lock()
+		m.opSeq++
+		f.Seq = m.opSeq
+		m.opLog = append(m.opLog, replicatedOp{Seq: f.Seq, Req: f})
+		_ = m.saveMetaLocked()
+		m.mu.Unlock()
+
 		var wg sync.WaitGroup
 		for _, p := range snap.Nodes {
 			if p.ID == snap.Local.ID || p.TransportAddr == "" {

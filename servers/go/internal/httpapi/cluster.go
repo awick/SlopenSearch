@@ -443,6 +443,10 @@ func (s *Server) buildStateMetadata(indices []*model.Index) map[string]any {
 			}
 			aliases[name] = entry
 		}
+		primTerms := map[string]any{}
+		for i := 0; i < idx.NumShards(); i++ {
+			primTerms[strconv.Itoa(i)] = idx.ShardPrimaryTerm(i)
+		}
 		idxMap[idx.Name] = map[string]any{
 			"version":            1,
 			"mapping_version":    idx.MappingVersion,
@@ -453,6 +457,7 @@ func (s *Server) buildStateMetadata(indices []*model.Index) map[string]any {
 			"settings":           indexSettingsForMetadata(idx),
 			"mappings":           mappingsForMetadata(idx),
 			"aliases":            aliases,
+			"primary_terms":      primTerms,
 		}
 	}
 	snap := s.clusterSnapshot()

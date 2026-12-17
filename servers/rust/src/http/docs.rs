@@ -823,6 +823,8 @@ pub fn handle_index_doc(store: &mut Store, req: &Req, name: &str, id: &str, op_t
         resp.insert("forced_refresh".to_string(), json!(true));
     }
     let write_shard = idx.shard_for(&doc_id, &routing).max(0) as usize;
+    let pt = store.shard_primary_term(&target, write_shard);
+    store.set_doc_primary_term(&target, &doc_id, pt);
     let write_shards_json = {
         let idx_ref = &store.indices[&target];
         crate::http::allocation_api::doc_write_shards_alloc(store, idx_ref, write_shard)
@@ -830,7 +832,7 @@ pub fn handle_index_doc(store: &mut Store, req: &Req, name: &str, id: &str, op_t
     let idx = &store.indices[&target];
     resp.insert("_shards".to_string(), write_shards_json);
     resp.insert("_seq_no".to_string(), json!(seq));
-    resp.insert("_primary_term".to_string(), json!(1));
+    resp.insert("_primary_term".to_string(), json!(pt));
     if !routing.is_empty() {
         resp.insert("_routing".to_string(), json!(routing));
     }
@@ -996,6 +998,22 @@ fn get_doc_at(store: &mut Store, req: &Req, name: &str, id: &str) -> Response {
         ));
     }
     let realtime = req.param("realtime").map(|v| v != "false").unwrap_or(true);
+    if crate::cluster::snapshot().multi_node {
+        let sh = idx.shard_for(id, get_routing).max(0) as usize;
+        let alloc = crate::http::allocation_api::index_allocation(store, idx);
+        let has_active = alloc
+            .shards
+            .get(sh)
+            .map(|copies| copies.iter().any(|c| c.state == "STARTED"))
+            .unwrap_or(false);
+        if !has_active {
+            return err_response(ApiError::new(
+                "no_shard_available_action_exception",
+                &format!("No shard available for [get [{}][{}]: routing [{}]]", idx.name, id, get_routing),
+                503,
+            ));
+        }
+    }
     let missing = || json_response(404, json!({"_index": idx.name, "_id": id, "found": false}));
     // a get with another routing looks at the shard that routing names
     if idx.num_shards() > 1 && idx.docs.contains_key(id) && idx.shard_for(id, get_routing) != idx.doc_shard(id) {
@@ -1031,12 +1049,14 @@ fn get_doc_at(store: &mut Store, req: &Req, name: &str, id: &str) -> Response {
         && source_enabled(idx)
         && !idx.doc_ignored.contains_key(id)
     {
+        let doc_pt = store.doc_primary_term(&idx.name, id);
         let prefix = format!(
-            "{{\"_index\":{},\"_id\":{},\"_version\":{},\"_seq_no\":{},\"_primary_term\":1,\"found\":true,\"_source\":",
+            "{{\"_index\":{},\"_id\":{},\"_version\":{},\"_seq_no\":{},\"_primary_term\":{},\"found\":true,\"_source\":",
             serde_json::to_string(&idx.name).unwrap_or_else(|_| "\"\"".to_string()),
             serde_json::to_string(id).unwrap_or_else(|_| "\"\"".to_string()),
             version,
-            idx.seq_nos.get(id).copied().unwrap_or(0)
+            idx.seq_nos.get(id).copied().unwrap_or(0),
+            doc_pt
         );
         let mut body = prefix.into_bytes();
         let raw_at = body.len();
@@ -1059,7 +1079,7 @@ fn get_doc_at(store: &mut Store, req: &Req, name: &str, id: &str) -> Response {
     resp.insert("_id".to_string(), json!(id));
     resp.insert("_version".to_string(), json!(version));
     resp.insert("_seq_no".to_string(), json!(idx.seq_nos.get(id).copied().unwrap_or(0)));
-    resp.insert("_primary_term".to_string(), json!(1));
+    resp.insert("_primary_term".to_string(), json!(store.doc_primary_term(&idx.name, id)));
     resp.insert("found".to_string(), json!(true));
     if let Some(ign) = idx.doc_ignored.get(id) {
         let mut sorted = ign.clone();
@@ -1781,7 +1801,10 @@ pub fn handle_update_doc(store: &mut Store, req: &Req, name: &str, id: &str) -> 
     resp.insert("result".to_string(), json!(result));
     resp.insert("_shards".to_string(), json!({"total": if missing_created { 1 } else { 0 }, "successful": if missing_created { 1 } else { 0 }, "failed": 0}));
     resp.insert("_seq_no".to_string(), json!(new_seq));
-    resp.insert("_primary_term".to_string(), json!(1));
+    let upd_shard = store.indices[&target].shard_for(id, req.param("routing").unwrap_or("")).max(0) as usize;
+    let upd_pt = store.shard_primary_term(&target, upd_shard);
+    store.set_doc_primary_term(&target, id, upd_pt);
+    resp.insert("_primary_term".to_string(), json!(upd_pt));
     if req.bool_param("refresh") {
         resp.insert("forced_refresh".to_string(), json!(true));
     }
@@ -1947,7 +1970,7 @@ fn mget_at(store: &mut Store, req: &Req, name: &str) -> Response {
         m.insert("_id".to_string(), json!(id));
         m.insert("_version".to_string(), json!(version));
         m.insert("_seq_no".to_string(), json!(idx.seq_nos.get(id).copied().unwrap_or(0)));
-        m.insert("_primary_term".to_string(), json!(1));
+        m.insert("_primary_term".to_string(), json!(store.doc_primary_term(&idx_name, id)));
         m.insert("found".to_string(), json!(true));
         let stored_spec = spec
             .get("stored_fields")
@@ -2231,6 +2254,8 @@ fn handle_count_visible(store: &mut Store, req: &Req, name: &str) -> Response {
     }
     let mut total = 0i64;
     let mut shards = 0i64;
+    let mut successful_shards = 0i64;
+    let snap = crate::cluster::snapshot();
     for n in &names {
         let idx = &store.indices[n];
         let mut q = query.clone();
@@ -2243,17 +2268,43 @@ fn handle_count_visible(store: &mut Store, req: &Req, name: &str) -> Response {
             let parsed: Vec<i64> = list.split(',').filter_map(|s| s.trim().parse::<i64>().ok()).collect();
             if parsed.is_empty() { None } else { Some(parsed) }
         });
-        if let Some(ps) = &pref_shards {
-            shards += ps.len() as i64;
-        } else if let Some(tokens) = &routing_tokens {
-            let mut used = std::collections::HashSet::new();
-            for t in tokens {
-                used.extend(idx.routing_shards(t));
+        let active_shard_set: Option<std::collections::HashSet<i64>> = if snap.multi_node {
+            let alloc = crate::http::allocation_api::index_allocation(store, idx);
+            let mut set = std::collections::HashSet::new();
+            for sh in 0..idx.num_shards() {
+                if let Some(ps) = &pref_shards {
+                    if !ps.contains(&sh) {
+                        continue;
+                    }
+                }
+                if let Some(tokens) = &routing_tokens {
+                    if !tokens.iter().any(|t| idx.routing_shards(t).contains(&sh)) {
+                        continue;
+                    }
+                }
+                shards += 1;
+                if alloc.shards[sh as usize].iter().any(|c| c.state == "STARTED") {
+                    set.insert(sh);
+                    successful_shards += 1;
+                }
             }
-            shards += used.len() as i64;
+            Some(set)
         } else {
-            shards += idx.num_shards();
-        }
+            let cnt = if let Some(ps) = &pref_shards {
+                ps.len() as i64
+            } else if let Some(tokens) = &routing_tokens {
+                let mut used = std::collections::HashSet::new();
+                for t in tokens {
+                    used.extend(idx.routing_shards(t));
+                }
+                used.len() as i64
+            } else {
+                idx.num_shards()
+            };
+            shards += cnt;
+            successful_shards += cnt;
+            None
+        };
         let extra = precompute_doc_values(idx);
         let qm = q.as_object().cloned().unwrap_or_default();
         for id in &idx.order {
@@ -2263,6 +2314,11 @@ fn handle_count_visible(store: &mut Store, req: &Req, name: &str) -> Response {
             };
             if idx.pending.contains(id) {
                 continue;
+            }
+            if let Some(ref active_set) = active_shard_set {
+                if !active_set.contains(&idx.doc_shard(id)) {
+                    continue;
+                }
             }
             if let Some(ps) = &pref_shards {
                 if !ps.contains(&idx.doc_shard(id)) {
@@ -2310,7 +2366,7 @@ fn handle_count_visible(store: &mut Store, req: &Req, name: &str) -> Response {
     resp.insert("count".to_string(), json!(total));
     resp.insert(
         "_shards".to_string(),
-        json!({"total": shards, "successful": shards, "skipped": 0, "failed": 0}),
+        json!({"total": shards, "successful": successful_shards, "skipped": 0, "failed": 0}),
     );
     if let Some(ta) = req.param("terminate_after") {
         if let Ok(n) = ta.parse::<i64>() {
@@ -3122,6 +3178,30 @@ pub fn handle_bulk(store: &mut Store, req: &Req, name: &str) -> Response {
         }
         if !store.indices.contains_key(&target) {
             let _ = crate::http::admin::create_index_internal(store, &target, &Map::new(), false);
+        }
+        if crate::cluster::snapshot().multi_node {
+            if let Some(idx_ref) = store.indices.get(&target) {
+                let sh = idx_ref.shard_for(&doc_id, "").max(0) as usize;
+                let alloc = crate::http::allocation_api::index_allocation(store, idx_ref);
+                let prim_active = alloc
+                    .shards
+                    .get(sh)
+                    .map(|copies| copies.iter().any(|c| c.primary && c.state == "STARTED"))
+                    .unwrap_or(false);
+                if !prim_active {
+                    has_errors = true;
+                    items.push(json!({op.clone(): {
+                        "_index": target,
+                        "_id": doc_id,
+                        "status": 503,
+                        "error": {
+                            "type": "unavailable_shards_exception",
+                            "reason": format!("[{}][{}] primary shard is not active Timeout: [1m]", target, sh),
+                        }
+                    }}));
+                    continue;
+                }
+            }
         }
         if let Some(fpname) = crate::ingest::final_ingest_pipeline(store, &target) {
             let mut fm = Map::new();

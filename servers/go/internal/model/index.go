@@ -42,10 +42,11 @@ type Index struct {
 	DocIgnored     map[string][]string       // doc id -> ignored (malformed) fields
 	RawDocs        map[string][]byte         // doc id -> original _source bytes
 	CompactDocs    map[string][]byte         // doc id -> compact JSON _source bytes when Docs[id] is nil
-	Versions       map[string]int64
-	SeqNos         map[string]int64
-	PrimaryTerms   map[string]int64
-	NextSeq        int64
+	Versions          map[string]int64
+	SeqNos            map[string]int64
+	PrimaryTerms      map[string]int64
+	ShardPrimaryTerms map[int]int64
+	NextSeq           int64
 
 	DVGen        uint64 // bumped whenever DocValues changes; validates derived caches
 	postings     fieldPostingsCache
@@ -102,6 +103,26 @@ func (idx *Index) EnsureDocState() {
 	if idx.Routing == nil {
 		idx.Routing = map[string]string{}
 	}
+}
+
+// ShardPrimaryTerm returns the current primary term for shard (default 1).
+func (idx *Index) ShardPrimaryTerm(shard int) int64 {
+	if idx.ShardPrimaryTerms != nil {
+		if t := idx.ShardPrimaryTerms[shard]; t > 0 {
+			return t
+		}
+	}
+	return 1
+}
+
+// BumpShardPrimaryTerm increments and returns the primary term for shard.
+func (idx *Index) BumpShardPrimaryTerm(shard int) int64 {
+	if idx.ShardPrimaryTerms == nil {
+		idx.ShardPrimaryTerms = map[int]int64{}
+	}
+	next := idx.ShardPrimaryTerm(shard) + 1
+	idx.ShardPrimaryTerms[shard] = next
+	return next
 }
 
 // MarkWalDoc notes that document id was written or deleted so storage can

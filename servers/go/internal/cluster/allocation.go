@@ -11,14 +11,15 @@ import (
 
 // ShardCopy describes one allocated or unassigned primary/replica copy of a shard.
 type ShardCopy struct {
-	Index            string
-	Shard            int
-	Primary          bool
-	State            string // "STARTED", "UNASSIGNED", "RELOCATING"
-	NodeID           string
-	NodeName         string
-	RelocatingNodeID string
-	UnassignedReason string
+	Index             string
+	Shard             int
+	Primary           bool
+	State             string // "STARTED", "UNASSIGNED", "RELOCATING"
+	NodeID            string
+	NodeName          string
+	RelocatingNodeID  string
+	UnassignedReason  string
+	UnassignedDetails string
 }
 
 // AllocationOverride records explicit per-shard overrides from /_cluster/reroute.
@@ -31,6 +32,8 @@ type AllocationOverride struct {
 	CancelledReplicas int
 	// CancelReason records the unassigned reason ("REROUTE_CANCELLED", "REPLICA_ADDED").
 	CancelReason string
+	// LeftNodeID records the node ID that left while holding a copy of this shard.
+	LeftNodeID string
 }
 
 // IndexAllocation holds all shard copies of one index.
@@ -235,9 +238,15 @@ func AllocateIndex(snap Snapshot, indexName string, numShards, numReplicas int, 
 			ov = cfg.Overrides[s]
 		}
 		if !allowPrimaries || len(eligible) == 0 {
+			reason := "INDEX_CREATED"
+			details := ""
+			if ov != nil && ov.LeftNodeID != "" {
+				reason = "NODE_LEFT"
+				details = fmt.Sprintf("node_left [%s]", ov.LeftNodeID)
+			}
 			primaries[s] = ShardCopy{
 				Index: indexName, Shard: s, Primary: true, State: "UNASSIGNED",
-				UnassignedReason: "INDEX_CREATED",
+				UnassignedReason: reason, UnassignedDetails: details,
 			}
 			continue
 		}
@@ -264,9 +273,15 @@ func AllocateIndex(snap Snapshot, indexName string, numShards, numReplicas int, 
 				NodeID: chosen.ID, NodeName: chosen.Name,
 			}
 		} else {
+			reason := "INDEX_CREATED"
+			details := ""
+			if ov := cfg.Overrides[s]; ov != nil && ov.LeftNodeID != "" {
+				reason = "NODE_LEFT"
+				details = fmt.Sprintf("node_left [%s]", ov.LeftNodeID)
+			}
 			primaries[s] = ShardCopy{
 				Index: indexName, Shard: s, Primary: true, State: "UNASSIGNED",
-				UnassignedReason: "INDEX_CREATED",
+				UnassignedReason: reason, UnassignedDetails: details,
 			}
 		}
 	}
@@ -339,9 +354,15 @@ func AllocateIndex(snap Snapshot, indexName string, numShards, numReplicas int, 
 					NodeID: chosen.ID, NodeName: chosen.Name,
 				})
 			} else {
+				reason := cancelReason
+				details := ""
+				if ov != nil && ov.LeftNodeID != "" {
+					reason = "NODE_LEFT"
+					details = fmt.Sprintf("node_left [%s]", ov.LeftNodeID)
+				}
 				copies = append(copies, ShardCopy{
 					Index: indexName, Shard: s, Primary: false, State: "UNASSIGNED",
-					UnassignedReason: cancelReason,
+					UnassignedReason: reason, UnassignedDetails: details,
 				})
 			}
 		}
@@ -464,15 +485,19 @@ func ExplainUnassigned(snap Snapshot, alloc IndexAllocation, shard int, primary 
 	if reason == "" {
 		reason = "INDEX_CREATED"
 	}
+	unassignedInfo := map[string]any{
+		"reason":                 reason,
+		"last_allocation_status": "no_attempt",
+	}
+	if target.UnassignedDetails != "" {
+		unassignedInfo["details"] = target.UnassignedDetails
+	}
 	return map[string]any{
-		"index":         alloc.Index,
-		"shard":         shard,
-		"primary":       primary,
-		"current_state": "unassigned",
-		"unassigned_info": map[string]any{
-			"reason":                 reason,
-			"last_allocation_status": "no_attempt",
-		},
+		"index":                     alloc.Index,
+		"shard":                     shard,
+		"primary":                   primary,
+		"current_state":             "unassigned",
+		"unassigned_info":           unassignedInfo,
 		"can_allocate":              canAlloc,
 		"allocate_explanation":      expl,
 		"node_allocation_decisions": decisions,

@@ -38,6 +38,7 @@ type Server struct {
 	cluster        *cluster.Manager
 	allocOverrides map[string]map[int]*cluster.AllocationOverride
 	addedReplicas  map[string]bool
+	lastAlloc      map[string]cluster.IndexAllocation
 }
 
 // NewServer returns a node with an empty cluster state.
@@ -63,6 +64,7 @@ func NewServer() *Server {
 func (s *Server) SetCluster(cm *cluster.Manager) {
 	if cm != nil {
 		s.cluster = cm
+		cm.SetNodeCallbacks(s.onNodeLeft, s.onNodeJoined)
 	}
 }
 

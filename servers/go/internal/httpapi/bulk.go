@@ -648,6 +648,26 @@ func (s *Server) runBulkActionInto(dst []byte, a bulkAction, rv string, requireA
 }
 
 func (s *Server) runBulkIndexInto(dst []byte, idx *model.Index, a bulkAction, id, routing, rv, urlPipeline string, access *indexAccess) ([]byte, bool) {
+	if snap := s.clusterSnapshot(); snap.MultiNode {
+		sh := idx.ShardFor(id, routing)
+		alloc := s.indexAllocation(idx)
+		primActive := false
+		if sh >= 0 && sh < len(alloc.Shards) {
+			for _, c := range alloc.Shards[sh] {
+				if c.Primary && c.State == "STARTED" {
+					primActive = true
+					break
+				}
+			}
+		}
+		if !primActive {
+			return append(dst, ojson.Marshal(bulkErrItem(a.op, idx.Name, id, &apierr.Error{
+				Type:   "unavailable_shards_exception",
+				Status: 503,
+				Reason: fmt.Sprintf("[%s][%d] primary shard is not active Timeout: [1m]", idx.Name, sh),
+			}))...), true
+		}
+	}
 	_, exists := idx.Docs[id]
 	if a.op == "create" && exists {
 		return append(dst, ojson.Marshal(bulkErrItem("create", idx.Name, id, versionConflict(idx, id,

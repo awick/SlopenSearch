@@ -80,6 +80,98 @@ func (s *Server) applyAutoExpandSetting(idx *model.Index) {
 	}
 }
 
+func (s *Server) recordAllocLocked(idx *model.Index) {
+	if s.lastAlloc == nil {
+		s.lastAlloc = map[string]cluster.IndexAllocation{}
+	}
+	s.lastAlloc[idx.Name] = s.indexAllocation(idx)
+}
+
+func (s *Server) onNodeLeft(leftNodeID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.allocOverrides == nil {
+		s.allocOverrides = map[string]map[int]*cluster.AllocationOverride{}
+	}
+	for _, idx := range s.Indices {
+		if idx.Closed {
+			continue
+		}
+		prev, ok := s.lastAlloc[idx.Name]
+		if !ok {
+			continue
+		}
+		for sh, copies := range prev.Shards {
+			leftPrimary := false
+			leftReplica := false
+			var promotePeer string
+			for _, c := range copies {
+				if c.State == "STARTED" && c.NodeID == leftNodeID {
+					if c.Primary {
+						leftPrimary = true
+					} else {
+						leftReplica = true
+					}
+				} else if c.State == "STARTED" && !c.Primary && c.NodeID != "" && c.NodeID != leftNodeID && promotePeer == "" {
+					promotePeer = c.NodeID
+				}
+			}
+			if !leftPrimary && !leftReplica {
+				continue
+			}
+			if s.allocOverrides[idx.Name] == nil {
+				s.allocOverrides[idx.Name] = map[int]*cluster.AllocationOverride{}
+			}
+			ov := s.allocOverrides[idx.Name][sh]
+			if ov == nil {
+				ov = &cluster.AllocationOverride{}
+				s.allocOverrides[idx.Name][sh] = ov
+			}
+			ov.LeftNodeID = leftNodeID
+			if leftPrimary {
+				if promotePeer != "" {
+					ov.PrimaryNode = promotePeer
+					// Remove promoted node from ReplicaNodes if present.
+					var kept []string
+					for _, rn := range ov.ReplicaNodes {
+						if rn != promotePeer && rn != leftNodeID {
+							kept = append(kept, rn)
+						}
+					}
+					ov.ReplicaNodes = kept
+					idx.BumpShardPrimaryTerm(sh)
+				} else if ov.PrimaryNode == leftNodeID {
+					ov.PrimaryNode = ""
+				}
+			}
+		}
+		s.applyAutoExpandSetting(idx)
+		s.lastAlloc[idx.Name] = s.indexAllocation(idx)
+	}
+}
+
+func (s *Server) onNodeJoined(joinedNodeID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, idx := range s.Indices {
+		if idx.Closed {
+			continue
+		}
+		if s.allocOverrides != nil {
+			for _, ov := range s.allocOverrides[idx.Name] {
+				if ov.LeftNodeID == joinedNodeID {
+					ov.LeftNodeID = ""
+				}
+			}
+		}
+		s.applyAutoExpandSetting(idx)
+		if s.lastAlloc == nil {
+			s.lastAlloc = map[string]cluster.IndexAllocation{}
+		}
+		s.lastAlloc[idx.Name] = s.indexAllocation(idx)
+	}
+}
+
 func (s *Server) indexAllocation(idx *model.Index) cluster.IndexAllocation {
 	snap := s.clusterSnapshot()
 	cfg := s.indexAllocationSettings(idx)
@@ -159,9 +251,24 @@ func (s *Server) checkWriteWaitForActiveShards(r *http.Request, idx *model.Index
 	}
 	totalCopies := len(alloc.Shards[shard])
 	activeCopies := 0
+	primaryActive := false
 	for _, c := range alloc.Shards[shard] {
 		if c.State == "STARTED" {
 			activeCopies++
+			if c.Primary {
+				primaryActive = true
+			}
+		}
+	}
+	timeout := r.URL.Query().Get("timeout")
+	if timeout == "" {
+		timeout = "1m"
+	}
+	if !primaryActive {
+		return &apierr.Error{
+			Type:   "unavailable_shards_exception",
+			Status: 503,
+			Reason: fmt.Sprintf("[%s][%d] primary shard is not active Timeout: [%s]", idx.Name, shard, timeout),
 		}
 	}
 	needed := 1
@@ -173,10 +280,6 @@ func (s *Server) checkWriteWaitForActiveShards(r *http.Request, idx *model.Index
 		needed = n
 	}
 	if activeCopies < needed {
-		timeout := r.URL.Query().Get("timeout")
-		if timeout == "" {
-			timeout = "1m"
-		}
 		return &apierr.Error{
 			Type:   "unavailable_shards_exception",
 			Status: 503,

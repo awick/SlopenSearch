@@ -721,7 +721,8 @@ func (s *Server) handleIndexDoc(w http.ResponseWriter, r *http.Request, name, id
 	idx.SetVersion(id, ver, true)
 	seq := idx.AllocSeqNo()
 	idx.SeqNos[id] = seq
-	idx.SetPrimaryTerm(id, 1)
+	pt := idx.ShardPrimaryTerm(writeShard)
+	idx.SetPrimaryTerm(id, pt)
 	idx.IndexTotal++
 	if routing != "" {
 		idx.Routing[id] = routing
@@ -746,7 +747,7 @@ func (s *Server) handleIndexDoc(w http.ResponseWriter, r *http.Request, name, id
 		resp = append(resp, ojson.KV{"forced_refresh", true})
 	}
 	resp = append(resp, ojson.KV{"_shards", s.docWriteShardsAlloc(idx, writeShard)},
-		ojson.KV{"_seq_no", seq}, ojson.KV{"_primary_term", int64(1)})
+		ojson.KV{"_seq_no", seq}, ojson.KV{"_primary_term", pt})
 	if routing != "" {
 		resp = append(resp, ojson.KV{"_routing", routing})
 	}
@@ -807,6 +808,27 @@ func (s *Server) handleGetDoc(w http.ResponseWriter, r *http.Request, name, id s
 	if idx.RoutingRequired() && routing == "" {
 		writeError(w, routingMissing(idx, id))
 		return
+	}
+	if snap := s.clusterSnapshot(); snap.MultiNode {
+		sh := idx.ShardFor(id, routing)
+		alloc := s.indexAllocation(idx)
+		hasActive := false
+		if sh >= 0 && sh < len(alloc.Shards) {
+			for _, c := range alloc.Shards[sh] {
+				if c.State == "STARTED" {
+					hasActive = true
+					break
+				}
+			}
+		}
+		if !hasActive {
+			writeError(w, &apierr.Error{
+				Type:   "no_shard_available_action_exception",
+				Status: 503,
+				Reason: fmt.Sprintf("No shard available for [get [%s][%s]: routing [%s]]", idx.Name, id, routing),
+			})
+			return
+		}
 	}
 	doc, ok := idx.DocSource(id)
 	if !ok || !idx.RoutingMatches(id, routing) {
@@ -909,6 +931,27 @@ func (s *Server) handleGetSource(w http.ResponseWriter, r *http.Request, name, i
 		writeError(w, routingMissing(idx, id))
 		return
 	}
+	if snap := s.clusterSnapshot(); snap.MultiNode {
+		sh := idx.ShardFor(id, routing)
+		alloc := s.indexAllocation(idx)
+		hasActive := false
+		if sh >= 0 && sh < len(alloc.Shards) {
+			for _, c := range alloc.Shards[sh] {
+				if c.State == "STARTED" {
+					hasActive = true
+					break
+				}
+			}
+		}
+		if !hasActive {
+			writeError(w, &apierr.Error{
+				Type:   "no_shard_available_action_exception",
+				Status: 503,
+				Reason: fmt.Sprintf("No shard available for [get [%s][%s]: routing [%s]]", idx.Name, id, routing),
+			})
+			return
+		}
+	}
 	doc, ok := idx.DocSource(id)
 	if !ok || !idx.RoutingMatches(id, routing) {
 		writeError(w, &apierr.Error{Type: "resource_not_found_exception", Status: 404,
@@ -992,15 +1035,17 @@ func (s *Server) handleDeleteDoc(w http.ResponseWriter, r *http.Request, name, i
 			defer idx.Refresh()
 		}
 	}
+	delShard := idx.ShardFor(id, requestRouting(r))
+	delTerm := idx.ShardPrimaryTerm(delShard)
 	seq := idx.AllocSeqNo()
 	idx.SeqNos[id] = seq
-	idx.SetPrimaryTerm(id, 1)
+	idx.SetPrimaryTerm(id, delTerm)
 	if !exists {
 		idx.SetVersion(id, ver, false)
 		resp := ojson.Object{
 			{"_index", idx.Name}, {"_id", id}, {"_version", ver}, {"result", "not_found"},
-			{"_shards", s.docWriteShards(idx)},
-			{"_seq_no", seq}, {"_primary_term", int64(1)},
+			{"_shards", s.docWriteShardsAlloc(idx, delShard)},
+			{"_seq_no", seq}, {"_primary_term", delTerm},
 		}
 		writeJSON(w, 404, resp)
 		return
@@ -1018,7 +1063,7 @@ func (s *Server) handleDeleteDoc(w http.ResponseWriter, r *http.Request, name, i
 	if rv == "true" {
 		resp = append(resp, ojson.KV{"forced_refresh", true})
 	}
-	resp = append(resp, ojson.KV{"_shards", s.docWriteShards(idx)},
-		ojson.KV{"_seq_no", seq}, ojson.KV{"_primary_term", int64(1)})
+	resp = append(resp, ojson.KV{"_shards", s.docWriteShardsAlloc(idx, delShard)},
+		ojson.KV{"_seq_no", seq}, ojson.KV{"_primary_term", delTerm})
 	writeJSON(w, 200, resp)
 }

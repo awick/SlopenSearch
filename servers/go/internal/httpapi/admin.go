@@ -12,6 +12,7 @@ import (
 
 	"slopensearch/internal/analysis"
 	"slopensearch/internal/apierr"
+	"slopensearch/internal/cluster"
 	"slopensearch/internal/jsonv"
 	"slopensearch/internal/mapping"
 	"slopensearch/internal/model"
@@ -646,6 +647,7 @@ func (s *Server) createIndex(w http.ResponseWriter, r *http.Request, name string
 		return
 	}
 	s.applyAutoExpandSetting(idx)
+	s.recordAllocLocked(idx)
 	writeJSON(w, 200, map[string]any{
 		"acknowledged":        true,
 		"shards_acknowledged": s.createShardsAcknowledged(r, idx),
@@ -1274,6 +1276,31 @@ func (s *Server) putSettingsAPI(w http.ResponseWriter, r *http.Request, spec str
 			}
 		}
 		oldReplicas := idx.NumReplicas()
+		// Preserve currently started primaries across dynamic settings updates
+		// (e.g. widening require._name and adding replicas) so primaries don't jump.
+		if !idx.Closed && s.clusterSnapshot().MultiNode {
+			curAlloc := s.indexAllocation(idx)
+			for sh, copies := range curAlloc.Shards {
+				for _, c := range copies {
+					if c.Primary && c.State == "STARTED" && c.NodeID != "" {
+						if s.allocOverrides == nil {
+							s.allocOverrides = map[string]map[int]*cluster.AllocationOverride{}
+						}
+						if s.allocOverrides[idx.Name] == nil {
+							s.allocOverrides[idx.Name] = map[int]*cluster.AllocationOverride{}
+						}
+						ov := s.allocOverrides[idx.Name][sh]
+						if ov == nil {
+							ov = &cluster.AllocationOverride{}
+							s.allocOverrides[idx.Name][sh] = ov
+						}
+						if ov.PrimaryNode == "" {
+							ov.PrimaryNode = c.NodeID
+						}
+					}
+				}
+			}
+		}
 		for k, v := range updates {
 			if preserve && settingPresent(idx, k) {
 				continue
@@ -1300,6 +1327,7 @@ func (s *Server) putSettingsAPI(w http.ResponseWriter, r *http.Request, spec str
 		} else if idx.NumReplicas() < oldReplicas && s.addedReplicas != nil {
 			delete(s.addedReplicas, idx.Name)
 		}
+		s.recordAllocLocked(idx)
 	}
 	s.bumpState()
 	writeJSON(w, 200, map[string]any{"acknowledged": true})

@@ -108,6 +108,95 @@ pub(crate) fn apply_auto_expand_setting(idx: &mut Index) {
     }
 }
 
+pub(crate) fn record_alloc(store: &mut Store, name: &str) {
+    if let Some(idx) = store.indices.get(name) {
+        if !idx.closed {
+            let alloc = index_allocation(store, idx);
+            store.last_alloc.insert(name.to_string(), alloc);
+        }
+    }
+}
+
+pub(crate) fn on_node_left(store: &mut Store, left_node_id: &str) {
+    let names: Vec<String> = store
+        .indices
+        .values()
+        .filter(|idx| !idx.closed)
+        .map(|idx| idx.name.clone())
+        .collect();
+    for name in names {
+        if let Some(prev) = store.last_alloc.get(&name).cloned() {
+            for (sh, copies) in prev.shards.iter().enumerate() {
+                let mut left_primary = false;
+                let mut left_replica = false;
+                let mut promote_peer: Option<String> = None;
+                for c in copies {
+                    if c.state == "STARTED" && c.node_id == left_node_id {
+                        if c.primary {
+                            left_primary = true;
+                        } else {
+                            left_replica = true;
+                        }
+                    } else if c.state == "STARTED"
+                        && !c.primary
+                        && !c.node_id.is_empty()
+                        && c.node_id != left_node_id
+                        && promote_peer.is_none()
+                    {
+                        promote_peer = Some(c.node_id.clone());
+                    }
+                }
+                if !left_primary && !left_replica {
+                    continue;
+                }
+                let ov = store
+                    .alloc_overrides
+                    .entry(name.clone())
+                    .or_default()
+                    .entry(sh)
+                    .or_default();
+                ov.left_node_id = left_node_id.to_string();
+                if left_primary {
+                    if let Some(peer_id) = promote_peer {
+                        ov.primary_node = peer_id.clone();
+                        ov.replica_nodes
+                            .retain(|rn| rn != &peer_id && rn != left_node_id);
+                        store.bump_shard_primary_term(&name, sh);
+                    } else if ov.primary_node == left_node_id {
+                        ov.primary_node.clear();
+                    }
+                }
+            }
+        }
+        if let Some(idx) = store.indices.get_mut(&name) {
+            apply_auto_expand_setting(idx);
+        }
+        record_alloc(store, &name);
+    }
+}
+
+pub(crate) fn on_node_joined(store: &mut Store, joined_node_id: &str) {
+    let names: Vec<String> = store
+        .indices
+        .values()
+        .filter(|idx| !idx.closed)
+        .map(|idx| idx.name.clone())
+        .collect();
+    for name in names {
+        if let Some(m) = store.alloc_overrides.get_mut(&name) {
+            for ov in m.values_mut() {
+                if ov.left_node_id == joined_node_id {
+                    ov.left_node_id.clear();
+                }
+            }
+        }
+        if let Some(idx) = store.indices.get_mut(&name) {
+            apply_auto_expand_setting(idx);
+        }
+        record_alloc(store, &name);
+    }
+}
+
 pub(crate) fn index_allocation(store: &Store, idx: &Index) -> IndexAllocation {
     let snap = crate::cluster::snapshot();
     let cfg = index_allocation_settings(store, idx);
@@ -156,10 +245,30 @@ pub(crate) fn check_write_wait_for_active_shards(
     let alloc = index_allocation(store, idx);
     let sh = if shard < alloc.shards.len() { shard } else { 0 };
     let total_copies = alloc.shards[sh].len();
-    let active_copies = alloc.shards[sh]
-        .iter()
-        .filter(|c| c.state == "STARTED")
-        .count();
+    let mut active_copies = 0usize;
+    let mut primary_active = false;
+    for c in &alloc.shards[sh] {
+        if c.state == "STARTED" {
+            active_copies += 1;
+            if c.primary {
+                primary_active = true;
+            }
+        }
+    }
+    let timeout = req
+        .param("timeout")
+        .filter(|s| !s.is_empty())
+        .unwrap_or("1m");
+    if !primary_active {
+        return Err(ApiError::new(
+            "unavailable_shards_exception",
+            &format!(
+                "[{}][{}] primary shard is not active Timeout: [{}]",
+                idx.name, sh, timeout
+            ),
+            503,
+        ));
+    }
 
     let (needed, label) = if spec.eq_ignore_ascii_case("all") {
         (total_copies, "ALL".to_string())
@@ -170,10 +279,6 @@ pub(crate) fn check_write_wait_for_active_shards(
     };
 
     if active_copies < needed {
-        let timeout = req
-            .param("timeout")
-            .filter(|s| !s.is_empty())
-            .unwrap_or("1m");
         return Err(ApiError::new(
             "unavailable_shards_exception",
             &format!(
@@ -489,6 +594,10 @@ pub(crate) fn handle_reroute(store: &mut Store, req: &Req) -> Response {
     }
 
     if !dry_run {
+        let all_names: Vec<String> = store.indices.keys().cloned().collect();
+        for n in all_names {
+            record_alloc(store, &n);
+        }
         store.bump_state();
     }
 

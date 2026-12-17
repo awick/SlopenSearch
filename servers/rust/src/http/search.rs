@@ -279,6 +279,86 @@ pub fn run_search(
             }
         }
     }
+    let mut missing_shard_count = 0i64;
+    let active_names_owned: Vec<String>;
+    let names: &[String] = if snap.multi_node {
+        let mut missing_labels: Vec<String> = Vec::new();
+        let mut active_count = 0i64;
+        let mut active_indices: Vec<String> = Vec::new();
+        for n in names {
+            let idx = &store.indices[n];
+            let alloc = crate::http::allocation_api::index_allocation(store, idx);
+            let mut idx_active = 0i64;
+            for sh in 0..idx.num_shards().max(0) as usize {
+                if let Some(ps) = pref_shard {
+                    if ps != sh as i64 {
+                        continue;
+                    }
+                }
+                let has_started = alloc.shards[sh].iter().any(|c| c.state == "STARTED");
+                if has_started {
+                    active_count += 1;
+                    idx_active += 1;
+                } else {
+                    missing_labels.push(format!("[{}][{}]", idx.name, sh));
+                }
+            }
+            if idx_active > 0 {
+                active_indices.push(n.clone());
+            }
+        }
+        missing_shard_count = missing_labels.len() as i64;
+        if missing_shard_count > 0 {
+            let allow_partial = !req
+                .param("allow_partial_search_results")
+                .map(|v| v.eq_ignore_ascii_case("false"))
+                .unwrap_or(false);
+            if !allow_partial {
+                let reason = format!(
+                    "Search rejected due to missing shards [{}]. Consider using `allow_partial_search_results` setting to bypass this error.",
+                    missing_labels.join(", ")
+                );
+                let mut err = ApiError::new("search_phase_execution_exception", "all shards failed", 503);
+                err.raw = Some(Box::new(json!({
+                    "error": {
+                        "root_cause": [],
+                        "type": "search_phase_execution_exception",
+                        "reason": "all shards failed",
+                        "phase": "query",
+                        "grouped": true,
+                        "failed_shards": [],
+                        "caused_by": {
+                            "type": "search_exception",
+                            "reason": reason,
+                        },
+                    },
+                    "status": 503,
+                })));
+                return Err(err);
+            }
+            if active_count == 0 {
+                let mut err = ApiError::new("search_phase_execution_exception", "all shards failed", 503);
+                err.raw = Some(Box::new(json!({
+                    "error": {
+                        "root_cause": [],
+                        "type": "search_phase_execution_exception",
+                        "reason": "all shards failed",
+                        "phase": "query",
+                        "grouped": true,
+                        "failed_shards": [],
+                    },
+                    "status": 503,
+                })));
+                return Err(err);
+            }
+            active_names_owned = active_indices;
+            &active_names_owned
+        } else {
+            names
+        }
+    } else {
+        names
+    };
     let terminate_after: Option<i64> = bodym
         .get("terminate_after")
         .and_then(to_f64)
@@ -1530,7 +1610,7 @@ pub fn run_search(
     if failed_sort.is_empty() {
         resp.insert(
             "_shards".to_string(),
-            json!({"total": shards, "successful": shards, "skipped": 0, "failed": 0}),
+            json!({"total": shards + missing_shard_count, "successful": shards, "skipped": 0, "failed": 0}),
         );
     } else {
         let failures: Vec<Value> = failed_sort
