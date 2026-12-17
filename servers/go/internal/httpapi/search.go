@@ -1123,6 +1123,17 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 					})
 					continue
 				}
+				if topScores != nil {
+					if ds, isDS := search.PrepareDirectScore(idx, q); isDS {
+						if dsHits, dsTotal, ok := ds.EvalTopScores(idx, from+size, allLive, hasPending, hasMinScore, minScore); ok {
+							matched = dsHits
+							total = dsTotal
+							directTotal = true
+							topScores = nil
+							continue
+						}
+					}
+				}
 			}
 			var evalTop func(*search.QueryCtx) (bool, float64, *apierr.Error)
 			if !simpleMatchAll {
