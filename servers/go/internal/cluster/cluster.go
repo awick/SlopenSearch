@@ -317,6 +317,9 @@ type Manager struct {
 	syncingOpLog     bool
 	onNodeLeft       func(string)
 	onNodeJoined     func(string)
+	decomAttr        string
+	decomValue       string
+	detached         bool
 }
 
 func randomNodeID() string {
@@ -544,6 +547,11 @@ type helloResp struct {
 
 func (m *Manager) handleHello(w http.ResponseWriter, r *http.Request) {
 	m.mu.Lock()
+	if m.detached {
+		m.mu.Unlock()
+		http.Error(w, "decommissioned", http.StatusServiceUnavailable)
+		return
+	}
 	resp := helloResp{
 		Node:        m.local,
 		ClusterUUID: m.clusterUUID,
@@ -623,7 +631,7 @@ func (m *Manager) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m.mu.Lock()
-	if req.ClusterName != m.cfg.ClusterName || req.Term < m.term {
+	if m.detached || req.ClusterName != m.cfg.ClusterName || req.Term < m.term {
 		term := m.term
 		local := m.local
 		m.mu.Unlock()
@@ -747,6 +755,13 @@ func (m *Manager) loop(ctx context.Context) {
 }
 
 func (m *Manager) discoverPeers() {
+	m.mu.Lock()
+	detached := m.detached
+	decomAttr, decomVal := m.decomAttr, m.decomValue
+	m.mu.Unlock()
+	if detached {
+		return
+	}
 	for _, addr := range m.cfg.SeedHosts {
 		if addr == m.cfg.TransportAddr {
 			continue
@@ -756,6 +771,9 @@ func (m *Manager) discoverPeers() {
 			continue
 		}
 		if resp.Node.ClusterName != m.cfg.ClusterName || resp.Node.ID == "" {
+			continue
+		}
+		if decomAttr != "" && resp.Node.Attrs[decomAttr] == decomVal {
 			continue
 		}
 		m.mu.Lock()
@@ -894,11 +912,76 @@ func (m *Manager) ClearVotingExclusions(waitForRemoval bool) bool {
 	return true
 }
 
+// SetDecommissionedZone marks a zone as decommissioned. Nodes in that zone
+// detach from the cluster; nodes in remaining zones remove them from peers
+// and voting config.
+func (m *Manager) SetDecommissionedZone(attr, val string) {
+	m.mu.Lock()
+	m.decomAttr = attr
+	m.decomValue = val
+	if m.local.Attrs[attr] == val {
+		m.detached = true
+		m.managerID = ""
+		m.hasQuorum = false
+		m.peers = map[string]NodeInfo{m.local.ID: m.local}
+		m.peerSeen = map[string]time.Time{m.local.ID: time.Now()}
+		m.mu.Unlock()
+		return
+	}
+	var leftIDs []string
+	for id, p := range m.peers {
+		if id != m.local.ID && p.Attrs[attr] == val {
+			delete(m.peers, id)
+			delete(m.peerSeen, id)
+			leftIDs = append(leftIDs, id)
+		}
+	}
+	m.recomputeVotingConfigLocked()
+	if m.managerID != "" {
+		if _, ok := m.peers[m.managerID]; !ok {
+			m.term++
+			if len(m.committedConfig) > 0 {
+				m.managerID = m.committedConfig[0]
+				m.hasQuorum = true
+				m.lastLeaderPing = time.Now()
+			} else {
+				m.managerID = ""
+			}
+		}
+	}
+	_ = m.saveMetaLocked()
+	onLeft := m.onNodeLeft
+	m.mu.Unlock()
+
+	if onLeft != nil {
+		for _, id := range leftIDs {
+			onLeft(id)
+		}
+	}
+}
+
+// ClearDecommissionedZone lifts the active zone decommission.
+func (m *Manager) ClearDecommissionedZone() {
+	m.mu.Lock()
+	m.decomAttr = ""
+	m.decomValue = ""
+	m.detached = false
+	m.mu.Unlock()
+}
+
 func (m *Manager) step() {
 	m.discoverPeers()
 
 	m.mu.Lock()
+	if m.detached {
+		m.mu.Unlock()
+		return
+	}
 	isManager := m.managerID == m.local.ID
+	if !isManager && m.managerID != "" && time.Since(m.lastLeaderPing) > 1500*time.Millisecond {
+		m.managerID = ""
+		m.hasQuorum = false
+	}
 	isEligible := m.local.HasRole("cluster_manager") && !m.isLocalExcludedLocked()
 	timedOut := time.Since(m.lastLeaderPing) > m.electionTimeout
 	m.mu.Unlock()
@@ -914,6 +997,8 @@ func (m *Manager) step() {
 
 func (m *Manager) runElection() {
 	m.mu.Lock()
+	m.managerID = ""
+	m.hasQuorum = false
 	m.term++
 	term := m.term
 	m.votedFor = m.local.ID
@@ -1226,7 +1311,7 @@ func (m *Manager) coordinateAsManager(f forwardedReq) forwardedResp {
 		return forwardedResp{
 			Status:      503,
 			ContentType: "application/json; charset=UTF-8",
-			Body:        []byte(`{"error":{"root_cause":[{"type":"master_not_discovered_exception","reason":"no cluster manager quorum"}],"type":"master_not_discovered_exception","reason":"no cluster manager quorum"},"status":503}`),
+			Body:        []byte(`{"error":{"root_cause":[{"type":"cluster_manager_not_discovered_exception","reason":null}],"type":"cluster_manager_not_discovered_exception","reason":null},"status":503}`),
 		}
 	}
 	if snap.ManagerID != snap.Local.ID {
@@ -1240,7 +1325,7 @@ func (m *Manager) coordinateAsManager(f forwardedReq) forwardedResp {
 		return forwardedResp{
 			Status:      503,
 			ContentType: "application/json; charset=UTF-8",
-			Body:        []byte(`{"error":{"root_cause":[{"type":"master_not_discovered_exception","reason":"cluster manager unreachable"}],"type":"master_not_discovered_exception","reason":"cluster manager unreachable"},"status":503}`),
+			Body:        []byte(`{"error":{"root_cause":[{"type":"cluster_manager_not_discovered_exception","reason":null}],"type":"cluster_manager_not_discovered_exception","reason":null},"status":503}`),
 		}
 	}
 	resp := m.execLocal(f)

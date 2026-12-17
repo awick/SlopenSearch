@@ -252,18 +252,55 @@ pub fn handle_stats_api(store: &mut Store, req: &Req, spec: &str, metrics: &str)
         entry.insert("primaries".to_string(), prim.clone());
         entry.insert("total".to_string(), total.clone());
         if level == "shards" {
-            let mut shard = Map::new();
-            shard.insert(
-                "routing".to_string(),
-                json!({"state": "STARTED", "primary": true, "node": NODE_ID, "relocating_node": null}),
-            );
-            if let Some(p) = prim.as_object() {
-                for (k, v) in p {
-                    shard.insert(k.clone(), v.clone());
+            let snap = crate::cluster::snapshot();
+            if snap.multi_node {
+                let alloc = crate::http::allocation_api::index_allocation(store, idx);
+                let per_shard = idx.docs_per_shard();
+                let mut shards_map = Map::new();
+                let max_seq = idx.seq_nos.values().copied().max().unwrap_or(-1);
+                for (sh_idx, copies) in alloc.shards.iter().enumerate() {
+                    let mut arr = Vec::new();
+                    for c in copies {
+                        if c.state != "STARTED" {
+                            continue;
+                        }
+                        let mut shard = Map::new();
+                        shard.insert(
+                            "routing".to_string(),
+                            json!({"state": c.state, "primary": c.primary, "node": c.node_id, "relocating_node": null}),
+                        );
+                        if let Some(p) = prim.as_object() {
+                            for (k, v) in p {
+                                shard.insert(k.clone(), v.clone());
+                            }
+                        }
+                        shard.insert(
+                            "docs".to_string(),
+                            json!({"count": per_shard.get(sh_idx).copied().unwrap_or(0), "deleted": 0}),
+                        );
+                        shard.insert(
+                            "seq_no".to_string(),
+                            json!({"max_seq_no": max_seq, "local_checkpoint": max_seq, "global_checkpoint": max_seq}),
+                        );
+                        arr.push(Value::Object(shard));
+                    }
+                    shards_map.insert(sh_idx.to_string(), Value::Array(arr));
                 }
+                entry.insert("shards".to_string(), Value::Object(shards_map));
+            } else {
+                let mut shard = Map::new();
+                shard.insert(
+                    "routing".to_string(),
+                    json!({"state": "STARTED", "primary": true, "node": NODE_ID, "relocating_node": null}),
+                );
+                if let Some(p) = prim.as_object() {
+                    for (k, v) in p {
+                        shard.insert(k.clone(), v.clone());
+                    }
+                }
+                let shard_arr = json!([Value::Object(shard)]);
+                entry.insert("shards".to_string(), json!({"0": shard_arr}));
             }
-            let shard_arr = json!([Value::Object(shard)]);
-            entry.insert("shards".to_string(), json!({"0": shard_arr}));
         }
         indices_out.insert(idx.name.clone(), Value::Object(entry));
         if let Some(p) = prim.as_object() {

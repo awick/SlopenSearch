@@ -212,6 +212,10 @@ pub struct Store {
     pub weighted_version: i64,
     pub weighted_attr: String,
     pub weighted_weights: HashMap<String, f64>,
+    pub decom_attr: String,
+    pub decom_value: String,
+    pub decom_status: String,
+    pub decom_req_id: String,
 }
 
 impl Store {
@@ -242,6 +246,10 @@ impl Store {
             weighted_version: -1,
             weighted_attr: String::new(),
             weighted_weights: HashMap::new(),
+            decom_attr: String::new(),
+            decom_value: String::new(),
+            decom_status: String::new(),
+            decom_req_id: String::new(),
         }
     }
 

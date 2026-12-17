@@ -482,28 +482,52 @@ pub fn handle_health(store: &mut Store, req: &Req, index_spec: &str) -> Response
         }
     }
     let mut snap = crate::cluster::snapshot();
+    let is_local = req.bool_param("local");
     if snap.multi_node {
         let need_nodes = req.param("wait_for_nodes").unwrap_or("");
-        if snap.manager_id.is_empty()
+        if (!is_local && snap.manager_id.is_empty())
             || (!need_nodes.is_empty() && !wait_for_nodes_satisfied(need_nodes, snap.nodes.len() as i64))
         {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let wait_dur = req
+                .param("timeout")
+                .and_then(|t| {
+                    let t = t.trim();
+                    if let Some(n) = t.strip_suffix("ms") {
+                        n.parse::<u64>().ok().map(std::time::Duration::from_millis)
+                    } else if let Some(n) = t.strip_suffix('s') {
+                        n.parse::<u64>().ok().map(std::time::Duration::from_secs)
+                    } else {
+                        None
+                    }
+                })
+                .map(|d| d.min(std::time::Duration::from_secs(5)))
+                .unwrap_or_else(|| std::time::Duration::from_secs(5));
+            let deadline = std::time::Instant::now() + wait_dur;
             while std::time::Instant::now() < deadline {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 snap = crate::cluster::snapshot();
-                if !snap.manager_id.is_empty()
+                if (is_local || !snap.manager_id.is_empty())
                     && (need_nodes.is_empty() || wait_for_nodes_satisfied(need_nodes, snap.nodes.len() as i64))
                 {
                     break;
                 }
             }
         }
-        if snap.manager_id.is_empty() {
-            return err_response(ApiError::new(
-                "master_not_discovered_exception",
-                "ClusterBlockException[blocked by: [SERVICE_UNAVAILABLE/1/state not recovered / initialized];]",
+        if !is_local && snap.manager_id.is_empty() {
+            return json_response(
                 503,
-            ));
+                json!({
+                    "error": {
+                        "root_cause": [{"type": "cluster_manager_not_discovered_exception", "reason": Value::Null}],
+                        "type": "cluster_manager_not_discovered_exception",
+                        "reason": Value::Null,
+                    },
+                    "status": 503,
+                }),
+            );
+        }
+        if is_local && snap.manager_id.is_empty() {
+            status = "red".to_string();
         }
     }
     if !missing {
@@ -751,6 +775,16 @@ fn build_state_metadata(store: &Store, indices: &[&Index]) -> Value {
             json!({
                 "awareness": { store.weighted_attr.clone(): Value::Object(wmap) },
                 "_version": store.weighted_version,
+            }),
+        );
+    }
+    if !store.decom_attr.is_empty() && !store.decom_value.is_empty() && !store.decom_status.is_empty() {
+        meta.insert(
+            "decommissionedAttribute".into(),
+            json!({
+                "awareness": { store.decom_attr.clone(): store.decom_value.clone() },
+                "status": store.decom_status.to_lowercase(),
+                "requestID": store.decom_req_id.clone(),
             }),
         );
     }

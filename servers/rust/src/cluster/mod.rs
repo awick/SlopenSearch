@@ -312,6 +312,9 @@ struct Inner {
     op_seq: i64,
     op_log: Vec<ReplicatedOp>,
     syncing_op_log: bool,
+    decom_attr: String,
+    decom_value: String,
+    detached: bool,
 }
 
 pub struct ClusterManager {
@@ -401,6 +404,9 @@ pub fn init(cfg: Config) -> Arc<ClusterManager> {
             op_seq: meta.op_seq,
             op_log: Vec::new(),
             syncing_op_log: false,
+            decom_attr: String::new(),
+            decom_value: String::new(),
+            detached: false,
         }),
     });
     if multi {
@@ -574,6 +580,13 @@ impl ClusterManager {
     }
 
     fn discover_peers(&self) {
+        let (detached, decom_attr, decom_val) = {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            (g.detached, g.decom_attr.clone(), g.decom_value.clone())
+        };
+        if detached {
+            return;
+        }
         for addr in &self.cfg.seed_hosts {
             if addr == &self.cfg.transport_addr {
                 continue;
@@ -582,6 +595,11 @@ impl ClusterManager {
                 continue;
             };
             if resp.node.cluster_name != self.cfg.cluster_name || resp.node.id.is_empty() {
+                continue;
+            }
+            if !decom_attr.is_empty()
+                && resp.node.attrs.get(&decom_attr).map(|s| s.as_str()) == Some(decom_val.as_str())
+            {
                 continue;
             }
             let (existed, nid) = {
@@ -706,17 +724,79 @@ impl ClusterManager {
         true
     }
 
+    pub fn set_decommissioned_zone(&self, attr: &str, val: &str) -> Vec<String> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.decom_attr = attr.to_string();
+        g.decom_value = val.to_string();
+        if g.local.attrs.get(attr).map(|s| s.as_str()) == Some(val) {
+            g.detached = true;
+            g.manager_id.clear();
+            g.has_quorum = false;
+            let local = g.local.clone();
+            g.peers.clear();
+            g.peer_seen.clear();
+            g.peers.insert(local.id.clone(), local.clone());
+            g.peer_seen.insert(local.id, Instant::now());
+            return Vec::new();
+        }
+        let local_id = g.local.id.clone();
+        let left_ids: Vec<String> = g
+            .peers
+            .iter()
+            .filter(|(id, p)| {
+                *id != &local_id && p.attrs.get(attr).map(|s| s.as_str()) == Some(val)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &left_ids {
+            g.peers.remove(id);
+            g.peer_seen.remove(id);
+        }
+        recompute_voting_config_locked(&mut g);
+        if !g.manager_id.is_empty() && !g.peers.contains_key(&g.manager_id) {
+            g.term += 1;
+            if let Some(first) = g.committed_config.first().cloned() {
+                g.manager_id = first;
+                g.has_quorum = true;
+                g.last_leader_ping = Instant::now();
+            } else {
+                g.manager_id.clear();
+            }
+        }
+        self.save_meta_locked(&g);
+        left_ids
+    }
+
+    pub fn clear_decommissioned_zone(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.decom_attr.clear();
+        g.decom_value.clear();
+        g.detached = false;
+    }
+
     fn step(&self) {
         self.discover_peers();
-        let (is_manager, is_eligible, timed_out) = {
-            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (detached, is_manager, is_eligible, timed_out) = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.detached {
+                return;
+            }
+            let is_mgr = g.manager_id == g.local.id;
+            if !is_mgr && !g.manager_id.is_empty() && g.last_leader_ping.elapsed() > Duration::from_millis(1500) {
+                g.manager_id.clear();
+                g.has_quorum = false;
+            }
             let local_excluded = g.voting_exclusions.iter().any(|e| e.node_id == g.local.id);
             (
-                g.manager_id == g.local.id,
+                g.detached,
+                is_mgr,
                 g.local.has_role("cluster_manager") && !local_excluded,
                 g.last_leader_ping.elapsed() > g.election_timeout,
             )
         };
+        if detached {
+            return;
+        }
         if is_manager {
             self.send_heartbeats();
             return;
@@ -729,6 +809,8 @@ impl ClusterManager {
     fn run_election(&self) {
         let (term, req_bytes, targets, needed) = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.manager_id.clear();
+            g.has_quorum = false;
             g.term += 1;
             let term = g.term;
             g.voted_for = g.local.id.clone();
@@ -948,6 +1030,9 @@ async fn handle_hello(State(mgr): State<Arc<ClusterManager>>, headers: HeaderMap
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let g = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if g.detached {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     Json(HelloResp {
         node: g.local.clone(),
         cluster_uuid: g.cluster_uuid.clone(),
@@ -997,7 +1082,7 @@ async fn handle_heartbeat(
     }
     let (resp, left_ids, joined_ids, sync_leader) = {
         let mut g = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if req.cluster_name != mgr.cfg.cluster_name || req.term < g.term {
+        if g.detached || req.cluster_name != mgr.cfg.cluster_name || req.term < g.term {
             return Json(HeartbeatResp { ok: false, term: g.term, node: g.local.clone() }).into_response();
         }
         let changed = req.term != g.term
@@ -1178,7 +1263,7 @@ impl ClusterManager {
             return ForwardedResp {
                 status: 503,
                 content_type: "application/json; charset=UTF-8".into(),
-                body: br#"{"error":{"root_cause":[{"type":"master_not_discovered_exception","reason":"no cluster manager quorum"}],"type":"master_not_discovered_exception","reason":"no cluster manager quorum"},"status":503}"#.to_vec(),
+                body: br#"{"error":{"root_cause":[{"type":"cluster_manager_not_discovered_exception","reason":null}],"type":"cluster_manager_not_discovered_exception","reason":null},"status":503}"#.to_vec(),
             };
         }
         if snap.manager_id != snap.local.id {
@@ -1201,7 +1286,7 @@ impl ClusterManager {
             return ForwardedResp {
                 status: 503,
                 content_type: "application/json; charset=UTF-8".into(),
-                body: br#"{"error":{"root_cause":[{"type":"master_not_discovered_exception","reason":"cluster manager unreachable"}],"type":"master_not_discovered_exception","reason":"cluster manager unreachable"},"status":503}"#.to_vec(),
+                body: br#"{"error":{"root_cause":[{"type":"cluster_manager_not_discovered_exception","reason":null}],"type":"cluster_manager_not_discovered_exception","reason":null},"status":503}"#.to_vec(),
             };
         }
         let mut f = f;

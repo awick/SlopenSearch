@@ -3330,14 +3330,22 @@ pub fn handle_bulk(store: &mut Store, req: &Req, name: &str) -> Response {
         let status = if exists { 200 } else { 201 };
         let result = if exists { "updated" } else { "created" };
         let mut item = Map::with_capacity(if refresh { 9 } else { 8 });
-        item.insert("_index".to_string(), json!(idx.name));
+        let idx_name_str = idx.name.clone();
+        let sh_u = idx.shard_for(&doc_id, "").max(0) as usize;
+        let _shards = idx.num_shards();
+        let bulk_shards = {
+            let idx_ref = &store.indices[&idx_name_str];
+            crate::http::allocation_api::doc_write_shards_alloc(store, idx_ref, sh_u)
+        };
+        let pt = store.shard_primary_term(&idx_name_str, sh_u);
+        store.set_doc_primary_term(&idx_name_str, &doc_id, pt);
+        item.insert("_index".to_string(), json!(idx_name_str));
         item.insert("_id".to_string(), Value::String(doc_id));
         item.insert("_version".to_string(), json!(planned));
         item.insert("result".to_string(), json!(result));
-        let shards = idx.num_shards();
-        item.insert("_shards".to_string(), crate::http::cluster::doc_write_shards(idx));
+        item.insert("_shards".to_string(), bulk_shards);
         item.insert("_seq_no".to_string(), json!(seq));
-        item.insert("_primary_term".to_string(), json!(1));
+        item.insert("_primary_term".to_string(), json!(pt));
         if refresh {
             item.insert("forced_refresh".to_string(), json!(true));
         }
@@ -3386,6 +3394,7 @@ pub(crate) fn try_fast_bulk(
     path_index: &str,
 ) -> Option<Response> {
     if (req.method != "POST" && req.method != "PUT")
+        || crate::cluster::snapshot().multi_node
         || req.index_access.is_some()
         || req.param("pipeline").is_some_and(|p| !p.is_empty())
         || req.bool_param("require_alias")

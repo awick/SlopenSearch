@@ -287,6 +287,17 @@ func (s *Server) handleWeightedRoutingPut(w http.ResponseWriter, r *http.Request
 		}
 	}
 
+	if s.decomAttr == attr && s.decomValue != "" {
+		if wv, ok := parsed[s.decomValue]; !ok || wv != 0.0 {
+			writeError(w, &apierr.Error{
+				Type:   "unsupported_weighted_routing_state_exception",
+				Status: 409,
+				Reason: fmt.Sprintf("weight for [%s] must be set to [0.0] as it is under decommission action", s.decomValue),
+			})
+			return
+		}
+	}
+
 	s.weightedInit = true
 	s.weightedVersion = expectedVer + 1
 	s.weightedAttr = attr

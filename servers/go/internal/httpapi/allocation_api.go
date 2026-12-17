@@ -195,7 +195,6 @@ func (s *Server) onNodeLeft(leftNodeID string) {
 			}
 		}
 		s.applyAutoExpandSetting(idx)
-		s.lastAlloc[idx.Name] = s.indexAllocation(idx)
 	}
 }
 

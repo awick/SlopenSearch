@@ -772,15 +772,24 @@ func (s *Server) runBulkIndexInto(dst []byte, idx *model.Index, a bulkAction, id
 		status = 200
 	}
 	shTotal, shSucc := 1, 1
+	pt := int64(1)
 	if snap := s.clusterSnapshot(); snap.MultiNode {
-		dn := snap.DataNodeCount()
-		if dn < 1 {
-			dn = 1
+		sh := idx.ShardFor(id, routing)
+		pt = idx.ShardPrimaryTerm(sh)
+		idx.SetPrimaryTerm(id, pt)
+		alloc := s.indexAllocation(idx)
+		if sh >= 0 && sh < len(alloc.Shards) {
+			shTotal = 0
+			shSucc = 0
+			for _, c := range alloc.Shards[sh] {
+				shTotal++
+				if c.State == "STARTED" {
+					shSucc++
+				}
+			}
 		}
-		shTotal = 1 + idx.NumReplicas()
-		shSucc = min(shTotal, dn)
 	}
-	return appendBulkOKItem(dst, a.op, idx.Name, id, ver, seq, 1, result, status, rv == "true", shTotal, shSucc), false
+	return appendBulkOKItem(dst, a.op, idx.Name, id, ver, seq, pt, result, status, rv == "true", shTotal, shSucc), false
 }
 
 func (s *Server) runBulkAction(a bulkAction, rv string, requireAliasURL bool, urlRouting, urlPipeline, urlSource string, access *indexAccess) (any, bool) {

@@ -305,6 +305,20 @@ fn handle_weighted_routing_put(store: &mut Store, req: &Req, attr: &str) -> Resp
         }
     }
 
+    if store.decom_attr == attr && !store.decom_value.is_empty() {
+        let wv = parsed.get(&store.decom_value).copied().unwrap_or(1.0);
+        if !parsed.contains_key(&store.decom_value) || wv != 0.0 {
+            return err_response(ApiError::new(
+                "unsupported_weighted_routing_state_exception",
+                &format!(
+                    "weight for [{}] must be set to [0.0] as it is under decommission action",
+                    store.decom_value
+                ),
+                409,
+            ));
+        }
+    }
+
     store.weighted_init = true;
     store.weighted_version = expected_ver + 1;
     store.weighted_attr = attr.to_string();

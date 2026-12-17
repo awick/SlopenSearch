@@ -577,6 +577,20 @@ pub fn handle_cat(store: &mut Store, req: &Req, rest: &[String]) -> Response {
             api_err = e;
         }
         "nodes" => {
+            let snap = crate::cluster::snapshot();
+            if snap.multi_node && snap.manager_id.is_empty() && !req.bool_param("local") {
+                return crate::errors::json_response(
+                    503,
+                    json!({
+                        "error": {
+                            "root_cause": [{"type": "cluster_manager_not_discovered_exception", "reason": Value::Null}],
+                            "type": "cluster_manager_not_discovered_exception",
+                            "reason": Value::Null,
+                        },
+                        "status": 503,
+                    }),
+                );
+            }
             let (c, r) = cat_nodes(req);
             cols = c;
             rows = r;

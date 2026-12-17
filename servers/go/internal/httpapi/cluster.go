@@ -215,25 +215,36 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request, indexSpec 
 		}
 	}
 	snap := s.clusterSnapshot()
+	isLocal := paramBool(r, "local")
 	if snap.MultiNode {
 		needNodes := q.Get("wait_for_nodes")
-		if snap.ManagerID == "" || (needNodes != "" && !waitForNodesSatisfied(needNodes, len(snap.Nodes))) {
-			deadline := time.Now().Add(5 * time.Second)
+		if (!isLocal && snap.ManagerID == "") || (needNodes != "" && !waitForNodesSatisfied(needNodes, len(snap.Nodes))) {
+			waitDur := 5 * time.Second
+			if timeout > 0 && timeout < waitDur {
+				waitDur = timeout
+			}
+			deadline := time.Now().Add(waitDur)
 			for time.Now().Before(deadline) {
 				time.Sleep(100 * time.Millisecond)
 				snap = s.clusterSnapshot()
-				if snap.ManagerID != "" && (needNodes == "" || waitForNodesSatisfied(needNodes, len(snap.Nodes))) {
+				if (isLocal || snap.ManagerID != "") && (needNodes == "" || waitForNodesSatisfied(needNodes, len(snap.Nodes))) {
 					break
 				}
 			}
 		}
-		if snap.ManagerID == "" {
-			writeError(w, &apierr.Error{
-				Type:   "master_not_discovered_exception",
-				Reason: "ClusterBlockException[blocked by: [SERVICE_UNAVAILABLE/1/state not recovered / initialized];]",
-				Status: 503,
+		if !isLocal && snap.ManagerID == "" {
+			writeJSON(w, 503, map[string]any{
+				"error": map[string]any{
+					"root_cause": []any{map[string]any{"type": "cluster_manager_not_discovered_exception", "reason": nil}},
+					"type":       "cluster_manager_not_discovered_exception",
+					"reason":     nil,
+				},
+				"status": 503,
 			})
 			return
+		}
+		if isLocal && snap.ManagerID == "" {
+			status = "red"
 		}
 	}
 	if !timedOut {
@@ -503,6 +514,13 @@ func (s *Server) buildStateMetadata(indices []*model.Index) map[string]any {
 		meta["weighted_shard_routing"] = map[string]any{
 			"awareness": map[string]any{s.weightedAttr: wcopy},
 			"_version":  s.weightedVersion,
+		}
+	}
+	if s.decomAttr != "" && s.decomValue != "" && s.decomStatus != "" {
+		meta["decommissionedAttribute"] = map[string]any{
+			"awareness": map[string]any{s.decomAttr: s.decomValue},
+			"status":    strings.ToLower(s.decomStatus),
+			"requestID": s.decomReqID,
 		}
 	}
 	return meta

@@ -43,6 +43,10 @@ type Server struct {
 	weightedVersion int64
 	weightedAttr    string
 	weightedWeights map[string]float64
+	decomAttr       string
+	decomValue      string
+	decomStatus     string
+	decomReqID      string
 }
 
 // NewServer returns a node with an empty cluster state.

@@ -88,6 +88,11 @@ pub fn route_server_endpoints(store: &mut Store, req: &Req, segs: &[String]) -> 
                     req,
                     &segs[2..],
                 )),
+                "decommission" => Some(crate::http::decommission_api::handle_decommission(
+                    store,
+                    req,
+                    &segs[2..],
+                )),
                 _ => Some(no_handler(&req.method, &req.path)),
             };
             return resp;

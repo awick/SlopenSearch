@@ -325,6 +325,8 @@ func (s *Server) routeServerEndpoints(w http.ResponseWriter, r *http.Request, se
 			s.handleReroute(w, r)
 		case "routing":
 			s.handleWeightedRouting(w, r, segs[2:])
+		case "decommission":
+			s.handleDecommission(w, r, segs[2:])
 		default:
 			writeNoHandler(w, r)
 		}

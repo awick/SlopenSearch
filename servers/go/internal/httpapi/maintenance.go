@@ -228,14 +228,53 @@ func (s *Server) handleStatsAPI(w http.ResponseWriter, r *http.Request, spec, me
 			"total":     total,
 		}
 		if level == "shards" {
-			shard := map[string]any{
-				"routing": map[string]any{"state": "STARTED", "primary": true, "node": model.NodeID, "relocating_node": nil},
+			snap := s.clusterSnapshot()
+			if snap.MultiNode {
+				alloc := s.indexAllocation(idx)
+				perShard := docsPerShard(idx)
+				shardsMap := map[string]any{}
+				maxSeq := idx.NextSeq - 1
+				if maxSeq < 0 {
+					maxSeq = -1
+				}
+				for shIdx, copies := range alloc.Shards {
+					var arr []any
+					for _, c := range copies {
+						if c.State != "STARTED" {
+							continue
+						}
+						shard := map[string]any{
+							"routing": map[string]any{
+								"state":           c.State,
+								"primary":         c.Primary,
+								"node":            c.NodeID,
+								"relocating_node": nil,
+							},
+						}
+						for k, v := range prim {
+							shard[k] = v
+						}
+						shard["docs"] = map[string]any{"count": perShard[shIdx], "deleted": 0}
+						shard["seq_no"] = map[string]any{
+							"max_seq_no":        maxSeq,
+							"local_checkpoint":  maxSeq,
+							"global_checkpoint": maxSeq,
+						}
+						arr = append(arr, shard)
+					}
+					shardsMap[strconv.Itoa(shIdx)] = arr
+				}
+				entry["shards"] = shardsMap
+			} else {
+				shard := map[string]any{
+					"routing": map[string]any{"state": "STARTED", "primary": true, "node": model.NodeID, "relocating_node": nil},
+				}
+				for k, v := range prim {
+					shard[k] = v
+				}
+				shardArr := []any{shard}
+				entry["shards"] = map[string]any{"0": shardArr}
 			}
-			for k, v := range prim {
-				shard[k] = v
-			}
-			shardArr := []any{shard}
-			entry["shards"] = map[string]any{"0": shardArr}
 		}
 		indicesOut[idx.Name] = entry
 		mergeMetrics(allPrim, prim)

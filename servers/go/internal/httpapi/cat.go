@@ -163,6 +163,17 @@ func (s *Server) handleCat(w http.ResponseWriter, r *http.Request, rest []string
 	case "shards":
 		cols, rows, apiErr = s.catShards(r, spec)
 	case "nodes":
+		if snap := s.clusterSnapshot(); snap.MultiNode && snap.ManagerID == "" && !paramBool(r, "local") {
+			writeJSON(w, 503, map[string]any{
+				"error": map[string]any{
+					"root_cause": []any{map[string]any{"type": "cluster_manager_not_discovered_exception", "reason": nil}},
+					"type":       "cluster_manager_not_discovered_exception",
+					"reason":     nil,
+				},
+				"status": 503,
+			})
+			return
+		}
 		cols, rows = s.catNodes(r)
 	case "cluster_manager", "master":
 		cols, rows = s.catClusterManager(r)

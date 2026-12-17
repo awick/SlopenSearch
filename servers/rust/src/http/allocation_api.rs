@@ -243,7 +243,6 @@ pub(crate) fn on_node_left(store: &mut Store, left_node_id: &str) {
         if let Some(idx) = store.indices.get_mut(&name) {
             apply_auto_expand_setting(idx);
         }
-        record_alloc(store, &name);
     }
 }
 

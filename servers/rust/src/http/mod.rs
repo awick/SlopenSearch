@@ -12,6 +12,7 @@ pub(crate) mod cat;
 pub(crate) mod cluster;
 pub(crate) mod compression;
 pub(crate) mod datastreams;
+pub(crate) mod decommission_api;
 pub(crate) mod docs;
 pub(crate) mod human;
 pub(crate) mod ingest_api;
