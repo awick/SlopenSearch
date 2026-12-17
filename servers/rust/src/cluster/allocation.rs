@@ -46,6 +46,9 @@ pub struct AllocationSettings {
     pub cluster_enable: String,
     pub overrides: HashMap<usize, AllocationOverride>,
     pub added_replica: bool,
+    pub awareness_attr: String,
+    pub forced_zones: Vec<String>,
+    pub awareness_balance: bool,
 }
 
 /// Computes the effective replica count from an `index.auto_expand_replicas` spec
@@ -238,6 +241,32 @@ pub fn allocate_index(
     let mut used_per_shard: Vec<HashSet<String>> = vec![HashSet::new(); num_shards];
     let mut primaries: Vec<ShardCopy> = Vec::with_capacity(num_shards);
 
+    let aw_attr = cfg.awareness_attr.trim();
+    let max_per_zone: usize = if !aw_attr.is_empty() {
+        let mut zset: HashSet<&str> = HashSet::new();
+        for n in &data_nodes {
+            if let Some(z) = n.attrs.get(aw_attr) {
+                if !z.is_empty() {
+                    zset.insert(z.as_str());
+                }
+            }
+        }
+        for z in &cfg.forced_zones {
+            if !z.is_empty() {
+                zset.insert(z.as_str());
+            }
+        }
+        if !zset.is_empty() {
+            let total_copies = 1 + num_replicas;
+            (total_copies + zset.len() - 1) / zset.len()
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    let mut zone_counts_per_shard: Vec<HashMap<String, usize>> = vec![HashMap::new(); num_shards];
+
     let can_take = |node_id: &str,
                     used: &HashSet<String>,
                     counts: &HashMap<String, i64>|
@@ -278,6 +307,13 @@ pub fn allocate_index(
         if let Some(n) = chosen {
             *per_node_count.entry(n.id.clone()).or_insert(0) += 1;
             used_per_shard[s].insert(n.id.clone());
+            if !aw_attr.is_empty() {
+                if let Some(z) = n.attrs.get(aw_attr) {
+                    if !z.is_empty() {
+                        *zone_counts_per_shard[s].entry(z.clone()).or_insert(0) += 1;
+                    }
+                }
+            }
             primaries.push(ShardCopy {
                 index: index_name.to_string(),
                 shard: s,
@@ -345,6 +381,13 @@ pub fn allocate_index(
                     if can_take(&n.id, &used_per_shard[s], &per_node_count) {
                         *per_node_count.entry(n.id.clone()).or_insert(0) += 1;
                         used_per_shard[s].insert(n.id.clone());
+                        if !aw_attr.is_empty() {
+                            if let Some(z) = n.attrs.get(aw_attr) {
+                                if !z.is_empty() {
+                                    *zone_counts_per_shard[s].entry(z.clone()).or_insert(0) += 1;
+                                }
+                            }
+                        }
                         copies.push(ShardCopy {
                             index: index_name.to_string(),
                             shard: s,
@@ -382,16 +425,45 @@ pub fn allocate_index(
                 continue;
             }
             let mut chosen: Option<&NodeInfo> = None;
-            for k in 0..eligible.len() {
-                let cand = &eligible[(s + r + 1 + k) % eligible.len()];
-                if can_take(&cand.id, &used_per_shard[s], &per_node_count) {
-                    chosen = Some(cand);
-                    break;
+            if !aw_attr.is_empty() && max_per_zone > 0 {
+                let mut best_zone_cnt = max_per_zone;
+                for k in 0..eligible.len() {
+                    let cand = &eligible[(s + r + 1 + k) % eligible.len()];
+                    if !can_take(&cand.id, &used_per_shard[s], &per_node_count) {
+                        continue;
+                    }
+                    let z = cand.attrs.get(aw_attr).map(|s| s.as_str()).unwrap_or("");
+                    let zc = zone_counts_per_shard[s].get(z).copied().unwrap_or(0);
+                    if !cfg.forced_zones.is_empty() && zc >= max_per_zone {
+                        continue;
+                    }
+                    if zc < best_zone_cnt || (chosen.is_none() && cfg.forced_zones.is_empty()) {
+                        chosen = Some(cand);
+                        best_zone_cnt = zc;
+                        if zc == 0 {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                for k in 0..eligible.len() {
+                    let cand = &eligible[(s + r + 1 + k) % eligible.len()];
+                    if can_take(&cand.id, &used_per_shard[s], &per_node_count) {
+                        chosen = Some(cand);
+                        break;
+                    }
                 }
             }
             if let Some(n) = chosen {
                 *per_node_count.entry(n.id.clone()).or_insert(0) += 1;
                 used_per_shard[s].insert(n.id.clone());
+                if !aw_attr.is_empty() {
+                    if let Some(z) = n.attrs.get(aw_attr) {
+                        if !z.is_empty() {
+                            *zone_counts_per_shard[s].entry(z.clone()).or_insert(0) += 1;
+                        }
+                    }
+                }
                 copies.push(ShardCopy {
                     index: index_name.to_string(),
                     shard: s,
@@ -470,12 +542,47 @@ pub fn explain_unassigned(
 
     let mut per_node: HashMap<&str, i64> = HashMap::new();
     let mut has_this_shard: HashSet<&str> = HashSet::new();
+    let mut zone_counts: HashMap<&str, usize> = HashMap::new();
+    let aw_attr = cfg.awareness_attr.trim();
+    let total_copies = 1 + alloc.num_replicas;
+    let mut total_zones = 0usize;
+    let mut max_per_zone = 0usize;
+    if !aw_attr.is_empty() {
+        let mut zset: HashSet<&str> = HashSet::new();
+        for dn in &data_nodes {
+            if let Some(z) = dn.attrs.get(aw_attr) {
+                if !z.is_empty() {
+                    zset.insert(z.as_str());
+                }
+            }
+        }
+        for z in &cfg.forced_zones {
+            if !z.is_empty() {
+                zset.insert(z.as_str());
+            }
+        }
+        total_zones = zset.len();
+        if total_zones > 0 {
+            max_per_zone = (total_copies + total_zones - 1) / total_zones;
+        }
+    }
+    let node_by_id: HashMap<&str, &NodeInfo> =
+        data_nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     for (s_idx, sh) in alloc.shards.iter().enumerate() {
         for c in sh {
             if c.state == "STARTED" && !c.node_id.is_empty() {
                 *per_node.entry(c.node_id.as_str()).or_insert(0) += 1;
                 if s_idx == shard {
                     has_this_shard.insert(c.node_id.as_str());
+                    if !aw_attr.is_empty() {
+                        if let Some(&dn) = node_by_id.get(c.node_id.as_str()) {
+                            if let Some(z) = dn.attrs.get(aw_attr) {
+                                if !z.is_empty() {
+                                    *zone_counts.entry(z.as_str()).or_insert(0) += 1;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -520,6 +627,22 @@ pub fn explain_unassigned(
                     "explanation": format!("too many shards [{}] allocated to this node for index [{}], index setting [index.routing.allocation.total_shards_per_node={}]",
                         per_node.get(n.id.as_str()).copied().unwrap_or(0), alloc.index, cfg.total_shards_per_node),
                 }));
+            }
+            if !aw_attr.is_empty() && !cfg.forced_zones.is_empty() && max_per_zone > 0 {
+                if let Some(nz) = n.attrs.get(aw_attr) {
+                    let zc = zone_counts.get(nz.as_str()).copied().unwrap_or(0);
+                    if !nz.is_empty() && zc >= max_per_zone {
+                        no = true;
+                        decs.push(json!({
+                            "decider": "awareness",
+                            "decision": "NO",
+                            "explanation": format!(
+                                "there are too many copies of the shard allocated to nodes with attribute [{}], there are [{}] total configured shard copies for this shard id and [{}] total attribute values, matched set of [{}] already allocated copies for attribute value [{}]",
+                                aw_attr, total_copies, total_zones, zc, nz
+                            ),
+                        }));
+                    }
+                }
             }
         }
         let node_dec = if no {

@@ -82,6 +82,25 @@ pub fn create_index(store: &mut Store, req: &Req, name: &str) -> Response {
         Ok(b) => b,
         Err(e) => return err_response(e),
     };
+    if crate::cluster::snapshot().multi_node {
+        let mut pre_flat = Map::new();
+        if let Some(raw_set) = body.get("settings").and_then(|v| v.as_object()) {
+            crate::http::shared::flatten_settings(raw_set, &mut pre_flat);
+        }
+        let rep = pre_flat
+            .get("index.number_of_replicas")
+            .and_then(|v| crate::settings::settings_value_int(v))
+            .unwrap_or(1);
+        let ae = pre_flat
+            .get("index.auto_expand_replicas")
+            .map(crate::settings::settings_value_string)
+            .unwrap_or_default();
+        if let Err(e) =
+            crate::http::allocation_api::validate_awareness_balance(store, req, rep, &ae)
+        {
+            return err_response(e);
+        }
+    }
     match create_index_internal(store, name, &body, false) {
         Ok(_) => {
             if let Some(idx) = store.indices.get_mut(name) {
@@ -1046,6 +1065,27 @@ pub fn put_settings_api(store: &mut Store, req: &Req, spec: &str) -> Response {
     }
     for name in &names {
         let old_replicas = store.indices[name].num_replicas();
+        if let Some(v) = updates.get("index.number_of_replicas").filter(|v| !v.is_null()) {
+            if let Some(new_rep) = crate::settings::settings_value_int(v) {
+                let mut ae_str = store.indices[name]
+                    .settings
+                    .get("index.auto_expand_replicas")
+                    .map(crate::settings::settings_value_string)
+                    .unwrap_or_default();
+                if let Some(uv) = updates.get("index.auto_expand_replicas") {
+                    ae_str = if uv.is_null() {
+                        String::new()
+                    } else {
+                        crate::settings::settings_value_string(uv)
+                    };
+                }
+                if let Err(e) = crate::http::allocation_api::validate_awareness_balance(
+                    store, req, new_rep, &ae_str,
+                ) {
+                    return err_response(e);
+                }
+            }
+        }
         if !store.indices[name].closed && crate::cluster::snapshot().multi_node {
             let cur_alloc = crate::http::allocation_api::index_allocation(store, &store.indices[name]);
             for (sh, copies) in cur_alloc.shards.iter().enumerate() {

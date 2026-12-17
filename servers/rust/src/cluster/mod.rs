@@ -1116,6 +1116,8 @@ pub fn is_mutating_request(method: &str, path: &str) -> bool {
 struct ForwardedReq {
     #[serde(default)]
     seq: i64,
+    #[serde(default)]
+    forwarded: bool,
     method: String,
     request_uri: String,
     content_type: String,
@@ -1142,6 +1144,9 @@ impl ClusterManager {
             .method(f.method.as_str())
             .uri(f.request_uri.as_str())
             .header("x-slop-internal", "1");
+        if f.forwarded {
+            builder = builder.header("x-slop-forwarded", "1");
+        }
         if !f.content_type.is_empty() {
             builder = builder.header("content-type", f.content_type.as_str());
         }
@@ -1180,7 +1185,9 @@ impl ClusterManager {
             if let Some(mgr) = snap.node_by_id(&snap.manager_id) {
                 if !mgr.transport_addr.is_empty() {
                     let mgr_addr = mgr.transport_addr.clone();
-                    let raw = serde_json::to_vec(&f).unwrap_or_default();
+                    let mut fwd = f.clone();
+                    fwd.forwarded = true;
+                    let raw = serde_json::to_vec(&fwd).unwrap_or_default();
                     let me = self.clone();
                     if let Ok(Some(out)) = tokio::task::spawn_blocking(move || {
                         me.do_rpc::<ForwardedResp>("POST", &mgr_addr, "/_transport/forward", Some(&raw))
@@ -1333,6 +1340,7 @@ pub async fn coordinate_write(
     let resp = mgr
         .coordinate_as_manager(ForwardedReq {
             seq: 0,
+            forwarded: false,
             method: method.to_string(),
             request_uri: request_uri.to_string(),
             content_type: content_type.to_string(),

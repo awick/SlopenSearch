@@ -1109,6 +1109,7 @@ func IsMutatingRequest(method, path string) bool {
 
 type forwardedReq struct {
 	Seq         int64  `json:"seq,omitempty"`
+	Forwarded   bool   `json:"forwarded,omitempty"`
 	Method      string `json:"method"`
 	RequestURI  string `json:"request_uri"`
 	ContentType string `json:"content_type"`
@@ -1127,6 +1128,9 @@ func (m *Manager) execLocal(f forwardedReq) forwardedResp {
 		req.Header.Set("Content-Type", f.ContentType)
 	}
 	req.Header.Set("X-Slop-Internal", "1")
+	if f.Forwarded {
+		req.Header.Set("X-Slop-Forwarded", "1")
+	}
 	rec := httptest.NewRecorder()
 	m.localHandler.ServeHTTP(rec, req)
 	return forwardedResp{
@@ -1227,6 +1231,7 @@ func (m *Manager) coordinateAsManager(f forwardedReq) forwardedResp {
 	}
 	if snap.ManagerID != snap.Local.ID {
 		if mgr, ok := snap.NodeByID(snap.ManagerID); ok && mgr.TransportAddr != "" {
+			f.Forwarded = true
 			var out forwardedResp
 			if m.doRPC(http.MethodPost, mgr.TransportAddr, "/_transport/forward", f, &out) {
 				return out

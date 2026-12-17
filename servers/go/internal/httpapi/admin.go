@@ -641,6 +641,27 @@ func (s *Server) createIndex(w http.ResponseWriter, r *http.Request, name string
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Check awareness.balance before creating the index.
+	if s.clusterSnapshot().MultiNode {
+		preFlat := map[string]any{}
+		if rawSet, ok := body["settings"].(map[string]any); ok {
+			flattenSettings(rawSet, preFlat)
+		}
+		rep := 1
+		if v, ok := preFlat["index.number_of_replicas"]; ok {
+			if n, ok := settings.ValueInt(v); ok {
+				rep = n
+			}
+		}
+		ae := ""
+		if v, ok := preFlat["index.auto_expand_replicas"]; ok {
+			ae = settings.ValueString(v)
+		}
+		if berr := s.validateAwarenessBalance(r, rep, ae); berr != nil {
+			writeError(w, berr)
+			return
+		}
+	}
 	idx, apiErr2 := s.createIndexInternal(name, body, false)
 	if apiErr2 != nil {
 		writeError(w, apiErr2)
@@ -1276,6 +1297,26 @@ func (s *Server) putSettingsAPI(w http.ResponseWriter, r *http.Request, spec str
 			}
 		}
 		oldReplicas := idx.NumReplicas()
+		if v, hasRep := updates["index.number_of_replicas"]; hasRep && v != nil {
+			if newRep, ok := settings.ValueInt(v); ok {
+				ae, _ := settings.Find(idx.Settings, "index.auto_expand_replicas")
+				aeStr := ""
+				if ae != nil {
+					aeStr = settings.ValueString(ae)
+				}
+				if uv, ok := updates["index.auto_expand_replicas"]; ok {
+					if uv == nil {
+						aeStr = ""
+					} else {
+						aeStr = settings.ValueString(uv)
+					}
+				}
+				if berr := s.validateAwarenessBalance(r, newRep, aeStr); berr != nil {
+					writeError(w, berr)
+					return
+				}
+			}
+		}
 		// Preserve currently started primaries across dynamic settings updates
 		// (e.g. widening require._name and adding replicas) so primaries don't jump.
 		if !idx.Closed && s.clusterSnapshot().MultiNode {

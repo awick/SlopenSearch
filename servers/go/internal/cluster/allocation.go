@@ -85,13 +85,16 @@ func ExpandReplicas(spec string, dataNodeCount int) (int, bool) {
 
 // AllocationSettings captures index- and cluster-level allocation constraints.
 type AllocationSettings struct {
-	ClusterEnable    string                       // "", "all", "primaries", "new_primaries", "none"
-	Require          map[string][]string          // attr -> allowed values (OR within attr, AND across attrs)
-	Include          map[string][]string          // attr -> allowed values (OR across all attrs)
-	Exclude          map[string][]string          // attr -> excluded values (NOR across all attrs)
-	TotalShardsLimit int                          // <= 0 means unlimited
-	Overrides        map[int]*AllocationOverride  // per-shard reroute overrides
-	AddedReplica     bool                         // true if replicas were dynamically increased
+	ClusterEnable    string                      // "", "all", "primaries", "new_primaries", "none"
+	Require          map[string][]string         // attr -> allowed values (OR within attr, AND across attrs)
+	Include          map[string][]string         // attr -> allowed values (OR across all attrs)
+	Exclude          map[string][]string         // attr -> excluded values (NOR across all attrs)
+	TotalShardsLimit int                         // <= 0 means unlimited
+	Overrides        map[int]*AllocationOverride // per-shard reroute overrides
+	AddedReplica     bool                        // true if replicas were dynamically increased
+	AwarenessAttr    string                      // e.g. "zone"
+	ForcedZones      []string                    // e.g. ["dc1", "dc2", "dc3"]
+	AwarenessBalance bool                        // cluster.routing.allocation.awareness.balance
 }
 
 func nodeMatchesAttrValue(n NodeInfo, attr, want string) bool {
@@ -228,6 +231,33 @@ func AllocateIndex(snap Snapshot, indexName string, numShards, numReplicas int, 
 		return true
 	}
 
+	// Zone awareness setup.
+	awAttr := strings.TrimSpace(cfg.AwarenessAttr)
+	totalZones := 0
+	maxPerZone := 0
+	if awAttr != "" {
+		zoneSet := map[string]bool{}
+		for _, n := range dataNodes {
+			if z := n.Attrs[awAttr]; z != "" {
+				zoneSet[z] = true
+			}
+		}
+		for _, z := range cfg.ForcedZones {
+			if z != "" {
+				zoneSet[z] = true
+			}
+		}
+		totalZones = len(zoneSet)
+		if totalZones > 0 {
+			totalCopies := 1 + numReplicas
+			maxPerZone = (totalCopies + totalZones - 1) / totalZones
+		}
+	}
+	zoneCountsPerShard := make([]map[string]int, numShards)
+	for s := 0; s < numShards; s++ {
+		zoneCountsPerShard[s] = map[string]int{}
+	}
+
 	// Pass 1: allocate all primaries first so primaries win total_shards_per_node.
 	primaries := make([]ShardCopy, numShards)
 	usedPerShard := make([]map[string]bool, numShards)
@@ -268,6 +298,11 @@ func AllocateIndex(snap Snapshot, indexName string, numShards, numReplicas int, 
 		if chosen != nil {
 			perNodeCount[chosen.ID]++
 			usedPerShard[s][chosen.ID] = true
+			if awAttr != "" {
+				if z := chosen.Attrs[awAttr]; z != "" {
+					zoneCountsPerShard[s][z]++
+				}
+			}
 			primaries[s] = ShardCopy{
 				Index: indexName, Shard: s, Primary: true, State: "STARTED",
 				NodeID: chosen.ID, NodeName: chosen.Name,
@@ -320,6 +355,11 @@ func AllocateIndex(snap Snapshot, indexName string, numShards, numReplicas int, 
 				if n, ok := eligibleByID[forcedReplicas[r]]; ok && canTake(n.ID, usedPerShard[s]) {
 					perNodeCount[n.ID]++
 					usedPerShard[s][n.ID] = true
+					if awAttr != "" {
+						if z := n.Attrs[awAttr]; z != "" {
+							zoneCountsPerShard[s][z]++
+						}
+					}
 					copies = append(copies, ShardCopy{
 						Index: indexName, Shard: s, Primary: false, State: "STARTED",
 						NodeID: n.ID, NodeName: n.Name,
@@ -339,16 +379,44 @@ func AllocateIndex(snap Snapshot, indexName string, numShards, numReplicas int, 
 				continue
 			}
 			var chosen *NodeInfo
-			for k := 0; k < len(eligible); k++ {
-				cand := eligible[(s+r+1+k)%len(eligible)]
-				if canTake(cand.ID, usedPerShard[s]) {
-					chosen = &cand
-					break
+			if awAttr != "" && maxPerZone > 0 {
+				bestZoneCnt := maxPerZone
+				for k := 0; k < len(eligible); k++ {
+					cand := eligible[(s+r+1+k)%len(eligible)]
+					if !canTake(cand.ID, usedPerShard[s]) {
+						continue
+					}
+					z := cand.Attrs[awAttr]
+					zc := zoneCountsPerShard[s][z]
+					if len(cfg.ForcedZones) > 0 && zc >= maxPerZone {
+						continue
+					}
+					if zc < bestZoneCnt || (chosen == nil && len(cfg.ForcedZones) == 0) {
+						cp := cand
+						chosen = &cp
+						bestZoneCnt = zc
+						if zc == 0 {
+							break
+						}
+					}
+				}
+			} else {
+				for k := 0; k < len(eligible); k++ {
+					cand := eligible[(s+r+1+k)%len(eligible)]
+					if canTake(cand.ID, usedPerShard[s]) {
+						chosen = &cand
+						break
+					}
 				}
 			}
 			if chosen != nil {
 				perNodeCount[chosen.ID]++
 				usedPerShard[s][chosen.ID] = true
+				if awAttr != "" {
+					if z := chosen.Attrs[awAttr]; z != "" {
+						zoneCountsPerShard[s][z]++
+					}
+				}
 				copies = append(copies, ShardCopy{
 					Index: indexName, Shard: s, Primary: false, State: "STARTED",
 					NodeID: chosen.ID, NodeName: chosen.Name,
@@ -410,15 +478,46 @@ func ExplainUnassigned(snap Snapshot, alloc IndexAllocation, shard int, primary 
 	if enable == "" {
 		enable = "all"
 	}
-	// Count shards of this index currently on each node.
+	// Count shards of this index currently on each node and per awareness zone.
 	perNode := map[string]int{}
 	hasThisShard := map[string]bool{}
+	zoneCounts := map[string]int{}
+	awAttr := strings.TrimSpace(cfg.AwarenessAttr)
+	totalZones := 0
+	maxPerZone := 0
+	totalCopies := 1 + alloc.NumReplicas
+	if awAttr != "" {
+		zset := map[string]bool{}
+		for _, dn := range dataNodes {
+			if z := dn.Attrs[awAttr]; z != "" {
+				zset[z] = true
+			}
+		}
+		for _, z := range cfg.ForcedZones {
+			if z != "" {
+				zset[z] = true
+			}
+		}
+		totalZones = len(zset)
+		if totalZones > 0 {
+			maxPerZone = (totalCopies + totalZones - 1) / totalZones
+		}
+	}
+	nodeByID := map[string]NodeInfo{}
+	for _, dn := range dataNodes {
+		nodeByID[dn.ID] = dn
+	}
 	for sIdx, sh := range alloc.Shards {
 		for _, c := range sh {
 			if c.State == "STARTED" && c.NodeID != "" {
 				perNode[c.NodeID]++
 				if sIdx == shard {
 					hasThisShard[c.NodeID] = true
+					if awAttr != "" {
+						if z := nodeByID[c.NodeID].Attrs[awAttr]; z != "" {
+							zoneCounts[z]++
+						}
+					}
 				}
 			}
 		}
@@ -461,6 +560,20 @@ func ExplainUnassigned(snap Snapshot, alloc IndexAllocation, shard int, primary 
 					"explanation": fmt.Sprintf("too many shards [%d] allocated to this node for index [%s], index setting [index.routing.allocation.total_shards_per_node=%d]", perNode[n.ID], alloc.Index, cfg.TotalShardsLimit),
 				})
 			}
+			if awAttr != "" && len(cfg.ForcedZones) > 0 && maxPerZone > 0 {
+				nz := n.Attrs[awAttr]
+				if nz != "" && zoneCounts[nz] >= maxPerZone {
+					no = true
+					decs = append(decs, map[string]any{
+						"decider":  "awareness",
+						"decision": "NO",
+						"explanation": fmt.Sprintf(
+							"there are too many copies of the shard allocated to nodes with attribute [%s], there are [%d] total configured shard copies for this shard id and [%d] total attribute values, matched set of [%d] already allocated copies for attribute value [%s]",
+							awAttr, totalCopies, totalZones, zoneCounts[nz], nz,
+						),
+					})
+				}
+			}
 		}
 		decisionStr := "yes"
 		if no {
@@ -469,10 +582,12 @@ func ExplainUnassigned(snap Snapshot, alloc IndexAllocation, shard int, primary 
 			canAllocateAny = true
 		}
 		decisions = append(decisions, map[string]any{
-			"node_id":       n.ID,
-			"node_name":     n.Name,
-			"node_decision": decisionStr,
-			"deciders":      decs,
+			"node_id":           n.ID,
+			"node_name":         n.Name,
+			"transport_address": n.TransportAddr,
+			"node_attributes":   n.Attrs,
+			"node_decision":     decisionStr,
+			"deciders":          decs,
 		})
 	}
 	canAlloc := "no"

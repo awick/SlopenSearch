@@ -38,10 +38,59 @@ func flattenSettingsMap(m map[string]any, prefix string, out map[string]string) 
 	}
 }
 
+func (s *Server) clusterAwarenessConfig() (attr string, forced []string, balance bool) {
+	rawAttr := s.clusterSettingStr("cluster.routing.allocation.awareness.attributes")
+	if rawAttr != "" {
+		for _, p := range strings.Split(rawAttr, ",") {
+			if p = strings.TrimSpace(p); p != "" {
+				attr = p
+				break
+			}
+		}
+	}
+	if attr != "" {
+		rawForced := s.clusterSettingStr("cluster.routing.allocation.awareness.force." + attr + ".values")
+		if rawForced != "" {
+			for _, p := range strings.Split(rawForced, ",") {
+				if p = strings.TrimSpace(p); p != "" {
+					forced = append(forced, p)
+				}
+			}
+		}
+	}
+	balance = strings.EqualFold(strings.TrimSpace(s.clusterSettingStr("cluster.routing.allocation.awareness.balance")), "true")
+	return attr, forced, balance
+}
+
+func (s *Server) validateAwarenessBalance(r *http.Request, numReplicas int, autoExpand string) *apierr.Error {
+	attr, forced, balance := s.clusterAwarenessConfig()
+	if !balance || attr == "" || len(forced) == 0 {
+		return nil
+	}
+	ae := strings.TrimSpace(strings.ToLower(autoExpand))
+	if ae != "" && ae != "false" {
+		return nil
+	}
+	totalCopies := 1 + numReplicas
+	if totalCopies%len(forced) != 0 {
+		errType := "validation_exception"
+		if r.Header.Get("X-Slop-Forwarded") == "1" {
+			errType = "illegal_argument_exception"
+		}
+		return &apierr.Error{
+			Type:   errType,
+			Status: 400,
+			Reason: fmt.Sprintf("Validation Failed: 1: expected total copies needs to be a multiple of total awareness attributes [%d];", len(forced)),
+		}
+	}
+	return nil
+}
+
 func (s *Server) indexAllocationSettings(idx *model.Index) cluster.AllocationSettings {
 	flat := map[string]string{}
 	flattenSettingsMap(idx.Settings, "", flat)
 	cfg := cluster.ParseAllocationFilter(flat, s.clusterAllocationEnable())
+	cfg.AwarenessAttr, cfg.ForcedZones, cfg.AwarenessBalance = s.clusterAwarenessConfig()
 	if s.allocOverrides != nil {
 		if ov := s.allocOverrides[idx.Name]; ov != nil {
 			cfg.Overrides = ov

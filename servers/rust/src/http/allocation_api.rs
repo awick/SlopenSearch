@@ -62,11 +62,83 @@ pub(crate) fn flatten_settings_map(
     }
 }
 
+pub(crate) fn cluster_awareness_config(store: &Store) -> (String, Vec<String>, bool) {
+    let raw_attr = crate::http::cluster::cluster_setting_str(
+        store,
+        "cluster.routing.allocation.awareness.attributes",
+    );
+    let attr = raw_attr
+        .split(',')
+        .map(|s| s.trim())
+        .find(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_string();
+    let forced = if !attr.is_empty() {
+        let key = format!("cluster.routing.allocation.awareness.force.{}.values", attr);
+        crate::http::cluster::cluster_setting_str(store, &key)
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let balance = crate::http::cluster::cluster_setting_str(
+        store,
+        "cluster.routing.allocation.awareness.balance",
+    )
+    .trim()
+    .eq_ignore_ascii_case("true");
+    (attr, forced, balance)
+}
+
+pub(crate) fn validate_awareness_balance(
+    store: &Store,
+    req: &Req,
+    num_replicas: i64,
+    auto_expand: &str,
+) -> Result<(), ApiError> {
+    let (attr, forced, balance) = cluster_awareness_config(store);
+    if !balance || attr.is_empty() || forced.is_empty() {
+        return Ok(());
+    }
+    let ae = auto_expand.trim().to_ascii_lowercase();
+    if !ae.is_empty() && ae != "false" {
+        return Ok(());
+    }
+    let total_copies = (1 + num_replicas.max(0)) as usize;
+    if total_copies % forced.len() != 0 {
+        let err_type = if req
+            .headers
+            .get("x-slop-forwarded")
+            .and_then(|v| v.to_str().ok())
+            == Some("1")
+        {
+            "illegal_argument_exception"
+        } else {
+            "validation_exception"
+        };
+        return Err(ApiError::new(
+            err_type,
+            &format!(
+                "Validation Failed: 1: expected total copies needs to be a multiple of total awareness attributes [{}];",
+                forced.len()
+            ),
+            400,
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn index_allocation_settings(store: &Store, idx: &Index) -> AllocationSettings {
     let mut flat = HashMap::new();
     flatten_settings_map(&idx.settings, "", &mut flat);
     let enable = cluster_allocation_enable(store);
     let mut cfg = parse_allocation_filter(&flat, &enable);
+    let (aw_attr, forced_zones, aw_balance) = cluster_awareness_config(store);
+    cfg.awareness_attr = aw_attr;
+    cfg.forced_zones = forced_zones;
+    cfg.awareness_balance = aw_balance;
     if let Some(ov) = store.alloc_overrides.get(&idx.name) {
         cfg.overrides = ov.clone();
     }
