@@ -524,8 +524,13 @@ pub fn run_search(
                 .collect();
             let want = (from.max(0) + size.max(0)) as usize;
             let after = bodym.get("search_after").and_then(|v| v.as_array()).map(|a| a.as_slice());
+            let skip = if names.len() == 1 && after.is_none() {
+                from.max(0) as usize
+            } else {
+                0
+            };
             let specs = sort_topk_specs.as_deref().unwrap_or_default();
-            if let Some(sel) = crate::search::sort_topk::select(store, n, idx, c.version, &cand, specs, after, want) {
+            if let Some(sel) = crate::search::sort_topk::select(store, n, idx, c.version, &cand, specs, after, skip, want) {
                 let before = matched.len();
                 for i in sel.positions {
                     let Ok(k) = c.positions.binary_search(&i) else { continue };
@@ -533,6 +538,9 @@ pub fn run_search(
                     let Some(doc) = idx.docs.get(id) else { continue };
                     let score = crate::mapping::knn::f32r(results[k].1);
                     matched.push(MultiHit { idx_name: n, id, doc, score, pos: i as i64, named: Vec::new() });
+                }
+                if skip > 0 {
+                    from = 0;
                 }
                 unretained_sort_hits += sel.count - (matched.len() - before);
                 continue;
@@ -2847,6 +2855,24 @@ pub fn handle_scroll(store: &mut Store, req: &Req, rest: &[String]) -> Response 
     let Some(mut state) = store.scrolls.remove(&id) else {
         return err_response(scroll_not_found(&id));
     };
+    if state.slice.is_none()
+        && req.param("rest_total_hits_as_int") != Some("true")
+        && req
+            .query
+            .iter()
+            .all(|(key, _)| matches!(key.as_str(), "scroll" | "scroll_id" | "rest_total_hits_as_int"))
+    {
+        if let (Some(linear), Some(idx)) = (
+            state.linear.as_ref(),
+            state.snapshot.get(&state.url_name),
+        ) {
+            if let Some((count, bytes)) = linear.page_bytes(idx, &id, state.pos, state.page) {
+                state.pos += count;
+                store.scrolls.insert(id, state);
+                return crate::http::scroll_pages::raw_response(bytes);
+            }
+        }
+    }
     let cached = state.window.as_mut().and_then(|w| w.take_page(state.pos, state.page));
     let result = match cached {
         Some(v) => Ok(v),

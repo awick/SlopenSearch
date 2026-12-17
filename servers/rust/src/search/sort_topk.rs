@@ -119,6 +119,7 @@ pub(crate) fn select(
     cand: &[(usize, u32)],
     specs: &[SortSpec],
     after: Option<&[Value]>,
+    skip: usize,
     want: usize,
 ) -> Option<Selected> {
     let mut cols: Vec<Option<Column>> = Vec::with_capacity(specs.len());
@@ -226,6 +227,22 @@ pub(crate) fn select(
             kept.truncate(want);
             bar = kept.iter().copied().max_by(cmp);
         }
+    }
+    if kept.len() > want && want > 0 {
+        kept.select_nth_unstable_by(want - 1, cmp);
+        kept.truncate(want);
+    }
+    if skip > 0 {
+        if skip >= kept.len() {
+            return Some(Selected { positions: Vec::new(), count: cand.len() });
+        }
+        kept.select_nth_unstable_by(skip, cmp);
+        let page = &mut kept[skip..];
+        page.sort_by(cmp);
+        return Some(Selected {
+            positions: page.iter().map(|e| e.0).collect(),
+            count: cand.len(),
+        });
     }
     kept.sort_by(cmp);
     kept.truncate(want);

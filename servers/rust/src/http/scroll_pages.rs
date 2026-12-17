@@ -79,6 +79,72 @@ impl LinearScroll {
         })
     }
 
+    /// Fast path that writes a scroll page directly to JSON bytes without cloning
+    /// document Values or constructing intermediate serde_json::Map hit objects.
+    pub fn page_bytes(
+        &self,
+        idx: &Index,
+        scroll_id: &str,
+        pos: usize,
+        size: usize,
+    ) -> Option<(usize, Vec<u8>)> {
+        if self.source_filter.is_some()
+            || !idx.doc_ignored.is_empty()
+            || !idx.routing.is_empty()
+        {
+            return None;
+        }
+        use std::io::Write;
+        let end = (pos + size).min(idx.order.len());
+        let count = end.saturating_sub(pos);
+        let mut buf = Vec::with_capacity(count.saturating_mul(256) + 256);
+        let _ = write!(buf, "{{\"_scroll_id\":");
+        serde_json::to_writer(&mut buf, scroll_id).ok()?;
+        let _ = write!(buf, ",\"took\":1,\"timed_out\":false,\"_shards\":");
+        serde_json::to_writer(&mut buf, &self.shards).ok()?;
+        let _ = write!(
+            buf,
+            ",\"hits\":{{\"total\":{{\"value\":{},\"relation\":\"eq\"}},\"max_score\":",
+            self.total
+        );
+        if self.total == 0 {
+            buf.extend_from_slice(b"null");
+        } else {
+            serde_json::to_writer(&mut buf, &self.score).ok()?;
+        }
+        buf.extend_from_slice(b",\"hits\":[");
+        let idx_name_json = serde_json::to_string(&idx.name).ok()?;
+        let score_json = serde_json::to_string(&self.score).ok()?;
+        let mut written = 0usize;
+        for (ordinal, id) in idx.order.iter().enumerate().skip(pos).take(size) {
+            let doc = idx.docs.get(id)?;
+            if written > 0 {
+                buf.push(b',');
+            }
+            buf.extend_from_slice(b"{\"_index\":");
+            buf.extend_from_slice(idx_name_json.as_bytes());
+            buf.extend_from_slice(b",\"_id\":");
+            serde_json::to_writer(&mut buf, id).ok()?;
+            buf.extend_from_slice(b",\"_score\":");
+            buf.extend_from_slice(score_json.as_bytes());
+            if !self.omit_source {
+                buf.extend_from_slice(b",\"_source\":");
+                if let Some(raw) = idx.raw_sources.get(id) {
+                    buf.extend_from_slice(raw);
+                } else {
+                    serde_json::to_writer(&mut buf, doc).ok()?;
+                }
+            }
+            if self.sort_doc {
+                let _ = write!(buf, ",\"sort\":[{}]", ordinal);
+            }
+            buf.push(b'}');
+            written += 1;
+        }
+        buf.extend_from_slice(b"]}}");
+        Some((written, buf))
+    }
+
     pub fn page(&self, idx: &Index, pos: usize, size: usize) -> Option<Value> {
         let mut hits = Vec::with_capacity(size.min(self.total.saturating_sub(pos)));
         for (ordinal, id) in idx.order.iter().enumerate().skip(pos).take(size) {
@@ -143,6 +209,17 @@ pub fn in_scroll_page() -> bool {
 pub fn window_size(page: usize) -> usize {
     let pages = (4096 / page.max(1)).clamp(4, 64);
     page.saturating_mul(pages)
+}
+
+pub fn raw_response(bytes: Vec<u8>) -> axum::response::Response {
+    use axum::http::{header, HeaderValue, StatusCode};
+    use axum::response::IntoResponse;
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, HeaderValue::from_static("application/json; charset=UTF-8"))],
+        bytes,
+    )
+        .into_response()
 }
 
 pub fn response(id: String, payload: Value) -> axum::response::Response {

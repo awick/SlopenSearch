@@ -3,6 +3,8 @@ package search
 import (
 	"math"
 	"sort"
+	"strconv"
+	"strings"
 
 	"slopensearch/internal/analysis"
 	"slopensearch/internal/jsonv"
@@ -662,6 +664,242 @@ func (dm *DirectMatch) ForEachMatch(
 			fn(minOrd, sc)
 		}
 	}
+}
+
+// DirectMultiMatch evaluates a top-level `multi_match` query (`best_fields` or
+// `most_fields`) directly over per-field DirectMatch posting scorers.
+type DirectMultiMatch struct {
+	Clauses    []*DirectMatch
+	MostFields bool
+	TieBreaker float64
+	Boost      float64
+}
+
+// PrepareDirectMultiMatch returns a DirectMultiMatch executor for simple
+// `best_fields` / `most_fields` multi_match queries over explicit text fields.
+func PrepareDirectMultiMatch(idx *model.Index, query map[string]any) (*DirectMultiMatch, bool) {
+	if idx == nil || len(query) != 1 {
+		return nil, false
+	}
+	mm, ok := query["multi_match"].(map[string]any)
+	if !ok || len(mm) == 0 {
+		return nil, false
+	}
+	for k := range mm {
+		switch k {
+		case "query", "fields", "type", "operator", "minimum_should_match", "boost", "tie_breaker":
+		default:
+			return nil, false
+		}
+	}
+	typ := "best_fields"
+	if t, ok := mm["type"].(string); ok && t != "" {
+		typ = t
+	}
+	if typ != "best_fields" && typ != "most_fields" {
+		return nil, false
+	}
+	qv, hasQ := mm["query"]
+	if !hasQ {
+		return nil, false
+	}
+	qstr, ok := jsonv.ScalarString(qv)
+	if !ok || qstr == "" {
+		return nil, false
+	}
+	var fields []string
+	switch fv := mm["fields"].(type) {
+	case []any:
+		for _, item := range fv {
+			s, ok := item.(string)
+			if !ok || s == "" || strings.Contains(s, "*") {
+				return nil, false
+			}
+			fields = append(fields, s)
+		}
+	case string:
+		if fv == "" || strings.Contains(fv, "*") {
+			return nil, false
+		}
+		fields = []string{fv}
+	default:
+		return nil, false
+	}
+	if len(fields) == 0 {
+		return nil, false
+	}
+	boost := 1.0
+	if bRaw, hasB := mm["boost"]; hasB {
+		bf, ok := jsonv.ToFloat(bRaw)
+		if !ok || math.IsNaN(bf) || bf < 0 {
+			return nil, false
+		}
+		boost = bf
+	}
+	tieBreaker := 0.0
+	if tbRaw, hasTB := mm["tie_breaker"]; hasTB {
+		tb, ok := jsonv.ToFloat(tbRaw)
+		if !ok || math.IsNaN(tb) {
+			return nil, false
+		}
+		tieBreaker = tb
+	}
+	clauses := make([]*DirectMatch, 0, len(fields))
+	for _, f := range fields {
+		name := f
+		fboost := 1.0
+		if caret := strings.IndexByte(f, '^'); caret >= 0 {
+			name = f[:caret]
+			bf, err := strconv.ParseFloat(f[caret+1:], 64)
+			if err != nil || math.IsNaN(bf) || bf < 0 {
+				return nil, false
+			}
+			fboost = bf
+		}
+		inner := map[string]any{
+			"query": qstr,
+			"boost": fboost,
+		}
+		if op, ok := mm["operator"]; ok {
+			inner["operator"] = op
+		}
+		if msm, ok := mm["minimum_should_match"]; ok {
+			inner["minimum_should_match"] = msm
+		}
+		dm, ok := PrepareDirectMatch(idx, map[string]any{
+			"match": map[string]any{name: inner},
+		})
+		if !ok {
+			return nil, false
+		}
+		clauses = append(clauses, dm)
+	}
+	return &DirectMultiMatch{
+		Clauses:    clauses,
+		MostFields: typ == "most_fields",
+		TieBreaker: tieBreaker,
+		Boost:      boost,
+	}, true
+}
+
+// EvalTopScores scores all matching documents across clauses and returns top-K
+// hits ordered by (score desc, ordinal asc) plus the exact total match count.
+func (dmm *DirectMultiMatch) EvalTopScores(
+	idx *model.Index, k int, allLive, hasPending, hasMinScore bool, minScore float64,
+) ([]MultiHit, int) {
+	type mmAccum struct {
+		best float64
+		sum  float64
+	}
+	// Estimate capacity from first non-empty clause.
+	est := 0
+	for _, c := range dmm.Clauses {
+		for _, l := range c.Lists {
+			if len(l) > est {
+				est = len(l)
+			}
+		}
+	}
+	if est == 0 {
+		return nil, 0
+	}
+	acc := make(map[int32]mmAccum, est)
+	for _, c := range dmm.Clauses {
+		if c.Empty {
+			continue
+		}
+		c.ForEachMatch(idx, allLive, hasPending, true, func(ord int32, sc float64) {
+			a := acc[ord]
+			a.sum += sc
+			if sc > a.best {
+				a.best = sc
+			}
+			acc[ord] = a
+		})
+	}
+	if len(acc) == 0 {
+		return nil, 0
+	}
+	type scoredOrd struct {
+		ord   int32
+		score float64
+	}
+	heap := make([]scoredOrd, 0, min(k+1, len(acc)+1))
+	less := func(a, b scoredOrd) bool {
+		if a.score != b.score {
+			return a.score < b.score
+		}
+		return a.ord > b.ord
+	}
+	siftUp := func(i int) {
+		for i > 0 {
+			p := (i - 1) / 2
+			if !less(heap[i], heap[p]) {
+				break
+			}
+			heap[i], heap[p] = heap[p], heap[i]
+			i = p
+		}
+	}
+	siftDown := func(i int) {
+		n := len(heap)
+		for {
+			l := 2*i + 1
+			if l >= n {
+				break
+			}
+			best := l
+			if r := l + 1; r < n && less(heap[r], heap[l]) {
+				best = r
+			}
+			if !less(heap[best], heap[i]) {
+				break
+			}
+			heap[i], heap[best] = heap[best], heap[i]
+			i = best
+		}
+	}
+	total := 0
+	for ord, a := range acc {
+		var sc float64
+		if dmm.MostFields {
+			sc = a.sum * dmm.Boost
+		} else {
+			sc = (a.best + dmm.TieBreaker*(a.sum-a.best)) * dmm.Boost
+		}
+		if hasMinScore && sc < minScore {
+			continue
+		}
+		total++
+		if k <= 0 {
+			continue
+		}
+		cand := scoredOrd{ord: ord, score: sc}
+		if len(heap) < k {
+			heap = append(heap, cand)
+			siftUp(len(heap) - 1)
+		} else if less(heap[0], cand) {
+			heap[0] = cand
+			siftDown(0)
+		}
+	}
+	sort.Slice(heap, func(i, j int) bool {
+		if heap[i].score != heap[j].score {
+			return heap[i].score > heap[j].score
+		}
+		return heap[i].ord < heap[j].ord
+	})
+	order := idx.Order
+	hits := make([]MultiHit, len(heap))
+	for i, h := range heap {
+		hits[i] = MultiHit{
+			Idx:        idx,
+			Id:         order[h.ord],
+			Score:      h.score,
+			DocOrdinal: int(h.ord) + 1,
+		}
+	}
+	return hits, total
 }
 
 // WarmTextPostings pre-builds cached TextFieldStats for top-level text fields

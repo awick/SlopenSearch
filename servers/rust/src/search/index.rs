@@ -1453,6 +1453,12 @@ fn direct_range(q: &Map<String, Value>, p: &Plan) -> Option<DirectRange> {
 /// clause results).
 enum Direct {
     Match(DirectMatch),
+    MultiMatch {
+        clauses: Vec<DirectMatch>,
+        most_fields: bool,
+        tie_breaker: f64,
+        boost: f64,
+    },
     Range(DirectRange),
     /// Matches the documents with the term (constant score `boost`).
     Term { key: String, term: String, boost: f64 },
@@ -1492,6 +1498,11 @@ impl Direct {
         };
         match self {
             Direct::Match(m) => add(m.key.clone()),
+            Direct::MultiMatch { clauses, .. } => {
+                for m in clauses {
+                    add(m.key.clone());
+                }
+            }
             Direct::Range(r) => add(field_key(Kind::Numeric, &r.field)),
             Direct::Term { key, .. } | Direct::Terms { key, .. } | Direct::Exists { key, .. } => {
                 add(key.clone());
@@ -1592,6 +1603,73 @@ fn direct_query(ctx: &QueryCtx, q: &Map<String, Value>) -> Option<Direct> {
             let boost = raw.as_object().and_then(|m| m.get("boost")).and_then(to_f64).unwrap_or(1.0);
             Some(Direct::Term { key, term: terms.first()?.clone(), boost })
         }
+        "multi_match" => {
+            let bm = body.as_object()?;
+            if !keys_subset(
+                bm,
+                &[
+                    "query",
+                    "fields",
+                    "type",
+                    "operator",
+                    "minimum_should_match",
+                    "boost",
+                    "tie_breaker",
+                    "_name",
+                ],
+            ) {
+                return None;
+            }
+            let typ = bm.get("type").and_then(|t| t.as_str()).unwrap_or("best_fields");
+            if typ != "best_fields" && typ != "most_fields" {
+                return None;
+            }
+            let most_fields = typ == "most_fields";
+            let tie_breaker = bm.get("tie_breaker").and_then(to_f64).unwrap_or(0.0);
+            let boost = bm.get("boost").and_then(to_f64).unwrap_or(1.0);
+            let query = bm.get("query").and_then(value_to_string).unwrap_or_default();
+            if query.is_empty() {
+                return None;
+            }
+            let fields: Vec<String> = match bm.get("fields") {
+                Some(Value::Array(a)) => a.iter().filter_map(value_to_string).collect(),
+                Some(Value::String(s)) => vec![s.clone()],
+                _ => return None,
+            };
+            if fields.is_empty() {
+                return None;
+            }
+            let Plan::Or(part_plans) = p else {
+                return None;
+            };
+            if part_plans.len() != fields.len() {
+                return None;
+            }
+            let mut clauses = Vec::with_capacity(fields.len());
+            for (f, pp) in fields.iter().zip(part_plans.iter()) {
+                let (name, fboost) = match f.find('^') {
+                    Some(i) => {
+                        let b = f[i + 1..].parse::<f64>().ok()?;
+                        (&f[..i], b)
+                    }
+                    None => (f.as_str(), 1.0),
+                };
+                let mut inner = Map::new();
+                inner.insert("query".to_string(), Value::String(query.clone()));
+                inner.insert("boost".to_string(), serde_json::json!(fboost));
+                for k in ["operator", "minimum_should_match"] {
+                    if let Some(v) = bm.get(k) {
+                        inner.insert(k.to_string(), v.clone());
+                    }
+                }
+                let mut mf = Map::new();
+                mf.insert(name.to_string(), Value::Object(inner));
+                let mut mq = Map::new();
+                mq.insert("match".to_string(), Value::Object(mf));
+                clauses.push(direct_match(ctx, &mq, pp)?);
+            }
+            Some(Direct::MultiMatch { clauses, most_fields, tie_breaker, boost })
+        }
         "bool" => {
             let bm = body.as_object()?;
             let list = |k: &str| -> Option<Vec<Direct>> {
@@ -1614,6 +1692,12 @@ fn direct_query(ctx: &QueryCtx, q: &Map<String, Value>) -> Option<Direct> {
 /// [`Direct`] with what it reads from the index resolved (shared by threads).
 enum Prepared<'a> {
     Match { dm: &'a DirectMatch, lists: Vec<Option<&'a Vec<(u32, u32)>>>, dfs: Vec<usize>, f: &'a FieldIndex },
+    MultiMatch {
+        clauses: Vec<Prepared<'a>>,
+        most_fields: bool,
+        tie_breaker: f64,
+        boost: f64,
+    },
     /// Index into the range preparations.
     Range { field: &'a str, prep: usize },
     Term { list: Option<&'a Vec<(u32, u32)>>, boost: f64 },
@@ -1647,6 +1731,29 @@ fn prepare<'a>(ctx: &QueryCtx, inv: &'a InvertedIndex, d: &'a Direct, preps: &mu
                 })
                 .collect();
             Prepared::Match { dm, lists, dfs, f }
+        }
+        Direct::MultiMatch { clauses, most_fields, tie_breaker, boost } => {
+            let mut pclauses = Vec::with_capacity(clauses.len());
+            for dm in clauses {
+                let f = &inv.fields[&dm.key];
+                let lists: Vec<Option<&Vec<(u32, u32)>>> = dm.qtokens.iter().map(|t| f.postings.get(t)).collect();
+                let dfs = dm
+                    .qtokens
+                    .iter()
+                    .zip(&lists)
+                    .map(|(t, p)| match p {
+                        Some(p) => cached_df(inv, &dm.key, t, p),
+                        None => 0,
+                    })
+                    .collect();
+                pclauses.push(Prepared::Match { dm, lists, dfs, f });
+            }
+            Prepared::MultiMatch {
+                clauses: pclauses,
+                most_fields: *most_fields,
+                tie_breaker: *tie_breaker,
+                boost: *boost,
+            }
         }
         Direct::Range(dr) => {
             let prep = ctx.range_prep(&dr.field, &dr.cond);
@@ -1729,6 +1836,29 @@ fn direct_result(idx: &Index, inv: &InvertedIndex, ctx: &QueryCtx, preps: &[&cra
                 tfs: lists.iter().map(|l| tf_of(*l, doc) as usize).collect(),
             };
             crate::search::eval::score_match(&dm.def, "text", &dm.qtokens, dm.required, dm.boost, &st)
+        }
+        Prepared::MultiMatch { clauses, most_fields, tie_breaker, boost } => {
+            let mut matched = false;
+            let mut best = 0.0f64;
+            let mut sum = 0.0f64;
+            for c in clauses {
+                let (m, s) = direct_result(idx, inv, ctx, preps, c, doc)?;
+                if m {
+                    matched = true;
+                    sum += s;
+                    if s > best {
+                        best = s;
+                    }
+                }
+            }
+            if !matched {
+                (false, 0.0)
+            } else if *most_fields {
+                (true, sum * *boost)
+            } else {
+                let other = sum - best;
+                (true, (best + *tie_breaker * other) * *boost)
+            }
         }
         Prepared::Range { field, prep } => {
             let raw = inv.ids.get(doc as usize)?.as_ref().and_then(|id| idx.doc_values.get(id)).and_then(|dv| dv.get(*field));

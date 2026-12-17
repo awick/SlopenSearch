@@ -1124,6 +1124,14 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 					continue
 				}
 				if topScores != nil {
+					if dmm, isDMM := search.PrepareDirectMultiMatch(idx, q); isDMM {
+						mmHits, mmTotal := dmm.EvalTopScores(idx, from+size, allLive, hasPending, hasMinScore, minScore)
+						matched = mmHits
+						total = mmTotal
+						directTotal = true
+						topScores = nil
+						continue
+					}
 					if ds, isDS := search.PrepareDirectScore(idx, q); isDS {
 						if dsHits, dsTotal, ok := ds.EvalTopScores(idx, from+size, allLive, hasPending, hasMinScore, minScore); ok {
 							matched = dsHits
