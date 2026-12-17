@@ -179,17 +179,22 @@ func (c *TopSortCollector) Add(hit MultiHit) {
 
 // AddOrdinal is a fast path for Add when the caller only has a 0-based ordinal
 // into idx.Order and no score is needed. When the primary sort spec has a
-// prepared numeric column and the heap is full, rejected documents avoid
-// idx.Order[ord] and MultiHit construction completely.
+// prepared numeric column, rejected documents (both before search_after and
+// worse than the heap) avoid idx.Order[ord] and MultiHit construction.
 func (c *TopSortCollector) AddOrdinal(idx *model.Index, ord int32) {
-	if len(c.after) == 0 && c.limit > 0 && len(c.hits) == c.limit {
+	if c.limit > 0 {
 		sp0 := c.specs[0]
 		if sp0.numeric != nil {
 			if bits, present, handled := sp0.numeric.column.RawBits(int(ord)); handled {
 				pos := c.total
 				c.total++
+				if len(c.after) > 0 {
+					probe := MultiHit{Idx: idx, DocOrdinal: int(ord) + 1}
+					if !IsAfter(probe, c.specs, c.after) {
+						return
+					}
+				}
 				n := len(c.specs)
-				last := c.top.slots[0]
 				var k0 sortKey
 				if !present {
 					k0 = sortKey{missing: true}
@@ -198,6 +203,22 @@ func (c *TopSortCollector) AddOrdinal(idx *model.Index, ord int32) {
 				} else {
 					k0 = sortKey{intVal: int64(bits), kind: sortKeyInt, valid: true}
 				}
+				if len(c.hits) < c.limit {
+					slot := len(c.hits)
+					hit := MultiHit{Idx: idx, Id: idx.Order[ord], DocOrdinal: int(ord) + 1}
+					c.hits = append(c.hits, hit)
+					c.top.pos[slot] = pos
+					c.top.keys[slot*n] = k0
+					for j := 1; j < n; j++ {
+						c.top.keys[slot*n+j] = keyForHit(hit, c.specs[j])
+					}
+					c.top.slots = append(c.top.slots, slot)
+					if len(c.hits) == c.limit {
+						c.top.initHeap()
+					}
+					return
+				}
+				last := c.top.slots[0]
 				cmp0 := compareSortKeys(k0, c.top.keys[last*n], sp0)
 				if cmp0 != 0 {
 					if !sortBefore(cmp0, sp0.Desc) {

@@ -853,6 +853,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		}
 	}
 	typedAggs := urlQuery.Get("typed_keys") != "" && urlQuery.Get("typed_keys") != "false"
+	var directAggOut map[string]any
 	allDocsDirectAggs := collectTotal && hasAggs && !hasMinScore && len(postFilter) == 0 &&
 		len(indices) == 1 && indices[0].Name == name && sf == nil &&
 		len(query) == 1 && query["match_all"] != nil &&
@@ -1062,10 +1063,60 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 						})
 						continue
 					}
-					needScore := !collectTotal || hasMinScore
+					if collectTotal && hasAggs && !hasMinScore && len(postFilter) == 0 && len(indices) == 1 &&
+						aggs.CanEvaluateOrdinalMetrics(aggSpec, idx) {
+						out, cnt, aerr := aggs.EvaluateOrdinalMetrics(aggSpec, idx, typedAggs, func(fn func(int32)) {
+							dm.ForEachMatch(idx, allLive, hasPending, false, func(ord int32, _ float64) {
+								fn(ord)
+							})
+						})
+						if aerr != nil {
+							positionAggParseError(aerr, bodyRaw)
+							writeError(w, aerr)
+							return
+						}
+						directAggOut = out
+						total = cnt
+						continue
+					}
+					needScore := !collectTotal || hasMinScore || hasAggs
 					order := idx.Order
 					dm.ForEachMatch(idx, allLive, hasPending, needScore, func(ord int32, score float64) {
 						collectHit(idx, order[ord], nil, score, int(ord)+1)
+					})
+					continue
+				}
+				if df, isDF := search.PrepareDirectFilter(idx, q); isDF {
+					if topScores != nil {
+						dfHits, dfTotal := df.EvalTopScores(idx, from+size, allLive, hasPending, hasMinScore, minScore)
+						matched = dfHits
+						total = dfTotal
+						topScores = nil
+						continue
+					}
+					if topSort != nil && (!hasMinScore || df.Score >= minScore) {
+						df.ForEachMatch(idx, allLive, hasPending, func(ord int32) {
+							topSort.AddOrdinal(idx, ord)
+						})
+						continue
+					}
+					if collectTotal && hasAggs && (!hasMinScore || df.Score >= minScore) && len(postFilter) == 0 &&
+						len(indices) == 1 && aggs.CanEvaluateOrdinalMetrics(aggSpec, idx) {
+						out, cnt, aerr := aggs.EvaluateOrdinalMetrics(aggSpec, idx, typedAggs, func(fn func(int32)) {
+							df.ForEachMatch(idx, allLive, hasPending, fn)
+						})
+						if aerr != nil {
+							positionAggParseError(aerr, bodyRaw)
+							writeError(w, aerr)
+							return
+						}
+						directAggOut = out
+						total = cnt
+						continue
+					}
+					order := idx.Order
+					df.ForEachMatch(idx, allLive, hasPending, func(ord int32) {
+						collectHit(idx, order[ord], nil, df.Score, int(ord)+1)
 					})
 					continue
 				}
@@ -1934,7 +1985,9 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		if hasAggs {
 			var out map[string]any
 			var err *apierr.Error
-			if allDocsDirectAggs {
+			if directAggOut != nil {
+				out = directAggOut
+			} else if allDocsDirectAggs {
 				out, err = aggs.EvaluateAllDocs(aggSpec, aggIdx, typedAggs)
 			} else {
 				out, err = aggs.Evaluate(aggSpec, aggHits, aggIdx, "", typedAggs)

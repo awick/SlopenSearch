@@ -10,9 +10,16 @@ import (
 // NumericSortColumn stores the single numeric values in one search view by
 // document ordinal. Values requiring regular sort handling are marked invalid.
 type NumericSortColumn struct {
-	values   []uint64
-	status   []uint8
-	floating bool
+	values      []uint64
+	status      []uint8
+	floating    bool
+	hasFallback bool
+}
+
+// AllSingle reports whether every document in the column is either missing or
+// a single numeric value (no fallback/multi-valued entries).
+func (c *NumericSortColumn) AllSingle() bool {
+	return c != nil && !c.hasFallback
 }
 
 const (
@@ -92,7 +99,7 @@ func (idx *Index) SortNumericColumn(field string, floating bool) *NumericSortCol
 	if column, exists := cache.fields[key]; exists {
 		return column
 	}
-	if len(cache.fields) == 4 {
+	if len(cache.fields) >= 16 {
 		clear(cache.fields)
 	}
 	column := &NumericSortColumn{values: make([]uint64, len(idx.Order)), status: make([]uint8, len(idx.Order)), floating: floating}
@@ -121,6 +128,7 @@ func (idx *Index) SortNumericColumn(field string, floating bool) *NumericSortCol
 			}
 		}
 		column.status[i] = sortFallback
+		column.hasFallback = true
 	}
 	cache.fields[key] = column
 	return column

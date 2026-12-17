@@ -856,3 +856,166 @@ func rangeAggDirect(name, field string, spec map[string]any, hits []Hit, allDocs
 	}
 	return map[string]any{"buckets": buckets}, nil
 }
+
+// CanEvaluateOrdinalMetrics reports whether every aggregation in aggs is a
+// single-field numeric metric (sum, min, max, avg, value_count) backed by a
+// single-valued NumericSortColumn so it can be computed in one streaming pass
+// over matching document ordinals without materializing []Hit.
+func CanEvaluateOrdinalMetrics(aggs map[string]any, idx *model.Index) bool {
+	if len(aggs) == 0 || idx == nil {
+		return false
+	}
+	if derived, _ := idx.Mappings["derived"].(map[string]any); len(derived) != 0 {
+		return false
+	}
+	for name, raw := range aggs {
+		if strings.ContainsAny(name, "[]>") {
+			return false
+		}
+		def, ok := raw.(map[string]any)
+		if !ok || len(def) == 0 || len(subAggsOf(def)) > 0 || len(aggDefinitionTypes(def)) > 1 {
+			return false
+		}
+		kind := aggTypeOf(def)
+		switch kind {
+		case "sum", "min", "max", "avg", "value_count":
+		default:
+			return false
+		}
+		spec, ok := def[kind].(map[string]any)
+		if !ok {
+			return false
+		}
+		if _, scripted := spec["script"]; scripted {
+			return false
+		}
+		if _, hasMissing := metricMissingValue(spec); hasMissing {
+			return false
+		}
+		field, _ := jsonv.ToString(spec["field"])
+		if field == "" || strings.Contains(field, ".") || strings.HasPrefix(field, "_") {
+			return false
+		}
+		ft := idx.FieldTypes[field]
+		var floating bool
+		switch ft {
+		case "date", "date_nanos", "byte", "short", "integer", "long":
+			floating = false
+		case "double", "float", "half_float", "scaled_float":
+			floating = true
+		default:
+			return false
+		}
+		col := idx.SortNumericColumn(field, floating)
+		if !col.AllSingle() {
+			return false
+		}
+	}
+	return true
+}
+
+// EvaluateOrdinalMetrics evaluates all numeric metrics in aggs in a single
+// pass over matching document ordinals yielded by forEach. Returns the
+// aggregations map, total matched documents, and any validation error.
+func EvaluateOrdinalMetrics(
+	aggs map[string]any,
+	idx *model.Index,
+	typed bool,
+	forEach func(fn func(ord int32)),
+) (map[string]any, int, *apierr.Error) {
+	type planItem struct {
+		name  string
+		kind  string
+		field string
+		spec  map[string]any
+		col   *model.NumericSortColumn
+		sum   compensatedSum
+		minV  float64
+		maxV  float64
+		count int
+		has   bool
+	}
+	items := make([]planItem, 0, len(aggs))
+	for name, raw := range aggs {
+		def := raw.(map[string]any)
+		kind := aggTypeOf(def)
+		spec := def[kind].(map[string]any)
+		if err := validateMetricParams(kind, spec, commonMetricParams); err != nil {
+			return nil, 0, err
+		}
+		field, _ := jsonv.ToString(spec["field"])
+		if kind != "value_count" {
+			if err := metricUnsupported(idx, field, kind, ""); err != nil {
+				return nil, 0, err
+			}
+		}
+		ft := idx.FieldTypes[field]
+		floating := ft == "double" || ft == "float" || ft == "half_float" || ft == "scaled_float"
+		col := idx.SortNumericColumn(field, floating)
+		items = append(items, planItem{
+			name:  name,
+			kind:  kind,
+			field: field,
+			spec:  spec,
+			col:   col,
+		})
+	}
+
+	total := 0
+	forEach(func(ord int32) {
+		total++
+		o := int(ord)
+		for i := range items {
+			it := &items[i]
+			f, present, ok := it.col.FloatValue(o)
+			if !ok || !present {
+				continue
+			}
+			switch it.kind {
+			case "sum":
+				it.sum.add(f)
+			case "avg":
+				it.sum.add(f)
+				it.count++
+			case "min":
+				if !it.has || f < it.minV {
+					it.minV = f
+					it.has = true
+				}
+			case "max":
+				if !it.has || f > it.maxV {
+					it.maxV = f
+					it.has = true
+				}
+			case "value_count":
+				it.count++
+			}
+		}
+	})
+
+	out := make(map[string]any, len(items))
+	for i := range items {
+		it := &items[i]
+		key := it.name
+		if typed {
+			key = it.kind + "#" + it.name
+		}
+		switch it.kind {
+		case "sum":
+			out[key] = metricValueObject(it.sum.value, true, it.spec, idx, it.field)
+		case "avg":
+			if it.count == 0 {
+				out[key] = metricValueObject(0, false, it.spec, idx, it.field)
+			} else {
+				out[key] = metricValueObject(it.sum.value/float64(it.count), true, it.spec, idx, it.field)
+			}
+		case "min":
+			out[key] = metricValueObject(it.minV, it.has, it.spec, idx, it.field)
+		case "max":
+			out[key] = metricValueObject(it.maxV, it.has, it.spec, idx, it.field)
+		case "value_count":
+			out[key] = map[string]any{"value": it.count}
+		}
+	}
+	return out, total, nil
+}

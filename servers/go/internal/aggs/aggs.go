@@ -188,9 +188,6 @@ func aggDocs(hits []Hit, idx *model.Index, field string) []map[string]any {
 				injectAggDocValues(h, d, fields)
 			}
 		}
-		if h.Idx != nil {
-			d["_index"] = h.Idx.Name
-		}
 		if h.ID != "" {
 			d["__slop_id"] = h.ID
 			d["__slop_score"] = h.Score
@@ -1025,7 +1022,13 @@ func termsAgg(name string, spec map[string]any, docs []map[string]any, idx *mode
 			}
 			continue
 		}
-		raw, ok := aggFieldValue(d, field, pathPrefix)
+		var raw any
+		var ok bool
+		if field == "_index" && idx != nil {
+			raw, ok = idx.Name, true
+		} else {
+			raw, ok = aggFieldValue(d, field, pathPrefix)
+		}
 		var vals []any
 		if ok {
 			vals = flattenTermValues(raw)
