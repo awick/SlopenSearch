@@ -70,10 +70,12 @@ running against **SlopenSearch** (both **Go** and **Rust** implementations).
 - Verify `demo-logs*` (index-pattern), `Error Logs Search` (search), `Logs by Service` & `Avg Latency` (visualization), and `Demo Service Dashboard` (dashboard) are all listed.
 - Export all objects to NDJSON and verify the export succeeds cleanly.
 
-## Running the Automated Test
+## Running the Automated Tests
 
-The Playwright suite in [`scripts/test_dashboards.py`](../scripts/test_dashboards.py) runs all 10
-scenarios end-to-end in headless Chrome against a live OpenSearch Dashboards 3.9.0 instance:
+Two Playwright suites run end-to-end in headless Chrome against a live OpenSearch Dashboards 3.9.0 instance:
+
+- **10-scenario smoke suite**: [`scripts/test_dashboards.py`](../scripts/test_dashboards.py)
+- **100-scenario full compatibility suite**: [`scripts/test_dashboards_100.py`](../scripts/test_dashboards_100.py) (10 groups × 10 scenarios)
 
 ```bash
 # 1. Start SlopenSearch (Go or Rust) on :19200
@@ -86,8 +88,8 @@ docker run -d --name slop-dashboards --network host \
   -e 'SERVER_HOST=127.0.0.1' -e 'SERVER_PORT=15601' \
   opensearchproject/opensearch-dashboards:3.9.0
 
-# 3. Execute all 10 UI scenarios
-python3 scripts/test_dashboards.py --url http://127.0.0.1:15601
+# 3. Execute all 100 UI & API scenarios (or filter with --groups 1,2,3)
+python3 scripts/test_dashboards_100.py --url http://127.0.0.1:15601 --groups all
 ```
 
 ## Issues Found & Fixed During Testing
@@ -109,7 +111,23 @@ python3 scripts/test_dashboards.py --url http://127.0.0.1:15601
    Visualize queries with `?timeout=30000ms` to fail with `400 failed to parse [30000ms]`. Fixed +
    regression test `test_timeout_milliseconds` in `tests/test_33_search_api.py`.
 
-## Results (2026-12-17, OpenSearch Dashboards 3.9.0)
+## 100-Scenario Suite Results (2026-12-17, OpenSearch Dashboards 3.9.0)
+
+| Group | Scenarios | Go | Rust | Coverage |
+|---|---|---:|---:|---|
+| 1. Bootstrap, Health & Advanced Settings | 1–10 | **10/10** | **10/10** | `.kibana_1`, `/api/status`, Home, capabilities, dataconnections, settings CRUD, dark mode |
+| 2. Dev Tools Console | 11–20 | **10/10** | **10/10** | Console UI, `GET /`, `_cat/{indices,nodes,shards}`, `_mapping`, rich `_bulk`, `_analyze`, `_explain`, `_validate/query`, 404 errors |
+| 3. Index Patterns & Field Caps | 21–30 | **10/10** | **10/10** | `resolve_index`, UI create, `_field_caps`, no-time pattern, dynamic refresh, formatters, Painless scripted fields, `_source` excludes, default index, type conflicts |
+| 4. Discover: DQL, Lucene & Time Picker | 31–40 | **10/10** | **10/10** | Histogram + table, DQL exact/bool/range/wildcard/exists, Lucene `query_string`, 0-hit state, Quick/Relative/Absolute time ranges, `size=500` & `track_total_hits` |
+| 5. Discover: Filters, Inspector & Saved Searches | 41–50 | **10/10** | **10/10** | `is`, `is not`, `is one of`, `is not one of`, `exists`/`does not exist`, `is between`, invert/delete pills, custom DSL, columns/JSON/multi-sort, Saved Search lifecycle |
+| 6. Visualize: Core Charts & Aggregations | 51–60 | **10/10** | **10/10** | Vertical/Horizontal Bar, multi-series Line, stacked Area, Pie/Donut (`filters`), Metric (`avg`/`min`/`max`/`cardinality`/`percentiles`), Data Table, Tag Cloud, Markdown |
+| 7. Visualize: Advanced Aggs, Geo & TSVB | 61–70 | **10/10** | **10/10** | `histogram`, `range`, `date_range`, `significant_terms`, nested sub-aggs, `top_hits`, `geohash_grid` + `geo_bounds`, Coordinate Map, TSVB, Vega-Lite |
+| 8. Dashboards: Layout, Cross-Filtering & Sharing | 71–80 | **10/10** | **10/10** | 4-panel Dashboard, save & reload, cross-filtering, pin/unpin global filters, View ↔ Edit toggle, panel clone, title override, panel menu, save-as-copy, delete |
+| 9. Index Management & Saved Objects Lifecycle | 81–90 | **10/10** | **10/10** | Index Management UI, create/close/open/settings, aliases & atomic swap, component + index templates, data streams & `_rollover`, `_reindex`, Saved Objects UI & NDJSON export/import |
+| 10. Edge Cases, Special Types & Concurrency | 91–100 | **10/10** | **10/10** | `nested` query, `ip` CIDR / `boolean` / `float`, arrays & nulls, Unicode/Cyrillic/emoji, 1,000-key `terms`, 30-day `min_doc_count=0`, 10-panel `_msearch` burst, `Europe/Kyiv` TZ, `_bulk_get` integrity, 0 unexpected 4xx/5xx |
+| **Total** | **1–100** | **100/100** | **100/100** | **Zero unexpected HTTP 4xx/5xx on both backends** |
+
+## 10-Scenario Core Smoke Results (2026-12-17, OpenSearch Dashboards 3.9.0)
 
 | # | Scenario | Go | Rust | Notes |
 |---|---|---|---|---|

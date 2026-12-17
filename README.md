@@ -37,7 +37,7 @@ Verified on 2026-12-17 against OpenSearch 3.9.0 reference recordings:
 | Multi-node cluster & shard routing (`test_96`) | 148 passed | 148 passed |
 | Cross-DC & Cross-Cluster Search (`test_97`) | 147 passed | 147 passed |
 | Server config, TLS, auth & storage faults (`test_98`) | 9 passed | 9 passed |
-| OpenSearch Dashboards 3.9.0 UI E2E ([spec](docs/dashboards-compatibility.md)) | 10 / 10 passed | 10 / 10 passed |
+| OpenSearch Dashboards 3.9.0 UI & API E2E ([spec](docs/dashboards-compatibility.md)) | 100 / 100 passed | 100 / 100 passed |
 
 Both servers persist state to disk by default (`SLOP_DATA_DIR`, default `./data`) with crash-safe
 WAL + snapshots and survive `SIGKILL`; pass `SLOP_IN_MEMORY=true` for ephemeral in-memory runs.
