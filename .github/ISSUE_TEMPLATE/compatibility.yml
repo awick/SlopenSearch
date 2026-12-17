@@ -20,11 +20,11 @@ body:
   - type: textarea
     id: expected
     attributes:
-      label: What OpenSearch 3.9.0 answers
-      description: Status code and body from the reference (`make ref-up`, port 9290).
+      label: What OpenSearch 3.9.0 answers (optional)
+      description: Status code, response body, or expected behavior (no need to run OpenSearch locally if you already know what your client expects).
       render: json
     validations:
-      required: true
+      required: false
   - type: textarea
     id: actual
     attributes:

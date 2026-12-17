@@ -137,6 +137,25 @@ make rust-dev              # Rust server on http://127.0.0.1:9200
 Same targets exist for Rust (`make rust-up`, `make rust-test`) and the reference OpenSearch
 (`make ref-up`, `:9290`). Run `make help` for the full list.
 
+## Try It on Your Workload (Help Us Find Gaps)
+
+The fastest way to help this project is to point your existing OpenSearch/Elasticsearch test suite,
+client, or Dashboards at SlopenSearch and see what breaks:
+
+```bash
+# Build & run a ~26 MB container on port 9200 (no JVM, starts in ~100 ms)
+docker build -t slopensearch .
+docker run --rm -p 9200:9200 -e SLOP_IN_MEMORY=true slopensearch
+
+# Or build the Rust server image:
+docker build --target rust -t slopensearch:rust .
+```
+
+If any query, mapping, aggregation, or client call behaves differently from OpenSearch 3.9:
+[open a Compatibility Gap issue](https://github.com/ksimonm/SlopenSearch/issues/new?template=compatibility.yml)
+with the failing `curl` (or query JSON). Every confirmed mismatch gets added to the black-box
+regression suite and fixed in both Go and Rust.
+
 ## Developing & Testing
 
 Go and Rust share nothing except the test suite — you only need the toolchain for the server you
