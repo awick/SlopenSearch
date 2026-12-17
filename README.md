@@ -409,7 +409,7 @@ concurrent writes, searches and PITs completed 1,525 and 3,067 bulk requests res
 Peak server RSS fell from 14.5 GiB to 2.4 GiB. Recovery after a crash on 230,000 documents
 took 16.2 seconds before and 9.8 seconds after.
 
-### Container comparison, 2026-12-12
+### GeoNames 120k comparison, 2026-12-17
 
 To repeat the Go performance checks, use the two Geonames regression profiles.
 The first runs the full 120,000-document sample schedule. The second checks
@@ -429,55 +429,49 @@ make bench-scorecard DIR=bench/results/go-candidate/1m
 Use `TARGETS=ref,go,rust` to measure all three engines. See the benchmark guide
 for report fields and sampling details. [Benchmark guide](bench/README.md)
 
-OpenSearch 3.9.0, Rust, and Go ran the same OpenSearch Benchmark `geonames`
-`sample` workload with 120,000 indexed documents. Each container used the same
-four pinned CPUs and a 24 GiB memory limit. OpenSearch used a 12 GiB JVM heap.
-Indexing used eight clients. Search tasks used one client with two warmup and
-ten measured iterations. Scroll used one warmup and three measured iterations.
-The three large-terms tasks used one warmup and two measured iterations. The
-per-task time limit was 220 seconds. The Go rerun used server commit `32b7b0b`
-and 100 measured iterations each for `term` and `phrase`. The OpenSearch and
-Rust columns use the earlier runs at the same corpus size and container limits.
+The table below compares the reference OpenSearch 3.9.0 OSB `geonames` `sample`
+run (120,000 documents, 4 pinned CPUs, 12 GiB JVM heap) against current native
+release builds of Rust and Go (2026-12-17, 4 pinned CPUs, durable on-disk WAL,
+same 120,000 GeoNames corpus, 8 bulk clients × 5,000 docs, 2 warmup + 10
+measured search iterations, 25×1,000 scroll, and 45,587-term `large_*` queries).
 
-The table shows median service time in milliseconds. `Rust vs Go` divides Go's
-median by Rust's, so values above 1× favor Rust. The OpenSearch ratios use the
-same convention. Ratios are shown for operations that completed without errors.
-Earlier runs are in the [benchmark history](bench/history.jsonl).
-The standard `term` and `phrase` requests returned zero hits on the sampled
-Go indexes. The fixed regression queries measure searches with matching hits.
+Values are median latencies in milliseconds. `Rust vs Go` divides Go's median
+by Rust's, so values above 1× favor Rust and values below 1× favor Go. The
+OpenSearch ratios divide OpenSearch's median by each server's, so values above
+1× mean faster than OpenSearch.
 
 | Operation | OpenSearch 3.9.0 | Rust | Go | Rust vs OpenSearch | Go vs OpenSearch | Rust vs Go |
 |---|---:|---:|---:|---:|---:|---:|
-| `index-append` | 2,825 | 2,044 | 1,748 | **1.38×** | **1.62×** | 0.86× |
-| `index-stats` | 10.73 | 2.08 | 0.97 | **5.16×** | **11.01×** | 0.47× |
-| `node-stats` | 13.06 | 3.33 | 2.19 | **3.92×** | **5.98×** | 0.66× |
-| `match-all` | 21.56 | 0.82 | 46.12 | **26.22×** | 0.47× | **56.09×** |
-| `term` | 13.42 | 0.67 | 0.46 | **20.01×** | **29.42×** | 0.68× |
-| `phrase` | 28.29 | 1.08 | 0.66 | **26.21×** | **42.57×** | 0.62× |
-| `country_agg_uncached` | 11.82 | 34.01 | 172 | 0.35× | 0.07× | **5.07×** |
-| `country_agg_cached` | 5.64 | 2.35 | 0.35 | **2.41×** | **16.04×** | 0.15× |
-| `scroll` | 281 | 2,015 | 386 | 0.14× | 0.73× | 0.19× |
-| `expression` | 10.48 | 22.79 | 343 | 0.46× | 0.03× | **15.06×** |
-| `painless_static` | 12.19 | 32.89 | 571 | 0.37× | 0.02× | **17.37×** |
-| `painless_dynamic` | 9.28 | 35.53 | 552 | 0.26× | 0.02× | **15.55×** |
-| `decay_geo_gauss_function_score` | 11.95 | 15.90 | 269 | 0.75× | 0.04× | **16.89×** |
-| `decay_geo_gauss_script_score` | 10.81 | 37.06 | 565 | 0.29× | 0.02× | **15.26×** |
-| `field_value_function_score` | 6.61 | 3.27 | 168 | **2.02×** | 0.04× | **51.46×** |
-| `field_value_script_score` | 9.30 | 8.31 | 340 | **1.12×** | 0.03× | **40.85×** |
-| `large_terms` | 95.36 | 39.61 | 93.91 | **2.41×** | **1.02×** | **2.37×** |
-| `large_filtered_terms` | 69.01 | 41.26 | 316 | **1.67×** | 0.22× | **7.66×** |
-| `large_prohibited_terms` | 57.92 | 38.80 | 278 | **1.49×** | 0.21× | **7.15×** |
-| `desc_sort_population` | 7.92 | 7.03 | 137 | **1.13×** | 0.06× | **19.46×** |
-| `asc_sort_population` | 4.37 | 6.20 | 129 | 0.71× | 0.03× | **20.78×** |
-| `asc_sort_with_after_population` | 4.88 | 5.75 | 150 | 0.85× | 0.03× | **26.14×** |
-| `desc_sort_geonameid` | 8.18 | 7.37 | 140 | **1.11×** | 0.06× | **18.97×** |
-| `desc_sort_with_after_geonameid` | 8.44 | 8.33 | 232 | **1.01×** | 0.04× | **27.90×** |
-| `asc_sort_geonameid` | 7.21 | 6.77 | 139 | **1.06×** | 0.05× | **20.54×** |
-| `asc_sort_with_after_geonameid` | 6.09 | 6.68 | 183 | 0.91× | 0.03× | **27.34×** |
-| `numeric-term-cardinality-agg-high` | 112 | 190 | 285 | 0.59× | 0.39× | **1.50×** |
+| `index-append` | 2,825 | 1,217 | 997 | **2.32×** | **2.83×** | 0.82× |
+| `index-stats` | 10.73 | 2.05 | 1.77 | **5.22×** | **6.07×** | 0.86× |
+| `node-stats` | 13.06 | 3.02 | 1.80 | **4.32×** | **7.26×** | 0.59× |
+| `match-all` | 21.56 | 1.12 | 0.92 | **19.32×** | **23.36×** | 0.83× |
+| `term` | 13.42 | 0.93 | 0.91 | **14.46×** | **14.73×** | 0.98× |
+| `phrase` | 28.29 | 0.68 | 0.78 | **41.33×** | **36.20×** | **1.14×** |
+| `country_agg_uncached` | 11.82 | 14.09 | 2.28 | 0.84× | **5.19×** | 0.16× |
+| `country_agg_cached` | 5.64 | 0.91 | 0.70 | **6.18×** | **8.04×** | 0.77× |
+| `scroll` | 281 | 529 | 257 | 0.53× | **1.09×** | 0.49× |
+| `expression` | 10.48 | 8.06 | 4.70 | **1.30×** | **2.23×** | 0.58× |
+| `painless_static` | 12.19 | 20.87 | 3.60 | 0.58× | **3.39×** | 0.17× |
+| `painless_dynamic` | 9.28 | 13.66 | 3.23 | 0.68× | **2.87×** | 0.24× |
+| `decay_geo_gauss_function_score` | 11.95 | 6.44 | 5.79 | **1.86×** | **2.06×** | 0.90× |
+| `decay_geo_gauss_script_score` | 10.81 | 12.81 | 5.61 | 0.84× | **1.93×** | 0.44× |
+| `field_value_function_score` | 6.61 | 4.15 | 3.00 | **1.59×** | **2.21×** | 0.72× |
+| `field_value_script_score` | 9.30 | 9.52 | 2.49 | 0.98× | **3.73×** | 0.26× |
+| `large_terms` | 95.36 | 23.35 | 88.70 | **4.08×** | **1.08×** | **3.80×** |
+| `large_filtered_terms` | 69.01 | 23.58 | 102.18 | **2.93×** | 0.68× | **4.33×** |
+| `large_prohibited_terms` | 57.92 | 25.18 | 92.68 | **2.30×** | 0.62× | **3.68×** |
+| `desc_sort_population` | 7.92 | 5.87 | 2.58 | **1.35×** | **3.06×** | 0.44× |
+| `asc_sort_population` | 4.37 | 5.06 | 2.44 | 0.86× | **1.79×** | 0.48× |
+| `asc_sort_with_after_population` | 4.88 | 5.29 | 1.61 | 0.92× | **3.04×** | 0.30× |
+| `desc_sort_geonameid` | 8.18 | 6.96 | 3.70 | **1.18×** | **2.21×** | 0.53× |
+| `desc_sort_with_after_geonameid` | 8.44 | 6.91 | 4.41 | **1.22×** | **1.92×** | 0.64× |
+| `asc_sort_geonameid` | 7.21 | 5.89 | 1.72 | **1.22×** | **4.19×** | 0.29× |
+| `asc_sort_with_after_geonameid` | 6.09 | 5.24 | 1.85 | **1.16×** | **3.29×** | 0.35× |
+| `numeric-term-cardinality-agg-high` | 112 | 130 | 69.52 | 0.86× | **1.61×** | 0.54× |
 
-Measured indexing throughput was 8,274 docs/s for OpenSearch, 32,998 for Rust,
-and 12,883 for Go.
+Measured indexing throughput was 8,274 docs/s for OpenSearch, 33,922 for Rust,
+and 38,871 for Go.
 
 **Container memory**
 
