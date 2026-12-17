@@ -3559,6 +3559,9 @@ pub(crate) fn try_fast_bulk(
     let mut sync_tok = None;
     {
         let mut guard = store.write().unwrap_or_else(|e| e.into_inner());
+        if !guard.scrolls.is_empty() {
+            crate::http::search::materialize_scroll_snapshots(&mut guard);
+        }
         crate::model::visibility::scheduled_refresh(&mut guard);
         let valid = guard.indices.get(&target).is_some_and(|idx| {
             idx.uuid == orig_uuid

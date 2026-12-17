@@ -23,6 +23,8 @@ struct Column {
     group: Vec<u32>,
     /// Bucket key strings.
     ids: Vec<String>,
+    /// Cached numeric sort key per group when all distinct values are finite numbers.
+    num_keys: Option<Vec<f64>>,
     /// Values of doc number `d`: `tids[offsets[d]..offsets[d + 1]]`.
     offsets: Vec<u32>,
     tids: Vec<u32>,
@@ -49,7 +51,7 @@ fn column(idx: &Index, field: &str, version: u64) -> Option<Arc<Column>> {
                 super::doc_field_values_at(idx, doc, Some(id), field, "")
             })
             .collect();
-        let mut col = Column { raw: Vec::new(), group: Vec::new(), ids: Vec::new(), offsets: Vec::with_capacity(vals.len() + 1), tids: Vec::new() };
+        let mut col = Column { raw: Vec::new(), group: Vec::new(), ids: Vec::new(), num_keys: None, offsets: Vec::with_capacity(vals.len() + 1), tids: Vec::new() };
         let mut by_raw: HashMap<(String, String), u32> = HashMap::new();
         let mut by_id: HashMap<String, u32> = HashMap::new();
         col.offsets.push(0);
@@ -78,6 +80,23 @@ fn column(idx: &Index, field: &str, version: u64) -> Option<Arc<Column>> {
                 col.tids.push(tid);
             }
             col.offsets.push(col.tids.len() as u32);
+        }
+        // Pre-compute numeric sort keys per group when every group's first raw value is a finite number.
+        let mut nkeys = vec![f64::NAN; col.ids.len()];
+        let mut all_num = !col.ids.is_empty();
+        for (tid, &g) in col.group.iter().enumerate() {
+            let gi = g as usize;
+            if nkeys[gi].is_nan() {
+                if let Some(f) = crate::jsonv::to_f64(&col.raw[tid]).filter(|f| f.is_finite()) {
+                    nkeys[gi] = f;
+                } else {
+                    all_num = false;
+                    break;
+                }
+            }
+        }
+        if all_num {
+            col.num_keys = Some(nkeys);
         }
         let col = Arc::new(col);
         let mut cache = COLUMNS.lock().unwrap_or_else(|e| e.into_inner());
@@ -145,4 +164,141 @@ pub(super) fn bucket_docs<'a>(
         }
     }
     Some(FastBuckets { version, groups })
+}
+
+/// Fast path for `terms` aggregation with default order (`_count desc, _key asc`),
+/// no include/exclude/missing/script/format/keyed, and either no sub-aggregations
+/// or a single simple numeric `sum` sub-aggregation.
+/// Avoids allocating per-bucket `Vec<&Value>`/`Vec<u32>`/`TermBucket` for all groups.
+pub(super) struct FastSimpleTerms {
+    pub buckets: Vec<(Value, usize, Option<f64>)>,
+    pub sum_other: usize,
+}
+
+pub(super) fn simple_terms(
+    idx: &Index,
+    docs: &[&Value],
+    field: &str,
+    numeric_field: bool,
+    sum_field: Option<&str>,
+    size: usize,
+    min_doc_count: i64,
+) -> Option<FastSimpleTerms> {
+    let (version, nums) = super::docs_numbers(docs)?;
+    let col = column(idx, field, version)?;
+    let sum_col = match sum_field {
+        Some(sf) => {
+            let skel = crate::search::script_ctx::skeleton(idx);
+            let dc = crate::search::index::with_doc_ids(idx, |v, ids| {
+                if v != version {
+                    return None;
+                }
+                crate::search::painless_doc::doc_column(&skel, idx, v, ids, sf)
+            })??;
+            if dc.kind != "Longs" && dc.kind != "Doubles" {
+                return None;
+            }
+            Some(dc)
+        }
+        None => None,
+    };
+
+    let ng = col.ids.len();
+    let mut counts: Vec<u32> = vec![0; ng];
+    let mut first_tid: Vec<u32> = vec![u32::MAX; ng];
+    let mut sums: Vec<f64> = if sum_col.is_some() { vec![0.0; ng] } else { Vec::new() };
+
+    if let Some(sc) = &sum_col {
+        use crate::painless::fast::CV;
+        for &n_u32 in nums.iter() {
+            let n = n_u32 as usize;
+            let (lo, hi) = (*col.offsets.get(n)? as usize, *col.offsets.get(n + 1)? as usize);
+            if lo == hi {
+                continue;
+            }
+            let svals = sc.vals(n);
+            let doc_sum = if svals.len() == 1 {
+                match svals[0] {
+                    CV::L(v) => v as f64,
+                    CV::D(v) => v,
+                    _ => 0.0,
+                }
+            } else {
+                let mut acc = 0.0;
+                for &cv in svals {
+                    match cv {
+                        CV::L(v) => acc += v as f64,
+                        CV::D(v) => acc += v,
+                        _ => {}
+                    }
+                }
+                acc
+            };
+            for &tid in &col.tids[lo..hi] {
+                let g = col.group[tid as usize] as usize;
+                if first_tid[g] == u32::MAX {
+                    first_tid[g] = tid;
+                }
+                counts[g] += 1;
+                sums[g] += doc_sum;
+            }
+        }
+    } else {
+        for &n_u32 in nums.iter() {
+            let n = n_u32 as usize;
+            let (lo, hi) = (*col.offsets.get(n)? as usize, *col.offsets.get(n + 1)? as usize);
+            for &tid in &col.tids[lo..hi] {
+                let g = col.group[tid as usize] as usize;
+                if first_tid[g] == u32::MAX {
+                    first_tid[g] = tid;
+                }
+                counts[g] += 1;
+            }
+        }
+    }
+
+    let min_c = min_doc_count.max(1) as u32;
+    let mut eligible: Vec<(u32, u32)> = Vec::new();
+    for (g, &c) in counts.iter().enumerate() {
+        if c >= min_c {
+            eligible.push((g as u32, c));
+        }
+    }
+
+    let mut sum_other = 0usize;
+    if numeric_field {
+        let nkeys = col.num_keys.as_ref()?;
+        let cmp = |a: &(u32, u32), b: &(u32, u32)| {
+            b.1.cmp(&a.1)
+                .then_with(|| nkeys[a.0 as usize].total_cmp(&nkeys[b.0 as usize]))
+                .then_with(|| a.0.cmp(&b.0))
+        };
+        if size < eligible.len() {
+            eligible.select_nth_unstable_by(size, cmp);
+            sum_other = eligible[size..].iter().map(|e| e.1 as usize).sum();
+            eligible.truncate(size);
+        }
+        eligible.sort_unstable_by(cmp);
+    } else {
+        let ids = &col.ids;
+        let cmp = |a: &(u32, u32), b: &(u32, u32)| {
+            b.1.cmp(&a.1)
+                .then_with(|| ids[a.0 as usize].cmp(&ids[b.0 as usize]))
+                .then_with(|| a.0.cmp(&b.0))
+        };
+        if size < eligible.len() {
+            eligible.select_nth_unstable_by(size, cmp);
+            sum_other = eligible[size..].iter().map(|e| e.1 as usize).sum();
+            eligible.truncate(size);
+        }
+        eligible.sort_unstable_by(cmp);
+    }
+
+    let mut buckets = Vec::with_capacity(eligible.len());
+    for (g, c) in eligible {
+        let tid = first_tid[g as usize] as usize;
+        let sum_val = sum_col.as_ref().map(|_| sums[g as usize]);
+        buckets.push((col.raw[tid].clone(), c as usize, sum_val));
+    }
+    Some(FastSimpleTerms { buckets, sum_other })
 }

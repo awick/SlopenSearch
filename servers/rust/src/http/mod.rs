@@ -423,6 +423,13 @@ async fn handle_plain_inner(store: Shared, request: axum::extract::Request) -> a
             let (resp, sync_tok) = {
                 let mut guard = store.write().unwrap_or_else(|e| e.into_inner());
                 crate::search::index::trace("locked");
+                let is_scroll_read = req.path.ends_with("/_search/scroll")
+                    || req.path == "/_search/scroll"
+                    || ((req.method == "GET" || req.method == "POST")
+                        && (req.path.ends_with("/_search") || req.path == "/_search"));
+                if !guard.scrolls.is_empty() && !is_scroll_read {
+                    search::materialize_scroll_snapshots(&mut guard);
+                }
                 // Runtime threads have a large stack (main.rs): scripts and nested
                 // queries recurse.
                 crate::model::visibility::scheduled_refresh(&mut guard);

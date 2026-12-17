@@ -2695,13 +2695,48 @@ fn scroll_parse_id(id: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+pub(crate) fn materialize_scroll_snapshots(store: &mut Store) {
+    if store.scrolls.is_empty() {
+        return;
+    }
+    let need: Vec<String> = store
+        .scrolls
+        .iter()
+        .filter(|(_, st)| st.snapshot.is_empty() && !st.names.is_empty())
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in need {
+        let names = match store.scrolls.get(&id) {
+            Some(st) => st.names.clone(),
+            None => continue,
+        };
+        let snap: HashMap<String, Index> = names
+            .iter()
+            .filter_map(|n| store.indices.get(n).map(|i| (n.clone(), i.clone())))
+            .collect();
+        if let Some(st) = store.scrolls.get_mut(&id) {
+            st.snapshot = snap;
+        }
+    }
+}
+
 /// Searches the scroll's view for the page at the scroll position: a window of
 /// several pages, kept in the state, when the page can be cut from it.
 fn scroll_search(store: &mut Store, state: &mut ScrollState, req: &Req) -> Result<Value, ApiError> {
     use crate::http::scroll_pages;
     if let Some(linear) = state.linear.as_ref() {
         if req.query.iter().all(|(key, _)| matches!(key.as_str(), "scroll" | "scroll_id" | "rest_total_hits_as_int")) {
-            if let Some(page) = state.snapshot.get(&state.url_name).and_then(|idx| linear.page(idx, state.pos, state.page)) {
+            let target = if state.url_name.is_empty() && state.names.len() == 1 {
+                state.names[0].as_str()
+            } else {
+                state.url_name.as_str()
+            };
+            let idx_ref = if state.snapshot.is_empty() {
+                store.indices.get(target)
+            } else {
+                state.snapshot.get(target)
+            };
+            if let Some(page) = idx_ref.and_then(|idx| linear.page(idx, state.pos, state.page)) {
                 return Ok(page);
             }
         }
@@ -2862,10 +2897,17 @@ pub fn handle_scroll(store: &mut Store, req: &Req, rest: &[String]) -> Response 
             .iter()
             .all(|(key, _)| matches!(key.as_str(), "scroll" | "scroll_id" | "rest_total_hits_as_int"))
     {
-        if let (Some(linear), Some(idx)) = (
-            state.linear.as_ref(),
-            state.snapshot.get(&state.url_name),
-        ) {
+        let target = if state.url_name.is_empty() && state.names.len() == 1 {
+            state.names[0].as_str()
+        } else {
+            state.url_name.as_str()
+        };
+        let idx_ref = if state.snapshot.is_empty() {
+            store.indices.get(target)
+        } else {
+            state.snapshot.get(target)
+        };
+        if let (Some(linear), Some(idx)) = (state.linear.as_ref(), idx_ref) {
             if let Some((count, bytes)) = linear.page_bytes(idx, &id, state.pos, state.page) {
                 state.pos += count;
                 store.scrolls.insert(id, state);
@@ -3566,7 +3608,12 @@ fn handle_search_in(st: &mut StoreRef, req: &Req, name: &str) -> Response {
                 let linear = if names.len() == 1 && names[0] == name && !sp_state.verbose
                     && sp_state.response_processors.is_empty() && sp_state.original_size.is_none()
                 {
-                    store.indices.get(name).and_then(|idx| {
+                    let target = if name.is_empty() && names.len() == 1 {
+                        names[0].as_str()
+                    } else {
+                        name
+                    };
+                    store.indices.get(target).and_then(|idx| {
                         crate::http::scroll_pages::LinearScroll::prepare(idx, &scroll_body, req, &v)
                     })
                 } else {
@@ -3582,10 +3629,7 @@ fn handle_search_in(st: &mut StoreRef, req: &Req, name: &str) -> Response {
                         pos: raw_len,
                         page,
                         slice,
-                        snapshot: names
-                            .iter()
-                            .filter_map(|n| store.indices.get(n).map(|i| (n.clone(), i.clone())))
-                            .collect(),
+                        snapshot: HashMap::new(),
                         params: crate::http::scroll_pages::carried_params(&req.query),
                         raw_body: req.body.clone(),
                         window: None,

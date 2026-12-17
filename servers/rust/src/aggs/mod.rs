@@ -822,6 +822,38 @@ pub fn eval_aggs_root(
 
 /// Evaluates aggregations over stored sources with their document ids and,
 /// when available, the corresponding document numbers for column reads.
+fn aggs_skip_doc_ids(aggs: &Map<String, Value>, idx: &Index) -> bool {
+    if idx.mappings.get("derived").is_some() || agg_join_field(idx).is_some() {
+        return false;
+    }
+    for (_, def_val) in aggs {
+        let Some(def) = def_val.as_object() else { return false };
+        let Some(t) = def.get("terms").and_then(|v| v.as_object()) else { return false };
+        if t.contains_key("script") || t.contains_key("missing") || t.contains_key("include") || t.contains_key("exclude") || t.contains_key("order") {
+            return false;
+        }
+        let f = map_str(t, "field");
+        if f.is_empty() || f.starts_with('_') {
+            return false;
+        }
+        if let Some(sub) = sub_aggs(def) {
+            if sub.len() != 1 {
+                return false;
+            }
+            let (_, sdef) = sub.iter().next().unwrap();
+            let Some(sobj) = sdef.as_object() else { return false };
+            if sobj.len() != 1 || !sobj.contains_key("sum") {
+                return false;
+            }
+            let Some(sb) = sobj.get("sum").and_then(|v| v.as_object()) else { return false };
+            if sb.len() != 1 || !sb.contains_key("field") {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 pub fn eval_aggs_with_sources<'a>(
     aggs: &Map<String, Value>,
     docs: &[&'a Value],
@@ -840,8 +872,10 @@ pub fn eval_aggs_with_sources<'a>(
     }
 
     let _clear = ClearSources;
-    // SAFETY: the borrowed ids live until the guard clears the table.
-    unsafe { set_doc_ids(ids) };
+    if !aggs_skip_doc_ids(aggs, idx) {
+        // SAFETY: the borrowed ids live until the guard clears the table.
+        unsafe { set_doc_ids(ids) };
+    }
     set_root_docs(numbers.map(|(version, nums)| (docs, version, nums)));
     eval_aggs_root(aggs, docs, idx, typed)
 }
@@ -5491,10 +5525,95 @@ fn terms_agg<'a>(
     let sub = sub_aggs(def);
     let collect_docs = sub.is_some();
     let include_empty = min_doc_count == 0 && is_mapped_field(idx, &field, prefix);
+    let joined = agg_join_field(idx).is_some_and(|jf| field == jf || field.starts_with(&format!("{}#", jf)));
+
+    // Ultra-fast column path for simple terms (no sub-aggs or single numeric `sum` sub-agg).
+    if script_src.is_none()
+        && missing.is_none()
+        && value_type.is_empty()
+        && prefix.is_empty()
+        && !field.is_empty()
+        && !joined
+        && field != "_index"
+        && !include_empty
+        && include.is_none()
+        && exclude.is_none()
+        && t.get("order").is_none()
+        && !keyed
+        && !show_err
+        && format.is_empty()
+    {
+        let is_num_ft = matches!(
+            field_type.as_str(),
+            "integer" | "long" | "short" | "byte" | "float" | "double" | "half_float" | "scaled_float" | "unsigned_long"
+        );
+        let is_kw_ft = field_type == "keyword";
+        if is_num_ft || is_kw_ft {
+            let simple_sum: Option<(String, String)> = match &sub {
+                None => None,
+                Some(sm) if sm.len() == 1 => {
+                    let (sname, sdef) = sm.iter().next().unwrap();
+                    let sobj = sdef.as_object();
+                    let sum_body = sobj
+                        .filter(|o| o.len() == 1 && o.contains_key("sum"))
+                        .and_then(|o| o.get("sum"))
+                        .and_then(|v| v.as_object());
+                    match sum_body {
+                        Some(sb) if sb.len() == 1 && sb.contains_key("field") => {
+                            let sf = map_str(sb, "field");
+                            if !sf.is_empty() && !field_is_date(idx, &sf, "") {
+                                Some((sname.clone(), sf))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if sub.is_none() || simple_sum.is_some() {
+                if let Some(res) = terms_column::simple_terms(
+                    idx,
+                    docs,
+                    &field,
+                    is_num_ft,
+                    simple_sum.as_ref().map(|(_, sf)| sf.as_str()),
+                    size,
+                    min_doc_count,
+                ) {
+                    let sum_key = simple_sum.as_ref().map(|(sn, _)| {
+                        if typed { format!("sum#{}", sn) } else { sn.clone() }
+                    });
+                    let mut out_buckets = Vec::with_capacity(res.buckets.len());
+                    for (raw, count, sum_val) in res.buckets {
+                        let (key, kas) = term_key_and_string(&field_type, &raw, "");
+                        let mut bm = Map::new();
+                        bm.insert("key".to_string(), key);
+                        if let Some(kas) = kas {
+                            bm.insert("key_as_string".to_string(), Value::String(kas));
+                        }
+                        bm.insert("doc_count".to_string(), json!(count));
+                        if let (Some(sk), Some(sv)) = (&sum_key, sum_val) {
+                            let mut sm = Map::new();
+                            sm.insert("value".to_string(), json_num(sv));
+                            bm.insert(sk.clone(), Value::Object(sm));
+                        }
+                        out_buckets.push(Value::Object(bm));
+                    }
+                    let mut result = Map::new();
+                    result.insert("doc_count_error_upper_bound".to_string(), json!(0));
+                    result.insert("sum_other_doc_count".to_string(), json!(res.sum_other));
+                    result.insert("buckets".to_string(), Value::Array(out_buckets));
+                    return Ok(Value::Object(result));
+                }
+            }
+        }
+    }
+
     // the values of the documents from the terms column of the field (the
     // same `doc_field_values`, cached per index content), with the doc
     // numbers of each bucket for its sub-aggregations
-    let joined = agg_join_field(idx).is_some_and(|jf| field == jf || field.starts_with(&format!("{}#", jf)));
     let fast = if script_src.is_none() && missing.is_none() && value_type.is_empty() && prefix.is_empty() && !field.is_empty() && !joined && field != "_index" {
         terms_column::bucket_docs(idx, docs, &field, collect_docs, include_empty)
     } else {

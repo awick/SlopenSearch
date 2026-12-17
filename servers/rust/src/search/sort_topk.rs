@@ -34,7 +34,14 @@ fn int_key(v: &Value) -> Option<i128> {
     }
 }
 
-type Column = Arc<Vec<Option<Cell>>>;
+pub(crate) struct SortCol {
+    pub cells: Vec<Option<Cell>>,
+    /// Compact flat `i64` column when every live document has a present `i64` value
+    /// (zero missing values, fits in `i64`), enabling register-speed top-k selection.
+    pub flat_i64: Option<Vec<i64>>,
+}
+
+type Column = Arc<SortCol>;
 
 static COLUMNS: Mutex<Vec<(String, Column)>> = Mutex::new(Vec::new());
 
@@ -79,7 +86,30 @@ fn column(store: &Store, idx_name: &str, idx: &Index, sp: &SortSpec) -> Option<(
                 }
             })
             .collect();
-        let col: Column = Arc::new(cells.ok()?);
+        let cells = cells.ok()?;
+        let mut flat = Vec::with_capacity(cells.len());
+        let mut all_i64 = !cells.is_empty();
+        for c in &cells {
+            match c {
+                Some(cell) if !cell.cell.0 => {
+                    if let Some(v) = cell.int.and_then(|x| i64::try_from(x).ok()) {
+                        flat.push(v);
+                    } else {
+                        all_i64 = false;
+                        break;
+                    }
+                }
+                None => flat.push(0),
+                _ => {
+                    all_i64 = false;
+                    break;
+                }
+            }
+        }
+        let col: Column = Arc::new(SortCol {
+            cells,
+            flat_i64: all_i64.then_some(flat),
+        });
         let mut cache = COLUMNS.lock().unwrap_or_else(|e| e.into_inner());
         cache.retain(|e| !e.0.starts_with(&format!("{}\u{1}", idx.uuid)) || e.0.split('\u{1}').nth(1) == Some(&version.to_string()));
         if cache.len() >= 16 {
@@ -134,6 +164,120 @@ pub(crate) fn select(
             cols.push(None);
         }
     }
+    // Fast path: single-field flat i64 column (e.g. population / geonameid asc/desc + search_after).
+    if specs.len() == 1 && specs[0].kind == 0 {
+        if let Some(col) = cols[0].as_ref() {
+            if let Some(flat) = col.flat_i64.as_deref() {
+                let desc = specs[0].desc;
+                let after_i64: Option<Option<i64>> = match after {
+                    None => Some(None),
+                    Some(a) if a.len() == 1 => {
+                        let v = sort_after_value(&a[0], &specs[0]).unwrap_or(Value::Null);
+                        int_key(&v).and_then(|x| i64::try_from(x).ok()).map(Some)
+                    }
+                    _ => None,
+                };
+                if let Some(after_v) = after_i64 {
+                    if want == 0 {
+                        return Some(Selected { positions: Vec::new(), count: cand.len() });
+                    }
+                    let cap = (2 * want.max(16)).min(cand.len() + 1);
+                    let mut kept: Vec<(i64, usize)> = Vec::with_capacity(cap);
+                    let mut has_bar = false;
+                    let mut bar_val = 0i64;
+                    let mut bar_pos = 0usize;
+                    if !desc {
+                        let cmp_asc = |a: &(i64, usize), b: &(i64, usize)| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1));
+                        for &(pos, doc) in cand {
+                            let v = *flat.get(doc as usize)?;
+                            if let Some(av) = after_v {
+                                if v <= av {
+                                    continue;
+                                }
+                            }
+                            if has_bar && (v > bar_val || (v == bar_val && pos >= bar_pos)) {
+                                continue;
+                            }
+                            kept.push((v, pos));
+                            if kept.len() >= 2 * want.max(16) {
+                                kept.select_nth_unstable_by(want - 1, cmp_asc);
+                                kept.truncate(want);
+                                let worst = *kept.iter().max_by(|a, b| cmp_asc(a, b)).unwrap();
+                                bar_val = worst.0;
+                                bar_pos = worst.1;
+                                has_bar = true;
+                            }
+                        }
+                        if kept.len() > want {
+                            kept.select_nth_unstable_by(want - 1, cmp_asc);
+                            kept.truncate(want);
+                        }
+                        if skip > 0 {
+                            if skip >= kept.len() {
+                                return Some(Selected { positions: Vec::new(), count: cand.len() });
+                            }
+                            kept.select_nth_unstable_by(skip, cmp_asc);
+                            let page = &mut kept[skip..];
+                            page.sort_unstable_by(cmp_asc);
+                            return Some(Selected {
+                                positions: page.iter().map(|e| e.1).collect(),
+                                count: cand.len(),
+                            });
+                        }
+                        kept.sort_unstable_by(cmp_asc);
+                        return Some(Selected {
+                            positions: kept.into_iter().map(|e| e.1).collect(),
+                            count: cand.len(),
+                        });
+                    } else {
+                        let cmp_desc = |a: &(i64, usize), b: &(i64, usize)| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1));
+                        for &(pos, doc) in cand {
+                            let v = *flat.get(doc as usize)?;
+                            if let Some(av) = after_v {
+                                if v >= av {
+                                    continue;
+                                }
+                            }
+                            if has_bar && (v < bar_val || (v == bar_val && pos >= bar_pos)) {
+                                continue;
+                            }
+                            kept.push((v, pos));
+                            if kept.len() >= 2 * want.max(16) {
+                                kept.select_nth_unstable_by(want - 1, cmp_desc);
+                                kept.truncate(want);
+                                let worst = *kept.iter().max_by(|a, b| cmp_desc(a, b)).unwrap();
+                                bar_val = worst.0;
+                                bar_pos = worst.1;
+                                has_bar = true;
+                            }
+                        }
+                        if kept.len() > want {
+                            kept.select_nth_unstable_by(want - 1, cmp_desc);
+                            kept.truncate(want);
+                        }
+                        if skip > 0 {
+                            if skip >= kept.len() {
+                                return Some(Selected { positions: Vec::new(), count: cand.len() });
+                            }
+                            kept.select_nth_unstable_by(skip, cmp_desc);
+                            let page = &mut kept[skip..];
+                            page.sort_unstable_by(cmp_desc);
+                            return Some(Selected {
+                                positions: page.iter().map(|e| e.1).collect(),
+                                count: cand.len(),
+                            });
+                        }
+                        kept.sort_unstable_by(cmp_desc);
+                        return Some(Selected {
+                            positions: kept.into_iter().map(|e| e.1).collect(),
+                            count: cand.len(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     // `general sort` order: per spec, integer cells by value, others with
     // `cmp_sort_cells`; descending reverses the order of present values.
     // Each candidate's cells are checked before comparison, so keys can
@@ -143,8 +287,8 @@ pub(crate) fn select(
             let (c, present) = match col {
                 None => (a_pos.cmp(&b_pos), true),
                 Some(col) => {
-                    let x = col[a_doc].as_ref().unwrap();
-                    let y = col[b_doc].as_ref().unwrap();
+                    let x = col.cells[a_doc].as_ref().unwrap();
+                    let y = col.cells[b_doc].as_ref().unwrap();
                     let c = match (x.int, y.int) {
                         (Some(p), Some(q)) if x.cell.0 == y.cell.0 => p.cmp(&q),
                         _ => cmp_sort_cells(&x.cell, &y.cell),
@@ -188,7 +332,7 @@ pub(crate) fn select(
                     None => compare_sort_values(&serde_json::json!(pos as i64), b),
                 },
                 Some(col) => {
-                    let x = col[doc].as_ref().unwrap();
+                    let x = col.cells[doc].as_ref().unwrap();
                     match (x.int, bi) {
                         (Some(p), Some(q)) => p.cmp(q),
                         _ => compare_sort_values(&x.cell.1, b),
@@ -209,7 +353,7 @@ pub(crate) fn select(
     let mut bar = None;
     for &(pos, doc) in cand {
         let doc = doc as usize;
-        if cols.iter().flatten().any(|col| col.get(doc).and_then(Option::as_ref).is_none()) {
+        if cols.iter().flatten().any(|col| col.cells.get(doc).and_then(Option::as_ref).is_none()) {
             return None;
         }
         if want == 0 || !after_ok(pos, doc) {

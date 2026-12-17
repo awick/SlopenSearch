@@ -1084,7 +1084,7 @@ fn painless_compile(spec: &ScriptSpec, ctx_name: &str) -> Result<Rc<crate::painl
 }
 
 /// The mapping-only copy of an index that the engine's doc lookup needs.
-fn skeleton(idx: &Index) -> Rc<Index> {
+pub(crate) fn skeleton(idx: &Index) -> Rc<Index> {
     if let Some(s) = LAST_SKELETON.with(|c| {
         c.borrow().as_ref().filter(|(v, s)| *v == idx.mapping_version && s.name == idx.name && s.uuid == idx.uuid).map(|e| e.1.clone())
     }) {
