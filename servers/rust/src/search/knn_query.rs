@@ -423,7 +423,6 @@ pub fn root_top_k(
 
     let Some(fields) = query.get("knn").and_then(Value::as_object) else { return Ok(None) };
     if fields.len() != 1 || query.len() != 1 || index::disabled() || index::verify()
-        || idx.delete_total != 0 || idx.order.len() != idx.docs.len()
         || !crate::mapping::knn_index::index_knn(idx)
     {
         return Ok(None);
@@ -456,6 +455,54 @@ pub fn root_top_k(
         .filter(|_| idx.docs.len() == idx.doc_values.len())
         .and_then(|f| index::candidates(idx, f, false))
         .filter(|c| !c.dup_ids && c.results.is_some());
+    let bounded = q.iter().all(|f| f.abs() <= f32::MAX as f64);
+    if bounded && kf.data_type != "binary" {
+        let (m_param, ef_c_param) = knn_method_params(def);
+        let vi = idx.knn_vector_index(field, &kf.space, m_param, ef_c_param);
+        if vi.len() == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        if vi.dim == q.len() {
+            let ef_search = spec
+                .get("method_parameters")
+                .and_then(|v| v.as_object())
+                .and_then(|mp| mp.get("ef_search"))
+                .and_then(to_f64)
+                .map(|v| v.max(0.0) as usize)
+                .unwrap_or(0);
+            let knn_hits = if let Some(f) = filter {
+                let matched_positions: Vec<usize> = if let Some(postings) = postings {
+                    postings
+                        .positions
+                        .into_iter()
+                        .zip(postings.results.unwrap())
+                        .filter_map(|(pos, (matched, _))| if matched { Some(pos) } else { None })
+                        .collect()
+                } else {
+                    let mut out = Vec::new();
+                    for (slot, id) in vi.doc_ids.iter().enumerate() {
+                        let Some(doc) = idx.docs.get(id) else { continue };
+                        if QueryCtx::new(idx, id, doc).eval(f)?.0 {
+                            out.push(vi.positions[slot]);
+                        }
+                    }
+                    out
+                };
+                vi.search_top_k_filtered_positions(&q, k, &matched_positions)
+            } else {
+                vi.search_top_k(&q, k, ef_search)
+            };
+            let mut hits: Vec<(usize, f64)> = knn_hits
+                .into_iter()
+                .map(|h| (vi.positions[h.slot], f32r(h.score * boost)))
+                .collect();
+            hits.sort_unstable_by_key(|&(p, _)| p);
+            return Ok(Some(hits));
+        }
+    }
+    if idx.delete_total != 0 || idx.order.len() != idx.docs.len() {
+        return Ok(None);
+    }
     let mut best = BinaryHeap::<Worse>::with_capacity(k);
     let mut vector = Vec::with_capacity(q.len());
     let mut collect = |position: usize, check_filter: bool| -> Result<(), ApiError> {

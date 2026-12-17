@@ -47,8 +47,14 @@ func TestKnnVectorIndexSmallExactAndHNSWRecall(t *testing.T) {
 		large.DocValues[id] = DocFieldValuesFromMap(map[string][]any{"v": arr})
 	}
 	lvi := large.KnnVectorIndex("v", "l2", 16, 100)
+	// Below hnswBuildThreshold (50000), KnnVectorIndex uses exact flat f32 scan.
+	if lvi.HasHNSW() {
+		t.Fatalf("600-doc index should use exact flat f32 scan below threshold")
+	}
+	// Explicitly build HNSW graph to test HNSW recall.
+	lvi.hnsw = buildHNSW(lvi, 16, 100)
 	if !lvi.HasHNSW() {
-		t.Fatalf("large index (%d docs) should build HNSW graph", lvi.Len())
+		t.Fatalf("explicit HNSW build should attach HNSW graph")
 	}
 	q := []float64{1.0, -2.0, 3.0, -4.0, 0.5, 1.5, -0.5, 2.5}
 	hnswHits := lvi.SearchTopK(q, 10, 100)

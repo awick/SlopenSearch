@@ -386,3 +386,153 @@ func (c *QueryCtx) knnTopK(p map[string]any, k int, filter map[string]any,
 	}
 	return out, nil
 }
+
+// DirectKnnTopK evaluates a top-level non-nested `knn` top-k query directly
+// over the cached KnnVectorIndex without iterating all index documents.
+// Returns (hits, true, nil) when handled, (nil, false, nil) to fall back.
+func DirectKnnTopK(idx *model.Index, query map[string]any) ([]MultiHit, bool, *apierr.Error) {
+	if idx == nil || len(query) != 1 {
+		return nil, false, nil
+	}
+	km, ok := query["knn"].(map[string]any)
+	if !ok || len(km) != 1 {
+		return nil, false, nil
+	}
+	field, raw, _ := singleEntry(km)
+	p, ok := raw.(map[string]any)
+	if !ok || p["_name"] != nil {
+		return nil, false, nil
+	}
+	if _, hasK := p["k"]; !hasK {
+		return nil, false, nil
+	}
+	if _, hasMin := p["min_score"]; hasMin {
+		return nil, false, nil
+	}
+	if _, hasMax := p["max_distance"]; hasMax {
+		return nil, false, nil
+	}
+	def, nested := knnFieldDef(idx, field)
+	if nested || def == nil {
+		return nil, false, nil
+	}
+	if t, _ := def["type"].(string); t != "knn_vector" {
+		return nil, false, nil
+	}
+	if _, hasFilter := p["filter"]; hasFilter {
+		if _, isMap := p["filter"].(map[string]any); !isMap {
+			return nil, false, nil
+		}
+	}
+	vec, ok := floatList(p["vector"])
+	if !ok || len(vec) == 0 {
+		return nil, false, nil
+	}
+	fi := mapping.KnnInfo(def)
+	if fi.DataType != "" && fi.DataType != "float" {
+		return nil, false, nil
+	}
+	if dimF, ok := jsonv.ToFloat(def["dimension"]); ok && int(dimF) > 0 && len(vec) != int(dimF) {
+		return nil, false, nil
+	}
+	if fi.Space == "cosinesimil" {
+		allZero := true
+		for _, x := range vec {
+			if x != 0 {
+				allZero = false
+				break
+			}
+		}
+		if allZero {
+			return nil, false, nil
+		}
+	}
+	kf, _ := jsonv.ToFloat(p["k"])
+	k := int(kf)
+	if k <= 0 || k > 10000 {
+		return nil, false, nil
+	}
+	bounded := !slices.ContainsFunc(vec, func(f float64) bool {
+		return !(math.Abs(f) <= math.MaxFloat32)
+	})
+	if !bounded {
+		return nil, false, nil
+	}
+	boost := 1.0
+	if b, ok := jsonv.ToFloat(p["boost"]); ok {
+		boost = b
+	}
+	mParam, efCParam := knnHnswBuildParams(def)
+	vi := idx.KnnVectorIndex(field, fi.Space, mParam, efCParam)
+	if vi == nil || vi.Dim != len(vec) {
+		return nil, false, nil
+	}
+	efSearch := 0
+	if mp, ok := p["method_parameters"].(map[string]any); ok {
+		if ef, ok := jsonv.ToFloat(mp["ef_search"]); ok && ef > 0 {
+			efSearch = int(ef)
+		}
+	}
+
+	var khits []model.KnnHit
+	if filter, hasFilter := p["filter"].(map[string]any); hasFilter {
+		var slots []int
+		hasPending := len(idx.Pending) > 0
+		allLive := !hasPending && len(idx.Docs) == len(idx.Order)
+		if ords, _, isExact := ExactKeywordPostings(idx, filter); isExact {
+			slots = make([]int, 0, len(ords))
+			for _, ord := range ords {
+				id := idx.Order[ord]
+				if slot, ok := vi.IDToSlot[id]; ok {
+					slots = append(slots, slot)
+				}
+			}
+		} else if df, isDF := PrepareDirectFilter(idx, filter); isDF {
+			df.ForEachMatch(idx, allLive, hasPending, func(ord int32) {
+				id := idx.Order[ord]
+				if slot, ok := vi.IDToSlot[id]; ok {
+					slots = append(slots, slot)
+				}
+			})
+		} else {
+			var plan QueryPlan
+			evalTop, prepErr := plan.PrepareTopQuery(idx, filter)
+			if prepErr != nil {
+				return nil, false, nil
+			}
+			for pos, id := range CandidateDocs(idx, filter) {
+				slot, ok := vi.IDToSlot[id]
+				if !ok {
+					continue
+				}
+				qc := plan.ForDocOrdinal(idx, id, nil, pos+1)
+				var m bool
+				var err *apierr.Error
+				if evalTop != nil {
+					m, _, err = evalTop(qc)
+				} else {
+					m, _, err = qc.Eval(filter)
+				}
+				if err != nil {
+					return nil, false, nil
+				}
+				if m {
+					slots = append(slots, slot)
+				}
+			}
+		}
+		khits = vi.SearchTopKFiltered(vec, k, slots)
+	} else {
+		khits = vi.SearchTopK(vec, k, efSearch)
+	}
+
+	out := make([]MultiHit, len(khits))
+	for i, h := range khits {
+		out[i] = MultiHit{
+			Idx:   idx,
+			Id:    h.DocID,
+			Score: h.Score * boost,
+		}
+	}
+	return out, true, nil
+}

@@ -4,13 +4,14 @@ import (
 	"container/heap"
 	"math"
 	"math/bits"
+	"runtime"
 	"sort"
 	"sync"
 
 	"slopensearch/internal/jsonv"
 )
 
-const hnswBuildThreshold = 256
+const hnswBuildThreshold = 50000
 
 // KnnHit is a single scored k-NN search result.
 type KnnHit struct {
@@ -259,10 +260,23 @@ func (vi *KnnVectorIndex) DistanceAndScore(q []float64, qNormSq float64, slot in
 			}
 		}
 		return s, float64(float32(1 / (1 + s)))
-	default: // l2
-		var s float64
-		for i, fv := range v {
-			diff := q[i] - float64(fv)
+	default: // l2 (4x-unrolled float32-friendly loop)
+		var s0, s1, s2, s3 float64
+		n := len(v)
+		i := 0
+		for ; i+3 < n; i += 4 {
+			d0 := q[i] - float64(v[i])
+			d1 := q[i+1] - float64(v[i+1])
+			d2 := q[i+2] - float64(v[i+2])
+			d3 := q[i+3] - float64(v[i+3])
+			s0 += d0 * d0
+			s1 += d1 * d1
+			s2 += d2 * d2
+			s3 += d3 * d3
+		}
+		s := (s0 + s1) + (s2 + s3)
+		for ; i < n; i++ {
+			diff := q[i] - float64(v[i])
 			s += diff * diff
 		}
 		return s, float64(float32(1 / (1 + s)))
@@ -344,22 +358,39 @@ func (vi *KnnVectorIndex) SearchTopK(q []float64, k, efSearch int) []KnnHit {
 		if efSearch < k {
 			efSearch = k
 		}
-		if efSearch < 100 {
-			efSearch = 100
+		if efSearch < 256 {
+			efSearch = 256
 		}
 		return vi.hnsw.search(vi, q, qn, k, efSearch)
 	}
 	return vi.exactScanTopK(q, qn, k)
 }
 
-func (vi *KnnVectorIndex) exactScanTopK(q []float64, qn float64, k int) []KnnHit {
-	n := len(vi.DocIDs)
-	if k > n {
-		k = n
+// SearchTopKFiltered returns the top k nearest vectors restricted to the given
+// slot indices, using fast float32 distance scoring.
+func (vi *KnnVectorIndex) SearchTopKFiltered(q []float64, k int, slots []int) []KnnHit {
+	if len(slots) == 0 || k <= 0 || len(q) != vi.Dim {
+		return nil
+	}
+	qn := queryNormSq(vi.Space, q)
+	if k > len(slots) {
+		k = len(slots)
 	}
 	h := make(worstScoreHeap, 0, k+1)
-	for slot := 0; slot < n; slot++ {
-		d, s := vi.DistanceAndScore(q, qn, slot)
+	qf32 := make([]float32, len(q))
+	for i, x := range q {
+		qf32[i] = float32(x)
+	}
+	isL2 := vi.Space == "" || vi.Space == "l2"
+	dim := vi.Dim
+	data := vi.Data
+	for _, slot := range slots {
+		var d, s float64
+		if isL2 {
+			d, s = l2DistF32(qf32, data[slot*dim:(slot+1)*dim])
+		} else {
+			d, s = vi.DistanceAndScore(q, qn, slot)
+		}
 		if len(h) < k {
 			heap.Push(&h, KnnHit{DocID: vi.DocIDs[slot], Slot: slot, Dist: d, Score: s})
 		} else if s > h[0].Score || (s == h[0].Score && slot < h[0].Slot) {
@@ -374,6 +405,118 @@ func (vi *KnnVectorIndex) exactScanTopK(q []float64, qn float64, k int) []KnnHit
 		return h[i].Slot < h[j].Slot
 	})
 	return h
+}
+
+func l2DistF32(q, v []float32) (float64, float64) {
+	var s0, s1, s2, s3 float32
+	n := len(v)
+	i := 0
+	for ; i+3 < n; i += 4 {
+		d0 := q[i] - v[i]
+		d1 := q[i+1] - v[i+1]
+		d2 := q[i+2] - v[i+2]
+		d3 := q[i+3] - v[i+3]
+		s0 += d0 * d0
+		s1 += d1 * d1
+		s2 += d2 * d2
+		s3 += d3 * d3
+	}
+	s := float64((s0 + s1) + (s2 + s3))
+	for ; i < n; i++ {
+		d := q[i] - v[i]
+		s += float64(d * d)
+	}
+	return s, float64(float32(1 / (1 + s)))
+}
+
+func (vi *KnnVectorIndex) exactScanTopK(q []float64, qn float64, k int) []KnnHit {
+	n := len(vi.DocIDs)
+	if k > n {
+		k = n
+	}
+	qf32 := make([]float32, len(q))
+	for i, x := range q {
+		qf32[i] = float32(x)
+	}
+	isL2 := vi.Space == "" || vi.Space == "l2"
+	dim := vi.Dim
+	data := vi.Data
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 8 {
+		workers = 8
+	}
+	if n < 2048 || workers <= 1 {
+		h := make(worstScoreHeap, 0, k+1)
+		for slot := 0; slot < n; slot++ {
+			var d, s float64
+			if isL2 {
+				d, s = l2DistF32(qf32, data[slot*dim:(slot+1)*dim])
+			} else {
+				d, s = vi.DistanceAndScore(q, qn, slot)
+			}
+			if len(h) < k {
+				heap.Push(&h, KnnHit{DocID: vi.DocIDs[slot], Slot: slot, Dist: d, Score: s})
+			} else if s > h[0].Score || (s == h[0].Score && slot < h[0].Slot) {
+				h[0] = KnnHit{DocID: vi.DocIDs[slot], Slot: slot, Dist: d, Score: s}
+				heap.Fix(&h, 0)
+			}
+		}
+		sort.Slice(h, func(i, j int) bool {
+			if h[i].Score != h[j].Score {
+				return h[i].Score > h[j].Score
+			}
+			return h[i].Slot < h[j].Slot
+		})
+		return h
+	}
+	parts := make([]worstScoreHeap, workers)
+	chunk := (n + workers - 1) / workers
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		start := w * chunk
+		if start >= n {
+			break
+		}
+		end := start + chunk
+		if end > n {
+			end = n
+		}
+		wg.Add(1)
+		go func(wi, s0, e0 int) {
+			defer wg.Done()
+			h := make(worstScoreHeap, 0, k+1)
+			for slot := s0; slot < e0; slot++ {
+				var d, sc float64
+				if isL2 {
+					d, sc = l2DistF32(qf32, data[slot*dim:(slot+1)*dim])
+				} else {
+					d, sc = vi.DistanceAndScore(q, qn, slot)
+				}
+				if len(h) < k {
+					heap.Push(&h, KnnHit{DocID: vi.DocIDs[slot], Slot: slot, Dist: d, Score: sc})
+				} else if sc > h[0].Score || (sc == h[0].Score && slot < h[0].Slot) {
+					h[0] = KnnHit{DocID: vi.DocIDs[slot], Slot: slot, Dist: d, Score: sc}
+					heap.Fix(&h, 0)
+				}
+			}
+			parts[wi] = h
+		}(w, start, end)
+	}
+	wg.Wait()
+	merged := make([]KnnHit, 0, k*workers)
+	for _, p := range parts {
+		merged = append(merged, p...)
+	}
+	sort.Slice(merged, func(i, j int) bool {
+		if merged[i].Score != merged[j].Score {
+			return merged[i].Score > merged[j].Score
+		}
+		return merged[i].Slot < merged[j].Slot
+	})
+	if len(merged) > k {
+		merged = merged[:k]
+	}
+	return merged
 }
 
 // worstScoreHeap keeps the worst (lowest score, or highest slot on tie) at index 0.

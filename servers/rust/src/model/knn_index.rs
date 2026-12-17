@@ -3,11 +3,12 @@
 
 use crate::mapping::knn::{f32r, source_vector_into};
 use crate::model::Index;
+use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::sync::{Arc, RwLock};
 
-const HNSW_BUILD_THRESHOLD: usize = 256;
+const HNSW_BUILD_THRESHOLD: usize = 50_000;
 
 #[derive(Clone, Debug)]
 pub struct KnnHit {
@@ -59,6 +60,8 @@ pub struct KnnVectorIndex {
     pub data: Vec<f32>,
     pub norms: Vec<f64>,
     pub doc_ids: Vec<String>,
+    pub positions: Vec<usize>,
+    pub pos_to_slot: Vec<u32>,
     pub id_to_slot: HashMap<String, usize>,
     hnsw: Option<HnswGraph>,
 }
@@ -130,10 +133,12 @@ fn build_knn_vector_index(
     let mut data: Vec<f32> = Vec::new();
     let mut norms: Vec<f64> = Vec::new();
     let mut doc_ids: Vec<String> = Vec::new();
+    let mut positions: Vec<usize> = Vec::new();
+    let mut pos_to_slot: Vec<u32> = vec![u32::MAX; idx.order.len()];
     let mut id_to_slot: HashMap<String, usize> = HashMap::new();
     let mut scratch: Vec<f64> = Vec::new();
 
-    for id in idx.order.iter() {
+    for (pos, id) in idx.order.iter().enumerate() {
         if idx.pending.contains(id) {
             continue;
         }
@@ -147,6 +152,7 @@ fn build_knn_vector_index(
             dim = scratch.len();
             data.reserve(idx.order.len() * dim);
             doc_ids.reserve(idx.order.len());
+            positions.reserve(idx.order.len());
             if space == "cosinesimil" {
                 norms.reserve(idx.order.len());
             }
@@ -166,6 +172,8 @@ fn build_knn_vector_index(
         let slot = doc_ids.len();
         id_to_slot.insert(id.clone(), slot);
         doc_ids.push(id.clone());
+        positions.push(pos);
+        pos_to_slot[pos] = slot as u32;
         if space == "cosinesimil" {
             norms.push(norm_sq);
         }
@@ -177,6 +185,8 @@ fn build_knn_vector_index(
         data,
         norms,
         doc_ids,
+        positions,
+        pos_to_slot,
         id_to_slot,
         hnsw: None,
     };
@@ -347,16 +357,143 @@ impl KnnVectorIndex {
         let qn = query_norm(&self.space, q);
         if let Some(ref g) = self.hnsw {
             if k < n / 2 {
-                let ef = ef_search.max(k).max(100);
+                let ef = ef_search.max(k).max(256);
                 return g.search(self, q, qn, k, ef);
             }
         }
         self.exact_scan_top_k(q, qn, k)
     }
 
+    /// Exact top-k over a pre-filtered slice of `idx.order` positions.
+    pub fn search_top_k_filtered_positions(
+        &self,
+        q: &[f64],
+        k: usize,
+        positions: &[usize],
+    ) -> Vec<KnnHit> {
+        if self.doc_ids.is_empty() || k == 0 || q.len() != self.dim || positions.is_empty() {
+            return Vec::new();
+        }
+        let qn = query_norm(&self.space, q);
+        if self.space == "l2" {
+            let q32: Vec<f32> = q.iter().map(|&x| x as f32).collect();
+            let mut heap: BinaryHeap<WorstHit> = BinaryHeap::with_capacity(k.min(positions.len()) + 1);
+            for &pos in positions {
+                if pos >= self.pos_to_slot.len() {
+                    continue;
+                }
+                let raw_slot = self.pos_to_slot[pos];
+                if raw_slot == u32::MAX {
+                    continue;
+                }
+                let slot = raw_slot as usize;
+                let dist = l2_dist_f32(&q32, self.vector_at(slot)) as f64;
+                if !dist.is_finite() {
+                    continue;
+                }
+                let score = f32r(1.0 / (1.0 + dist));
+                if heap.len() < k {
+                    heap.push(WorstHit { slot, dist, score });
+                } else if let Some(worst) = heap.peek() {
+                    if score > worst.score || (score == worst.score && slot < worst.slot) {
+                        heap.pop();
+                        heap.push(WorstHit { slot, dist, score });
+                    }
+                }
+            }
+            return self.finalize_heap(heap);
+        }
+        let mut heap: BinaryHeap<WorstHit> = BinaryHeap::with_capacity(k.min(positions.len()) + 1);
+        for &pos in positions {
+            if pos >= self.pos_to_slot.len() {
+                continue;
+            }
+            let raw_slot = self.pos_to_slot[pos];
+            if raw_slot == u32::MAX {
+                continue;
+            }
+            let slot = raw_slot as usize;
+            let (dist, score) = self.distance_and_score(q, qn, slot);
+            if !dist.is_finite() || !score.is_finite() {
+                continue;
+            }
+            if heap.len() < k {
+                heap.push(WorstHit { slot, dist, score });
+            } else if let Some(worst) = heap.peek() {
+                if score > worst.score || (score == worst.score && slot < worst.slot) {
+                    heap.pop();
+                    heap.push(WorstHit { slot, dist, score });
+                }
+            }
+        }
+        self.finalize_heap(heap)
+    }
+
     pub fn exact_scan_top_k(&self, q: &[f64], qn: f64, k: usize) -> Vec<KnnHit> {
         let n = self.doc_ids.len();
         let k = k.min(n);
+        if k == 0 {
+            return Vec::new();
+        }
+        if self.space == "l2" {
+            let q32: Vec<f32> = q.iter().map(|&x| x as f32).collect();
+            let dim = self.dim;
+            let data = &self.data;
+            let scan_range = |start: usize, end: usize| -> BinaryHeap<WorstHit> {
+                let mut heap: BinaryHeap<WorstHit> = BinaryHeap::with_capacity(k + 1);
+                let mut cutoff_dist = f32::INFINITY;
+                for slot in start..end {
+                    let off = slot * dim;
+                    let dist_f32 = l2_dist_f32(&q32, &data[off..off + dim]);
+                    if !dist_f32.is_finite() {
+                        continue;
+                    }
+                    if heap.len() == k && dist_f32 > cutoff_dist {
+                        continue;
+                    }
+                    let dist = dist_f32 as f64;
+                    let score = f32r(1.0 / (1.0 + dist));
+                    if heap.len() < k {
+                        heap.push(WorstHit { slot, dist, score });
+                        if heap.len() == k {
+                            cutoff_dist = heap.peek().unwrap().dist as f32;
+                        }
+                    } else if let Some(worst) = heap.peek() {
+                        if score > worst.score || (score == worst.score && slot < worst.slot) {
+                            heap.pop();
+                            heap.push(WorstHit { slot, dist, score });
+                            cutoff_dist = heap.peek().unwrap().dist as f32;
+                        }
+                    }
+                }
+                heap
+            };
+            if n >= 4096 {
+                const CHUNK: usize = 2048;
+                let chunks: Vec<usize> = (0..n).step_by(CHUNK).collect();
+                let heaps: Vec<BinaryHeap<WorstHit>> = chunks
+                    .into_par_iter()
+                    .map(|start| scan_range(start, (start + CHUNK).min(n)))
+                    .collect();
+                let mut merged: BinaryHeap<WorstHit> = BinaryHeap::with_capacity(k + 1);
+                for h in heaps {
+                    for item in h {
+                        if merged.len() < k {
+                            merged.push(item);
+                        } else if let Some(worst) = merged.peek() {
+                            if item.score > worst.score
+                                || (item.score == worst.score && item.slot < worst.slot)
+                            {
+                                merged.pop();
+                                merged.push(item);
+                            }
+                        }
+                    }
+                }
+                return self.finalize_heap(merged);
+            }
+            return self.finalize_heap(scan_range(0, n));
+        }
         let mut heap: BinaryHeap<WorstHit> = BinaryHeap::with_capacity(k + 1);
         for slot in 0..n {
             let (dist, score) = self.distance_and_score(q, qn, slot);
@@ -372,6 +509,10 @@ impl KnnVectorIndex {
                 }
             }
         }
+        self.finalize_heap(heap)
+    }
+
+    fn finalize_heap(&self, heap: BinaryHeap<WorstHit>) -> Vec<KnnHit> {
         let mut out: Vec<KnnHit> = heap
             .into_iter()
             .map(|w| KnnHit {
@@ -389,6 +530,32 @@ impl KnnVectorIndex {
         });
         out
     }
+}
+
+#[inline]
+fn l2_dist_f32(q: &[f32], v: &[f32]) -> f32 {
+    let mut s0 = 0.0f32;
+    let mut s1 = 0.0f32;
+    let mut s2 = 0.0f32;
+    let mut s3 = 0.0f32;
+    let mut qc = q.chunks_exact(4);
+    let mut vc = v.chunks_exact(4);
+    for (a, b) in (&mut qc).zip(&mut vc) {
+        let d0 = a[0] - b[0];
+        let d1 = a[1] - b[1];
+        let d2 = a[2] - b[2];
+        let d3 = a[3] - b[3];
+        s0 += d0 * d0;
+        s1 += d1 * d1;
+        s2 += d2 * d2;
+        s3 += d3 * d3;
+    }
+    let mut s = (s0 + s1) + (s2 + s3);
+    for (&a, &b) in qc.remainder().iter().zip(vc.remainder().iter()) {
+        let d = a - b;
+        s += d * d;
+    }
+    s
 }
 
 // Max-heap ordered so the *worst* hit (lowest score, or highest slot on tie) is on top.
@@ -750,7 +917,9 @@ mod tests {
             large.order.push(id.clone());
             large.docs.insert(id, json!({"v": arr}));
         }
-        let lvi = large.knn_vector_index("v", "l2", 16, 100);
+        let mut lvi = build_knn_vector_index(&large, "v", "l2", 16, 100);
+        assert!(!lvi.has_hnsw());
+        lvi.hnsw = Some(build_hnsw(&lvi, 16, 100));
         assert!(lvi.has_hnsw());
         let q = [1.0, -2.0, 3.0, -4.0, 0.5, 1.5, -0.5, 2.5];
         let hnsw_hits = lvi.search_top_k(&q, 10, 100);

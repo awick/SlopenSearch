@@ -911,6 +911,20 @@ fn plan_node(ctx: &QueryCtx, q: &Map<String, Value>) -> Option<Plan> {
                     let t = value_scalar_string(&nval)?;
                     Some(Plan::Any(field_key(Kind::Text, field), Arc::from([t])))
                 }
+                "integer" | "long" | "short" | "byte" | "float" | "double" | "half_float"
+                | "scaled_float" => {
+                    let v = to_f64(&nval)?;
+                    if !v.is_finite() {
+                        return None;
+                    }
+                    // For long/double, f64 loses precision above 2^53; fall back for huge ints.
+                    if let Some(i) = nval.as_i64() {
+                        if i.abs() > (1i64 << 53) {
+                            return None;
+                        }
+                    }
+                    Some(Plan::ExactRange(field_key(Kind::Numeric, field), v, v))
+                }
                 _ => None,
             }
         }
@@ -1915,6 +1929,15 @@ pub fn candidates(idx: &Index, query: &Map<String, Value>, extra_values: bool) -
         let mut results = direct.as_ref().map(|dm| match_results(inv, dm, docs.iter().copied()));
         if let Some(g) = &general {
             results = direct_results(idx, inv, g, &docs);
+        } else if results.is_none() && matches!(p, Plan::ExactRange(..)) {
+            if let Some(bm) = query.get("term").and_then(Value::as_object) {
+                let boost = single(bm)
+                    .and_then(|(_, raw)| raw.as_object())
+                    .and_then(|m| m.get("boost"))
+                    .and_then(to_f64)
+                    .unwrap_or(1.0);
+                results = Some(vec![(true, boost); docs.len()]);
+            }
         }
         Some(Candidates { positions, results, dup_ids, docs, version: inv.version })
     })

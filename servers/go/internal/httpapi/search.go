@@ -1134,6 +1134,19 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 						}
 					}
 				}
+				if topSort == nil && !hasAggs && len(postFilter) == 0 && !hasMinScore &&
+					len(indices) == 1 && !collectTotal {
+					if kHits, isKnn, kErr := search.DirectKnnTopK(idx, q); kErr != nil {
+						writeError(w, kErr)
+						return
+					} else if isKnn {
+						matched = kHits
+						total = len(kHits)
+						directTotal = true
+						topScores = nil
+						continue
+					}
+				}
 			}
 			if simpleMatchAll && allLive && sf == nil && shardScore == nil && !hasMinScore && topSort != nil {
 				afterPre, _ := body["search_after"].([]any)

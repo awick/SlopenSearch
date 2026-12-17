@@ -234,6 +234,65 @@ func PrepareDirectFilter(idx *model.Index, query map[string]any) (*DirectFilter,
 			Score:  pred.Boost,
 		}, true
 	}
+	// Bare numeric term query (e.g. {"term": {"cat": 3}})
+	if tm, isTerm := query["term"].(map[string]any); isTerm && len(tm) == 1 {
+		field, rawVal, _ := singleEntry(tm)
+		boost := 1.0
+		val := rawVal
+		if vm, ok := rawVal.(map[string]any); ok {
+			for k := range vm {
+				switch k {
+				case "value", "boost", "_name":
+				default:
+					return nil, false
+				}
+			}
+			if vm["_name"] != nil {
+				return nil, false
+			}
+			var hasVal bool
+			val, hasVal = vm["value"]
+			if !hasVal {
+				return nil, false
+			}
+			if b, ok := jsonv.ToFloat(vm["boost"]); ok {
+				boost = b
+			}
+		}
+		if v, ok := jsonv.ToFloat(val); ok && !math.IsNaN(v) && !math.IsInf(v, 0) {
+			if _, nested := nestedAncestorPath(idx, field); !nested {
+				if def, mapped := mapping.FieldDef(idx, field); mapped && !(def["index"] == false && def["doc_values"] == false) {
+					ftype, _ := def["type"].(string)
+					floating, numeric := ordinalNumericType(ftype)
+					if numeric && ftype != "date" && ftype != "date_nanos" {
+						if !floating && v != math.Trunc(v) {
+							return nil, false
+						}
+						if col := idx.SortNumericColumn(field, floating); col != nil && col.AllSingle() {
+							pred := &DirectRangePred{
+								Field:     field,
+								Col:       col,
+								Floating:  floating,
+								HasLower:  true,
+								LowerIncl: true,
+								LowerInt:  int64(v),
+								LowerFlt:  v,
+								HasUpper:  true,
+								UpperIncl: true,
+								UpperInt:  int64(v),
+								UpperFlt:  v,
+								Boost:     boost,
+							}
+							return &DirectFilter{
+								Ranges: []*DirectRangePred{pred},
+								Score:  boost,
+							}, true
+						}
+					}
+				}
+			}
+		}
+	}
 	// bool.filter only
 	bm, isBool := query["bool"].(map[string]any)
 	if !isBool || len(bm) == 0 {
