@@ -2295,6 +2295,12 @@ def test_timeout_unparseable(client, corpus):
     assert err["reason"] == "failed to parse [bogus]"
 
 
+@pytest.mark.parametrize("timeout", ["500ms", "30000ms"])
+def test_timeout_milliseconds(client, corpus, timeout):
+    res = _s(client, corpus, timeout=timeout)
+    assert res["timed_out"] is False
+
+
 def test_profile_shape(client, corpus):
     res = _s(client, corpus, {"query": {"match": {"title": "fox"}}, "profile": True})
     assert list(res["profile"]) == ["shards"]

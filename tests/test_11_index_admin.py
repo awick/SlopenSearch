@@ -942,6 +942,15 @@ def test_get_mapping_closed_index_and_put(client, pfx):
     assert client.put(f"/{pfx}/_mapping", json={"properties": {"y": {"type": "keyword"}}}).status_code == 200
 
 
+def test_get_mapping_all_indices_root(client, mapped):
+    for path in ("/_mapping", "/_mappings"):
+        r = client.get(path)
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert mapped in body
+        assert "properties" in body[mapped]["mappings"]
+
+
 # --------------------------------------------------------------------------
 # aliases
 # --------------------------------------------------------------------------

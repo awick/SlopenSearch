@@ -765,8 +765,21 @@ fn dispatch(store: &mut Store, req: &Req) -> Response {
                 _ => method_not_allowed(req, &["GET", "HEAD", "DELETE"]),
             };
         }
+        "_mapping" | "_mappings" if segs.len() == 1 => {
+            return admin::get_mapping_api(store, req, "*", "");
+        }
         "_mapping" if segs.len() >= 3 && segs[1] == "field" => {
             return admin::get_mapping_api(store, req, "*", &segs[2..].join(","));
+        }
+        "_plugins" => {
+            if segs.len() == 3 && segs[1] == "_query" && segs[2] == "_datasources" && req.method == "GET" {
+                return json_response(200, serde_json::json!([]));
+            }
+            return crate::errors::err_response(ApiError::new(
+                "no_handler_found",
+                &format!("no handler found for uri [{}] and method [{}]", req.path, req.method),
+                404,
+            ));
         }
         "_alias" => {
             let alias_spec = segs[1..].join(",");

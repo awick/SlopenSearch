@@ -3346,10 +3346,18 @@ fn handle_search_in(st: &mut StoreRef, req: &Req, name: &str) -> Response {
             }
         }
         if let Some(v) = req.param("timeout") {
-            let ok = v.parse::<f64>().is_ok()
-                || (v.ends_with("ms") || v.ends_with('s') || v.ends_with('m') || v.ends_with('h') || v.ends_with('d'))
-                    && v[..v.len() - 1].parse::<f64>().is_ok()
-                || ["1ms", "-1"].contains(&v);
+            let num = if let Some(n) = v.strip_suffix("ms") {
+                n
+            } else if let Some(n) = v.strip_suffix("nanos") {
+                n
+            } else if let Some(n) = v.strip_suffix("micros") {
+                n
+            } else if let Some(n) = v.strip_suffix(['s', 'm', 'h', 'd']) {
+                n
+            } else {
+                v
+            };
+            let ok = (!num.is_empty() && num.parse::<f64>().is_ok()) || v == "-1";
             if !ok {
                 return err_response(ApiError::new(
                     "illegal_argument_exception",

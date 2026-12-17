@@ -1930,19 +1930,20 @@ fn mget_at(store: &mut Store, req: &Req, name: &str) -> Response {
         let idx_name = spec.get("_index").and_then(|v| v.as_str()).unwrap_or("");
         let id = spec.get("_id").and_then(|v| v.as_str()).unwrap_or("");
         let routing = spec.get("routing").and_then(|v| v.as_str()).unwrap_or("");
-        let idx = match store.indices.get(idx_name) {
-            Some(i) => i,
-            None => {
+        let idx = match crate::http::shared::resolve_read_target(store, idx_name) {
+            Ok(i) => i,
+            Err(e) => {
                 out.push(json!({"_index": idx_name, "_id": id,
-                    "error": {"type": "index_not_found_exception",
-                        "reason": format!("no such index [{}]", idx_name),
+                    "error": {"type": e.typ,
+                        "reason": e.reason,
                         "index": idx_name, "resource.type": "index_expression",
-                        "root_cause": [{"type": "index_not_found_exception",
-                            "reason": format!("no such index [{}]", idx_name),
+                        "root_cause": [{"type": e.typ,
+                            "reason": e.reason,
                             "index": idx_name, "resource.type": "index_expression"}]}}));
                 continue;
             }
         };
+        let real_idx = idx.name.as_str();
         if routing_required(idx) && routing.is_empty() {
             out.push(json!({"_index": idx_name, "_id": id,
                 "error": {"type": "routing_missing_exception",
@@ -1966,11 +1967,11 @@ fn mget_at(store: &mut Store, req: &Req, name: &str) -> Response {
         };
         let version = idx.versions.get(id).copied().unwrap_or(1);
         let mut m = Map::new();
-        m.insert("_index".to_string(), json!(idx_name));
+        m.insert("_index".to_string(), json!(real_idx));
         m.insert("_id".to_string(), json!(id));
         m.insert("_version".to_string(), json!(version));
         m.insert("_seq_no".to_string(), json!(idx.seq_nos.get(id).copied().unwrap_or(0)));
-        m.insert("_primary_term".to_string(), json!(store.doc_primary_term(&idx_name, id)));
+        m.insert("_primary_term".to_string(), json!(store.doc_primary_term(real_idx, id)));
         m.insert("found".to_string(), json!(true));
         let stored_spec = spec
             .get("stored_fields")

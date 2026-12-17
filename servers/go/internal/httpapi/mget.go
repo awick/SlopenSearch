@@ -99,13 +99,13 @@ func (s *Server) handleMget(w http.ResponseWriter, r *http.Request, pathIndex st
 		}
 		id, _ := e["_id"].(string)
 		doc := map[string]any{"_index": idxName, "_id": id}
-		idx, ok := s.Indices[idxName]
-		if !ok {
-			err := apierr.IndexNotFound(idxName)
-			doc["error"] = errorObject(err)
+		idx, rerr := s.resolveReadTarget(idxName)
+		if rerr != nil {
+			doc["error"] = errorObject(rerr)
 			docs = append(docs, doc)
 			continue
 		}
+		doc["_index"] = idx.Name
 		routing, _ := e["routing"].(string)
 		if idx.RoutingRequired() && routing == "" {
 			doc["error"] = errorObject(routingMissing(idx, id))

@@ -928,6 +928,26 @@ def test_mget_missing_index_in_path_returns_per_doc_error(client):
     assert r.json()["docs"][0]["error"]["type"] == "index_not_found_exception"
 
 
+def test_mget_resolves_alias(client, index_factory):
+    real = index_factory()
+    alias = _uniq("slopensearch-alias")
+    r = client.post("/_aliases", json={"actions": [{"add": {"index": real, "alias": alias}}]})
+    assert r.status_code == 200
+    _put(client, real, "d1", {"title": "via-alias"})
+    r1 = client.post(f"/{alias}/_mget", json={"ids": ["d1"]})
+    assert r1.status_code == 200
+    d1 = r1.json()["docs"][0]
+    assert d1["found"] is True
+    assert d1["_index"] == real
+    assert d1["_source"] == {"title": "via-alias"}
+    r2 = client.post("/_mget", json={"docs": [{"_index": alias, "_id": "d1"}]})
+    assert r2.status_code == 200
+    d2 = r2.json()["docs"][0]
+    assert d2["found"] is True
+    assert d2["_index"] == real
+    assert d2["_source"] == {"title": "via-alias"}
+
+
 # =========================================================================== _update
 
 

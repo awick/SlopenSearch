@@ -533,8 +533,24 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	if (segs[0] == "_mapping" || segs[0] == "_mappings") && len(segs) == 1 {
+		s.getMappingAPI(w, r, "*", "")
+		return
+	}
 	if segs[0] == "_mapping" && len(segs) >= 3 && segs[1] == "field" {
 		s.getMappingAPI(w, r, "*", strings.Join(segs[2:], ","))
+		return
+	}
+	if segs[0] == "_plugins" {
+		if len(segs) == 3 && segs[1] == "_query" && segs[2] == "_datasources" && r.Method == http.MethodGet {
+			writeJSON(w, 200, []any{})
+			return
+		}
+		writeError(w, &apierr.Error{
+			Type:   "no_handler_found",
+			Reason: fmt.Sprintf("no handler found for uri [%s] and method [%s]", r.URL.Path, r.Method),
+			Status: 404,
+		})
 		return
 	}
 	if segs[0] == "_alias" {
