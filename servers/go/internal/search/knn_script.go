@@ -100,6 +100,16 @@ func plKnnDocValues(field string, vals []any) *painless.DocValues {
 		return dv
 	}
 	arr := &painless.Array{Elem: "float"}
+	if len(vals) == 1 {
+		if f32s, ok := vals[0].([]float32); ok {
+			arr.Items = make([]any, len(f32s))
+			for i, x := range f32s {
+				arr.Items[i] = x
+			}
+			dv.Values = []any{arr}
+			return dv
+		}
+	}
 	for _, v := range vals {
 		f, _ := jsonv.ToFloat(v)
 		arr.Items = append(arr.Items, float32(f))

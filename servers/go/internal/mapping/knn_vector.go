@@ -151,7 +151,8 @@ func parseKnnVector(c *ParseContext, path string, def map[string]any, raw any) (
 	return out, nil
 }
 
-// indexKnnVector stores a knn_vector field value.
+// indexKnnVector stores a knn_vector field value as a compact []float32 slice
+// so vector indexing avoids per-dimension interface boxing and GC scanning.
 func (c *ParseContext) indexKnnVector(path string, def map[string]any, raw any) *apierr.Error {
 	if raw == nil {
 		return nil
@@ -160,11 +161,11 @@ func (c *ParseContext) indexKnnVector(path string, def map[string]any, raw any) 
 	if err != nil {
 		return err
 	}
-	vals := make([]any, len(vec))
+	f32 := make([]float32, len(vec))
 	for i, f := range vec {
-		vals[i] = f
+		f32[i] = float32(f)
 	}
-	c.Values.Append(path, vals...)
+	c.Values.Append(path, f32)
 	return nil
 }
 

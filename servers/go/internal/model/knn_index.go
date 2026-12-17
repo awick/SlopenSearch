@@ -118,6 +118,35 @@ func buildKnnVectorIndex(idx *Index, field, space string, m, efConstruction int)
 			continue
 		}
 		if len(vals) == 1 {
+			if f32s, ok := vals[0].([]float32); ok {
+				if len(f32s) == 0 {
+					continue
+				}
+				if vi.Dim == 0 {
+					vi.Dim = len(f32s)
+					vi.Data = make([]float32, 0, len(idx.Order)*vi.Dim)
+					vi.DocIDs = make([]string, 0, len(idx.Order))
+					if space == "cosinesimil" {
+						vi.NormSq = make([]float64, 0, len(idx.Order))
+					}
+				}
+				if len(f32s) != vi.Dim {
+					continue
+				}
+				slot := len(vi.DocIDs)
+				vi.IDToSlot[id] = slot
+				vi.DocIDs = append(vi.DocIDs, id)
+				vi.Data = append(vi.Data, f32s...)
+				if space == "cosinesimil" {
+					var normSq float64
+					for _, x := range f32s {
+						d := float64(x)
+						normSq += d * d
+					}
+					vi.NormSq = append(vi.NormSq, normSq)
+				}
+				continue
+			}
 			if arr, ok := vals[0].([]any); ok {
 				vals = arr
 			}

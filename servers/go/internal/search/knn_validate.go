@@ -318,6 +318,15 @@ func KnnFieldOutput(idx *model.Index, id, field string, def map[string]any, fiel
 	if len(vals) == 0 {
 		return nil, false, nil
 	}
+	if len(vals) == 1 {
+		if f32s, ok := vals[0].([]float32); ok {
+			expanded := make([]any, len(f32s))
+			for i, x := range f32s {
+				expanded[i] = float64(x)
+			}
+			vals = expanded
+		}
+	}
 	dt := mapping.KnnInfo(def).DataType
 	if fields {
 		out := make([]any, 0, len(vals))

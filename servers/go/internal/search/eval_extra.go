@@ -59,11 +59,29 @@ func (c *QueryCtx) fieldMatchedCount(field string, terms []string) int {
 	return n
 }
 
+func hasCustomAnalysis(idx *model.Index) bool {
+	if idx == nil || len(idx.Settings) == 0 {
+		return false
+	}
+	if idx.Settings["analysis"] != nil {
+		return true
+	}
+	if im, ok := idx.Settings["index"].(map[string]any); ok && im["analysis"] != nil {
+		return true
+	}
+	for k := range idx.Settings {
+		if strings.HasPrefix(k, "index.analysis.") || strings.HasPrefix(k, "analysis.") {
+			return true
+		}
+	}
+	return false
+}
+
 func textStatsVariant(idx *model.Index, analyzer string) string {
-	if idx == nil || len(idx.Settings) == 0 || idx.Settings["analysis"] == nil {
+	if !hasCustomAnalysis(idx) {
 		return "text\x00" + analyzer
 	}
-	settings, err := json.Marshal(idx.Settings["analysis"])
+	settings, err := json.Marshal(idx.Settings)
 	if err != nil {
 		return "text\x00" + analyzer
 	}

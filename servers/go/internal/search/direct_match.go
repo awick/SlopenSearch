@@ -139,6 +139,11 @@ func PrepareDirectMatch(idx *model.Index, query map[string]any) (*DirectMatch, b
 	}
 
 	aidx := mapping.AnalysisIndex(idx)
+	if hasCustomAnalysis(idx) {
+		if _, hasSyn := analysis.SynonymAlternatives(aidx, searchAnalyzer, qtext); hasSyn {
+			return nil, false
+		}
+	}
 	toks := analysis.Tokens(aidx, searchAnalyzer, qtext)
 	if len(toks) == 0 {
 		if zeroAll {
@@ -656,5 +661,45 @@ func (dm *DirectMatch) ForEachMatch(
 		if matchedCount >= dm.Required && validDoc && isLive(minOrd) {
 			fn(minOrd, sc)
 		}
+	}
+}
+
+// WarmTextPostings pre-builds cached TextFieldStats for top-level text fields
+// of a recovered index using the parallel builder so the first query after a
+// restart does not pay a cold-tokenization spike.
+func WarmTextPostings(idx *model.Index) {
+	if idx == nil || len(idx.Order) < 1000 {
+		return
+	}
+	props, ok := idx.Mappings["properties"].(map[string]any)
+	if !ok {
+		return
+	}
+	aidx := mapping.AnalysisIndex(idx)
+	for field, raw := range props {
+		def, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		ft, _ := def["type"].(string)
+		if ft != "text" {
+			continue
+		}
+		if iv, ok := def["index"].(bool); ok && !iv {
+			continue
+		}
+		analyzer := "standard"
+		if a, ok := def["analyzer"].(string); ok && a != "" {
+			analyzer = a
+		}
+		idx.TextFieldStats(field, textStatsVariant(idx, analyzer), func(vals []any, emit func(string)) bool {
+			for _, v := range vals {
+				s, _ := jsonv.ScalarString(v)
+				for _, t := range analysis.Tokens(aidx, analyzer, s) {
+					emit(t.Term)
+				}
+			}
+			return true
+		})
 	}
 }

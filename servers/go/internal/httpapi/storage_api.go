@@ -14,6 +14,7 @@ import (
 	"slopensearch/internal/apierr"
 	"slopensearch/internal/mapping"
 	"slopensearch/internal/model"
+	"slopensearch/internal/search"
 	"slopensearch/internal/storage"
 )
 
@@ -48,6 +49,9 @@ func (s *Server) OpenPersistence(dir string) error {
 	p, err := storage.Open(dir, &s.State, locks, mapping.RecomputeAllDocValues)
 	if err != nil {
 		return err
+	}
+	for _, idx := range s.Indices {
+		search.WarmTextPostings(idx)
 	}
 	s.persist = p
 	return nil

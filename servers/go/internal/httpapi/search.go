@@ -854,6 +854,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 	}
 	typedAggs := urlQuery.Get("typed_keys") != "" && urlQuery.Get("typed_keys") != "false"
 	var directAggOut map[string]any
+	directTotal := false
 	allDocsDirectAggs := collectTotal && hasAggs && !hasMinScore && len(postFilter) == 0 &&
 		len(indices) == 1 && indices[0].Name == name && sf == nil &&
 		len(query) == 1 && query["match_all"] != nil &&
@@ -1054,6 +1055,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 						dmHits, dmTotal := dm.EvalTopScores(idx, from+size, allLive, hasPending, hasMinScore, minScore)
 						matched = dmHits
 						total = dmTotal
+						directTotal = true
 						topScores = nil
 						continue
 					}
@@ -1091,6 +1093,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 						dfHits, dfTotal := df.EvalTopScores(idx, from+size, allLive, hasPending, hasMinScore, minScore)
 						matched = dfHits
 						total = dfTotal
+						directTotal = true
 						topScores = nil
 						continue
 					}
@@ -1401,7 +1404,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		matched = matched[:terminateAfter]
 		terminatedEarly = true
 	}
-	if !collectTotal && !matchAllPage && topScores == nil && topSort == nil {
+	if !collectTotal && !matchAllPage && !directTotal && topScores == nil && topSort == nil {
 		total = len(matched)
 	}
 	trackScores, _ := body["track_scores"].(bool)

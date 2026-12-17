@@ -181,7 +181,13 @@ func (s *Server) runByQuery(w http.ResponseWriter, r *http.Request, name string,
 		for _, hit := range hits {
 			id := hit.id
 			total++
-			doc, live := idx.DocSource(id)
+			var doc map[string]any
+			var live bool
+			if isDelete {
+				_, live = idx.Docs[id]
+			} else {
+				doc, live = idx.DocSource(id)
+			}
 			if !live || idx.SeqNos[id] != hit.seq {
 				// the search hit carries the refreshed version: if_seq_no fails
 				versionConflicts++
@@ -407,21 +413,79 @@ type byQueryHit struct {
 func byQueryHits(idx *model.Index, query map[string]any, maxDocs int64, checkQuery func(any) *apierr.Error) ([]byQueryHit, *apierr.Error) {
 	view := idx.EnterSearchView()
 	defer view.Leave()
+	hasPending := len(idx.Pending) > 0
+	allLive := !hasPending && len(idx.Docs) == len(idx.Order)
 	var hits []byQueryHit
-	for _, id := range idx.Order {
+	addOrd := func(ord int32) bool {
+		if maxDocs >= 0 && int64(len(hits)) >= maxDocs {
+			return false
+		}
+		id := idx.Order[ord]
+		hits = append(hits, byQueryHit{id, idx.SeqNos[id]})
+		return true
+	}
+	if checkQuery == nil {
+		if ords, _, isExact := search.ExactKeywordPostings(idx, query); isExact {
+			for _, ord := range ords {
+				if maxDocs >= 0 && int64(len(hits)) >= maxDocs {
+					break
+				}
+				id := idx.Order[ord]
+				if !allLive {
+					if _, live := idx.Docs[id]; !live {
+						continue
+					}
+					if hasPending {
+						if _, pending := idx.Pending[id]; pending {
+							continue
+						}
+					}
+				}
+				hits = append(hits, byQueryHit{id, idx.SeqNos[id]})
+			}
+			return hits, nil
+		}
+		if dm, isDM := search.PrepareDirectMatch(idx, query); isDM {
+			dm.ForEachMatch(idx, allLive, hasPending, false, func(ord int32, _ float64) {
+				addOrd(ord)
+			})
+			return hits, nil
+		}
+		if df, isDF := search.PrepareDirectFilter(idx, query); isDF {
+			df.ForEachMatch(idx, allLive, hasPending, func(ord int32) {
+				addOrd(ord)
+			})
+			return hits, nil
+		}
+	}
+	var plan search.QueryPlan
+	plan.CheckQuery = checkQuery
+	evalTop, prepErr := plan.PrepareTopQuery(idx, query)
+	if prepErr != nil {
+		return nil, prepErr
+	}
+	for pos, id := range search.CandidateDocs(idx, query) {
 		if maxDocs >= 0 && int64(len(hits)) >= maxDocs {
 			break
 		}
-		doc, live := idx.DocSource(id)
-		if !live {
-			continue
+		if !allLive {
+			if _, live := idx.Docs[id]; !live {
+				continue
+			}
+			if hasPending {
+				if _, pending := idx.Pending[id]; pending {
+					continue
+				}
+			}
 		}
-		if _, pending := idx.Pending[id]; pending {
-			continue
+		qc := plan.ForDocOrdinal(idx, id, nil, pos+1)
+		var match bool
+		var qerr *apierr.Error
+		if evalTop != nil {
+			match, _, qerr = evalTop(qc)
+		} else {
+			match, _, qerr = qc.Eval(query)
 		}
-		qc := search.NewQueryCtxForDoc(idx, id, doc)
-		qc.CheckQuery = checkQuery
-		match, _, qerr := qc.Eval(query)
 		if qerr != nil {
 			return nil, qerr
 		}

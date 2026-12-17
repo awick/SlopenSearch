@@ -138,6 +138,13 @@ func (c *QueryCtx) docVectorInto(field string, dst []float64) ([]float64, bool) 
 		return nil, false
 	}
 	if len(vals) == 1 {
+		if f32s, ok := vals[0].([]float32); ok {
+			dst = dst[:0]
+			for _, x := range f32s {
+				dst = append(dst, float64(x))
+			}
+			return dst, len(dst) > 0
+		}
 		if arr, ok := vals[0].([]any); ok {
 			vals = arr
 		}
@@ -202,7 +209,10 @@ func (c *QueryCtx) evalKnnField(field string, p map[string]any) (bool, float64, 
 	if b, ok := jsonv.ToFloat(p["boost"]); ok {
 		boost = b
 	}
-	def, _ := knnFieldDef(c.Idx, field)
+	def, nested := knnFieldDef(c.Idx, field)
+	if nested && c.NestedRoot == nil {
+		return false, 0, nil
+	}
 	fi := mapping.KnnInfo(def)
 	mParam, efCParam := knnHnswBuildParams(def)
 	var vi *model.KnnVectorIndex

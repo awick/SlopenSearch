@@ -1,6 +1,9 @@
 package model
 
-import "sync"
+import (
+	"runtime"
+	"sync"
+)
 
 // Posting locates a document in the order used by a search view.
 type Posting struct {
@@ -46,6 +49,8 @@ type TextFieldStats struct {
 	DocLen   []uint32
 	Terms    map[string][]TextTermPosting
 	Ordinals map[string][]int32
+	count    int
+	visit    postingsVisitor
 }
 
 // TermOrdinals returns the cached sorted document ordinals map derived from
@@ -167,8 +172,8 @@ func (idx *Index) FieldPostings(field, variant string, visit func([]any, func(st
 			if view.generation.mapping != gen.mapping || gen.values-view.generation.values != cache.writes ||
 				!idx.updatePostings(view, cache.changes) {
 				view.fields = nil
+				view.textStats = nil
 			}
-			view.textStats = nil
 			cache.changes, cache.writes = nil, 0
 		}
 	}
@@ -218,8 +223,8 @@ func (idx *Index) TextFieldStats(field, analyzer string, visit func([]any, func(
 			if view.generation.mapping != gen.mapping || gen.values-view.generation.values != cache.writes ||
 				!idx.updatePostings(view, cache.changes) {
 				view.fields = nil
+				view.textStats = nil
 			}
-			view.textStats = nil
 			cache.changes, cache.writes = nil, 0
 		}
 	}
@@ -240,51 +245,162 @@ func (idx *Index) TextFieldStats(field, analyzer string, visit func([]any, func(
 }
 
 func (idx *Index) buildTextFieldStats(field string, visit postingsVisitor) *TextFieldStats {
-	terms := make(map[string][]TextTermPosting)
-	docLen := make([]uint32, len(idx.Order))
-	n := 0
-	sumDL := 0.0
-	count := 0
-	var buf [1]any
-	for ordinal, id := range idx.Order {
-		if _, live := idx.Docs[id]; !live {
-			continue
-		}
-		if _, pending := idx.Pending[id]; pending {
-			continue
-		}
-		values, indexed := idx.DocValues[id]
-		if !indexed {
-			return nil
-		}
-		fvals, _ := values.GetInto(field, &buf)
-		if len(fvals) == 0 {
-			continue
-		}
-		n++
-		ord32 := int32(ordinal)
-		var dl uint32
-		tooLarge := false
-		if !visit(fvals, func(term string) {
-			dl++
-			list := terms[term]
-			if k := len(list); k > 0 && list[k-1].Ord == ord32 {
-				list[k-1].TF++
-				return
-			}
-			if count == maxPostings {
-				tooLarge = true
-				return
-			}
-			terms[term] = append(list, TextTermPosting{Ord: ord32, TF: 1})
-			count++
-		}) || tooLarge {
-			return nil
-		}
-		docLen[ordinal] = dl
-		sumDL += float64(dl)
+	totalDocs := len(idx.Order)
+	docLen := make([]uint32, totalDocs)
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 8 {
+		workers = 8
 	}
-	return &TextFieldStats{N: n, SumDL: sumDL, DocLen: docLen, Terms: terms}
+	if totalDocs < 4096 || workers <= 1 {
+		terms := make(map[string][]TextTermPosting)
+		n := 0
+		sumDL := 0.0
+		count := 0
+		var buf [1]any
+		for ordinal, id := range idx.Order {
+			if _, live := idx.Docs[id]; !live {
+				continue
+			}
+			if _, pending := idx.Pending[id]; pending {
+				continue
+			}
+			values, indexed := idx.DocValues[id]
+			if !indexed {
+				return nil
+			}
+			fvals, _ := values.GetInto(field, &buf)
+			if len(fvals) == 0 {
+				continue
+			}
+			n++
+			ord32 := int32(ordinal)
+			var dl uint32
+			tooLarge := false
+			if !visit(fvals, func(term string) {
+				dl++
+				list := terms[term]
+				if k := len(list); k > 0 && list[k-1].Ord == ord32 {
+					list[k-1].TF++
+					return
+				}
+				if count == maxPostings {
+					tooLarge = true
+					return
+				}
+				terms[term] = append(list, TextTermPosting{Ord: ord32, TF: 1})
+				count++
+			}) || tooLarge {
+				return nil
+			}
+			docLen[ordinal] = dl
+			sumDL += float64(dl)
+		}
+		return &TextFieldStats{N: n, SumDL: sumDL, DocLen: docLen, Terms: terms, count: count, visit: visit}
+	}
+
+	// Parallel build across contiguous chunks of idx.Order so each chunk's
+	// posting lists are already sorted and merge in chunk order without sorting.
+	type chunkRes struct {
+		terms map[string][]TextTermPosting
+		n     int
+		sumDL float64
+		count int
+		fail  bool
+	}
+	chunks := make([]chunkRes, workers)
+	chunkSize := (totalDocs + workers - 1) / workers
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		start := w * chunkSize
+		if start >= totalDocs {
+			break
+		}
+		end := start + chunkSize
+		if end > totalDocs {
+			end = totalDocs
+		}
+		wg.Add(1)
+		go func(wi, s, e int) {
+			defer wg.Done()
+			terms := make(map[string][]TextTermPosting, 4096)
+			n := 0
+			sumDL := 0.0
+			count := 0
+			var buf [1]any
+			for ordinal := s; ordinal < e; ordinal++ {
+				id := idx.Order[ordinal]
+				if _, live := idx.Docs[id]; !live {
+					continue
+				}
+				if _, pending := idx.Pending[id]; pending {
+					continue
+				}
+				values, indexed := idx.DocValues[id]
+				if !indexed {
+					chunks[wi].fail = true
+					return
+				}
+				fvals, _ := values.GetInto(field, &buf)
+				if len(fvals) == 0 {
+					continue
+				}
+				n++
+				ord32 := int32(ordinal)
+				var dl uint32
+				tooLarge := false
+				if !visit(fvals, func(term string) {
+					dl++
+					list := terms[term]
+					if k := len(list); k > 0 && list[k-1].Ord == ord32 {
+						list[k-1].TF++
+						return
+					}
+					if count == maxPostings {
+						tooLarge = true
+						return
+					}
+					terms[term] = append(list, TextTermPosting{Ord: ord32, TF: 1})
+					count++
+				}) || tooLarge {
+					chunks[wi].fail = true
+					return
+				}
+				docLen[ordinal] = dl
+				sumDL += float64(dl)
+			}
+			chunks[wi] = chunkRes{terms: terms, n: n, sumDL: sumDL, count: count}
+		}(w, start, end)
+	}
+	wg.Wait()
+
+	totalN := 0
+	totalSumDL := 0.0
+	totalCount := 0
+	termSizes := make(map[string]int, len(chunks[0].terms)*2)
+	for i := range chunks {
+		if chunks[i].fail {
+			return nil
+		}
+		totalN += chunks[i].n
+		totalSumDL += chunks[i].sumDL
+		totalCount += chunks[i].count
+		if totalCount > maxPostings {
+			return nil
+		}
+		for term, list := range chunks[i].terms {
+			termSizes[term] += len(list)
+		}
+	}
+	merged := make(map[string][]TextTermPosting, len(termSizes))
+	for term, sz := range termSizes {
+		merged[term] = make([]TextTermPosting, 0, sz)
+	}
+	for i := range chunks {
+		for term, list := range chunks[i].terms {
+			merged[term] = append(merged[term], list...)
+		}
+	}
+	return &TextFieldStats{N: totalN, SumDL: totalSumDL, DocLen: docLen, Terms: merged, count: totalCount, visit: visit}
 }
 
 func (idx *Index) buildPostings(field string, visit postingsVisitor) postingsField {
@@ -323,7 +439,7 @@ func (idx *Index) buildPostings(field string, visit postingsVisitor) postingsFie
 }
 
 func (idx *Index) updatePostings(view *postingsView, changes map[string]DocFieldValues) bool {
-	if len(changes) == 0 || len(view.fields) == 0 {
+	if len(changes) == 0 || (len(view.fields) == 0 && len(view.textStats) == 0) {
 		return true
 	}
 	positions := make([]Posting, 0, len(changes))
@@ -344,7 +460,105 @@ func (idx *Index) updatePostings(view *postingsView, changes map[string]DocField
 		}
 		view.fields[key] = entry
 	}
+	for key, st := range view.textStats {
+		if st == nil || st.visit == nil || !idx.updateTextFieldStats(key.field, st, positions, changes) {
+			delete(view.textStats, key)
+		}
+	}
 	return true
+}
+
+func (idx *Index) updateTextFieldStats(field string, st *TextFieldStats, positions []Posting, changes map[string]DocFieldValues) bool {
+	if len(idx.Order) > len(st.DocLen) {
+		grown := make([]uint32, len(idx.Order))
+		copy(grown, st.DocLen)
+		st.DocLen = grown
+	}
+	affected := make(map[string][]TextTermPosting)
+	var buf [1]any
+	// Track old terms from removed/updated documents and subtract old doc lengths.
+	posByID := make(map[string]int, len(positions))
+	for _, p := range positions {
+		posByID[p.ID] = p.Ordinal
+	}
+	for id, old := range changes {
+		if ord, hasPos := posByID[id]; hasPos && ord < len(st.DocLen) {
+			if oldDL := st.DocLen[ord]; oldDL > 0 {
+				st.SumDL -= float64(oldDL)
+				st.N--
+				st.DocLen[ord] = 0
+			}
+		}
+		if old.IsNil() {
+			continue
+		}
+		fvals, _ := old.GetInto(field, &buf)
+		if !st.visit(fvals, func(term string) { affected[term] = nil }) {
+			return false
+		}
+	}
+	// Visit new values for live changed documents.
+	for _, posting := range positions {
+		if _, live := idx.Docs[posting.ID]; !live {
+			continue
+		}
+		dv, found := idx.DocValues[posting.ID]
+		if !found {
+			return false
+		}
+		fvals, _ := dv.GetInto(field, &buf)
+		if len(fvals) == 0 {
+			continue
+		}
+		ord32 := int32(posting.Ordinal)
+		var dl uint32
+		if !st.visit(fvals, func(term string) {
+			dl++
+			list := affected[term]
+			if k := len(list); k > 0 && list[k-1].Ord == ord32 {
+				list[k-1].TF++
+				return
+			}
+			affected[term] = append(list, TextTermPosting{Ord: ord32, TF: 1})
+		}) {
+			return false
+		}
+		if dl > 0 {
+			st.DocLen[posting.Ordinal] = dl
+			st.SumDL += float64(dl)
+			st.N++
+		}
+	}
+	// Merge affected terms into st.Terms.
+	for term, added := range affected {
+		old := st.Terms[term]
+		if len(old) == 0 && len(added) == 0 {
+			continue
+		}
+		updated := make([]TextTermPosting, 0, len(old)+len(added))
+		for _, p := range old {
+			if int(p.Ord) >= len(idx.Order) {
+				return false
+			}
+			if _, changed := changes[idx.Order[p.Ord]]; changed {
+				continue
+			}
+			for len(added) > 0 && added[0].Ord < p.Ord {
+				updated = append(updated, added[0])
+				added = added[1:]
+			}
+			updated = append(updated, p)
+		}
+		updated = append(updated, added...)
+		st.count += len(updated) - len(old)
+		if len(updated) == 0 {
+			delete(st.Terms, term)
+		} else {
+			st.Terms[term] = updated
+		}
+	}
+	st.Ordinals = nil
+	return st.count <= maxPostings
 }
 
 func (idx *Index) updatePostingField(field string, entry *postingsField, positions []Posting, changes map[string]DocFieldValues) bool {
