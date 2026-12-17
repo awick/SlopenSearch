@@ -266,6 +266,9 @@ func CanEvaluateAllDocs(aggs map[string]any, idx *model.Index, typed bool) bool 
 	if len(aggs) == 0 || idx == nil {
 		return false
 	}
+	if canDirectIntTerms(aggs, idx) {
+		return true
+	}
 	if prepareTermsMetrics(aggs, nil, idx, "", typed) != nil {
 		return true
 	}
@@ -275,6 +278,9 @@ func CanEvaluateAllDocs(aggs map[string]any, idx *model.Index, typed bool) bool 
 // EvaluateAllDocs evaluates direct aggregations over all live documents of idx
 // without allocating a []Hit slice. Callers check CanEvaluateAllDocs first.
 func EvaluateAllDocs(aggs map[string]any, idx *model.Index, typed bool) (map[string]any, *apierr.Error) {
+	if canDirectIntTerms(aggs, idx) {
+		return evalDirectIntTermsAllDocs(aggs, idx, typed)
+	}
 	metrics := prepareTermsMetrics(aggs, nil, idx, "", typed)
 	if metrics != nil {
 		metrics.allDocs = true

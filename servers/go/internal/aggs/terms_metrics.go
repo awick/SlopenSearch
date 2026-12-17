@@ -2,8 +2,10 @@ package aggs
 
 import (
 	"encoding/json"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 
 	"slopensearch/internal/analysis"
 	"slopensearch/internal/jsonv"
@@ -383,9 +385,136 @@ func (p *termsMetricsPlan) collect(idx *model.Index, ignoreAbove int, limited bo
 		return
 	}
 	var metricColumn *model.NumericSortColumn
-	if column != nil && len(p.metrics) > 1 && len(p.metricFields) == 1 {
+	if column != nil && len(p.metrics) >= 1 && len(p.metricFields) == 1 {
 		field := p.metricFields[0]
 		metricColumn = idx.SortNumericColumn(field, !mapping.IsIntegerKind(idx.FieldTypes[field]))
+	}
+	// Parallel columnar fast-path for all-docs terms + numeric sub-metrics when
+	// both the term ordinal column and the numeric metric column are dense/single.
+	if p.allDocs && column != nil && metricColumn != nil && metricColumn.AllSingle() &&
+		len(p.metrics) > 0 && len(p.metricFields) == 1 && !hasMissingTerm {
+		canParallel := true
+		for _, m := range p.metrics {
+			if m.hasMissing {
+				canParallel = false
+				break
+			}
+		}
+		numTerms := column.NumTerms()
+		totalDocs := len(idx.Order)
+		if canParallel && totalDocs >= 4096 && numTerms > 0 && numTerms <= 65536 {
+			workers := runtime.GOMAXPROCS(0)
+			if workers > 8 {
+				workers = 8
+			}
+			if workers < 1 {
+				workers = 1
+			}
+			nMetrics := len(p.metrics)
+			type workerState struct {
+				counts  []int
+				metrics []projectedMetricValue
+				failed  bool
+			}
+			states := make([]workerState, workers)
+			chunk := (totalDocs + workers - 1) / workers
+			var wg sync.WaitGroup
+			for w := 0; w < workers; w++ {
+				start := w * chunk
+				if start >= totalDocs {
+					break
+				}
+				end := start + chunk
+				if end > totalDocs {
+					end = totalDocs
+				}
+				wg.Add(1)
+				go func(wi, s, e int) {
+					defer wg.Done()
+					cnt := make([]int, numTerms)
+					met := make([]projectedMetricValue, numTerms*nMetrics)
+					for pos := s; pos < e; pos++ {
+						ord, ok := column.Ordinal(pos)
+						if !ok {
+							states[wi].failed = true
+							return
+						}
+						if ord == 0 {
+							continue
+						}
+						cnt[ord]++
+						val, present, fok := metricColumn.FloatValue(pos)
+						if !fok {
+							states[wi].failed = true
+							return
+						}
+						if present {
+							base := int(ord) * nMetrics
+							for mi, m := range p.metrics {
+								met[base+mi].add(m.kind, val)
+							}
+						}
+					}
+					states[wi] = workerState{counts: cnt, metrics: met}
+				}(w, start, end)
+			}
+			wg.Wait()
+			allOK := true
+			for i := range states {
+				if states[i].failed {
+					allOK = false
+					break
+				}
+			}
+			if allOK {
+				for ord := uint32(1); int(ord) < numTerms; ord++ {
+					totalCnt := 0
+					for w := range states {
+						if len(states[w].counts) > int(ord) {
+							totalCnt += states[w].counts[ord]
+						}
+					}
+					if totalCnt == 0 {
+						continue
+					}
+					b := add(column.Term(ord), nil, false)
+					if b == nil {
+						continue
+					}
+					b.count += totalCnt - 1
+					b.metrics = make([]projectedMetricValue, nMetrics)
+					base := int(ord) * nMetrics
+					for mi, m := range p.metrics {
+						dst := &b.metrics[mi]
+						for w := range states {
+							if len(states[w].metrics) <= base+mi {
+								continue
+							}
+							src := &states[w].metrics[base+mi]
+							if src.count == 0 {
+								continue
+							}
+							switch m.kind {
+							case "sum", "avg":
+								dst.sum.add(src.sum.value)
+								dst.count += src.count
+							case "min":
+								if dst.count == 0 || src.extreme < dst.extreme {
+									dst.extreme = src.extreme
+								}
+								dst.count += src.count
+							case "max":
+								if dst.count == 0 || src.extreme > dst.extreme {
+									dst.extreme = src.extreme
+								}
+								dst.count += src.count
+							}
+						}
+					}
+				}
+				return
+			}
+		}
 	}
 	processOne := func(doc map[string]any, id string, pos int) {
 		var numeric float64
