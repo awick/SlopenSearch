@@ -60,7 +60,10 @@ func (c *QueryCtx) fieldMatchedCount(field string, terms []string) int {
 }
 
 func textStatsVariant(idx *model.Index, analyzer string) string {
-	settings, err := json.Marshal(idx.Settings)
+	if idx == nil || len(idx.Settings) == 0 || idx.Settings["analysis"] == nil {
+		return "text\x00" + analyzer
+	}
+	settings, err := json.Marshal(idx.Settings["analysis"])
 	if err != nil {
 		return "text\x00" + analyzer
 	}

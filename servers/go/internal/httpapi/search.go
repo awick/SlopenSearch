@@ -1047,6 +1047,29 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 				continue
 			}
 			allLive := !hasPending && len(idx.Docs) == len(idx.Order)
+			if sf == nil && shardScore == nil && !hasIdxBoost {
+				if dm, isDM := search.PrepareDirectMatch(idx, q); isDM {
+					if topScores != nil {
+						dmHits, dmTotal := dm.EvalTopScores(idx, from+size, allLive, hasPending, hasMinScore, minScore)
+						matched = dmHits
+						total = dmTotal
+						topScores = nil
+						continue
+					}
+					if topSort != nil && !hasMinScore {
+						dm.ForEachMatch(idx, allLive, hasPending, false, func(ord int32, _ float64) {
+							topSort.AddOrdinal(idx, ord)
+						})
+						continue
+					}
+					needScore := !collectTotal || hasMinScore
+					order := idx.Order
+					dm.ForEachMatch(idx, allLive, hasPending, needScore, func(ord int32, score float64) {
+						collectHit(idx, order[ord], nil, score, int(ord)+1)
+					})
+					continue
+				}
+			}
 			var evalTop func(*search.QueryCtx) (bool, float64, *apierr.Error)
 			if !simpleMatchAll {
 				var prepErr *apierr.Error

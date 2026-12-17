@@ -17,13 +17,23 @@ func CanCollectTopScores(query map[string]any) bool {
 			return false
 		}
 		switch kind {
-		case "term", "match", "match_phrase":
+		case "term", "match_phrase":
 			if len(body) != 1 {
 				return false
 			}
 			_, value, _ := singleEntry(body)
 			_, scalar := value.(string)
 			return scalar
+		case "match":
+			if len(body) != 1 {
+				return false
+			}
+			_, value, _ := singleEntry(body)
+			switch value.(type) {
+			case string, map[string]any:
+				return true
+			}
+			return false
 		case "terms", "function_score", "bool", "range", "geo_distance", "geo_bounding_box",
 			"constant_score", "multi_match", "dis_max":
 			return true

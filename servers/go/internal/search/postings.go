@@ -1,7 +1,6 @@
 package search
 
 import (
-	"encoding/json"
 	"iter"
 	"math"
 	"math/bits"
@@ -761,15 +760,10 @@ func textPostings(idx *model.Index, field string) map[string][]int32 {
 	if _, nested := nestedAncestorPath(idx, field); nested {
 		return nil
 	}
-	// Analyzer settings can change independently of mappings and doc values.
-	settings, err := json.Marshal(idx.Settings)
-	if err != nil {
-		return nil
-	}
 	c := QueryCtx{Idx: idx}
 	analyzer := c.indexAnalyzerName(field)
 	analysisIndex := mapping.AnalysisIndex(idx)
-	st := idx.TextFieldStats(field, "text\x00"+analyzer+"\x00"+string(settings), func(values []any, add func(string)) bool {
+	st := idx.TextFieldStats(field, textStatsVariant(idx, analyzer), func(values []any, add func(string)) bool {
 		for _, value := range values {
 			s, _ := jsonv.ScalarString(value)
 			for _, token := range analysis.Tokens(analysisIndex, analyzer, s) {

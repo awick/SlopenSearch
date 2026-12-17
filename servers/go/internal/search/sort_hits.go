@@ -1,6 +1,7 @@
 package search
 
 import (
+	"math"
 	"sort"
 
 	"slopensearch/internal/apierr"
@@ -174,6 +175,62 @@ func (c *TopSortCollector) Add(hit MultiHit) {
 	c.top.pos[last] = pos
 	c.hits[last] = hit
 	c.top.siftDown(0)
+}
+
+// AddOrdinal is a fast path for Add when the caller only has a 0-based ordinal
+// into idx.Order and no score is needed. When the primary sort spec has a
+// prepared numeric column and the heap is full, rejected documents avoid
+// idx.Order[ord] and MultiHit construction completely.
+func (c *TopSortCollector) AddOrdinal(idx *model.Index, ord int32) {
+	if len(c.after) == 0 && c.limit > 0 && len(c.hits) == c.limit {
+		sp0 := c.specs[0]
+		if sp0.numeric != nil {
+			if bits, present, handled := sp0.numeric.column.RawBits(int(ord)); handled {
+				pos := c.total
+				c.total++
+				n := len(c.specs)
+				last := c.top.slots[0]
+				var k0 sortKey
+				if !present {
+					k0 = sortKey{missing: true}
+				} else if sp0.numeric.floating {
+					k0 = sortKey{fltVal: math.Float64frombits(bits), kind: sortKeyFloat, valid: true}
+				} else {
+					k0 = sortKey{intVal: int64(bits), kind: sortKeyInt, valid: true}
+				}
+				cmp0 := compareSortKeys(k0, c.top.keys[last*n], sp0)
+				if cmp0 != 0 {
+					if !sortBefore(cmp0, sp0.Desc) {
+						return
+					}
+					hit := MultiHit{Idx: idx, Id: idx.Order[ord], DocOrdinal: int(ord) + 1}
+					c.top.keys[last*n] = k0
+					for j := 1; j < n; j++ {
+						c.top.keys[last*n+j] = keyForHit(hit, c.specs[j])
+					}
+					c.top.pos[last] = pos
+					c.hits[last] = hit
+					c.top.siftDown(0)
+					return
+				}
+				hit := MultiHit{Idx: idx, Id: idx.Order[ord], DocOrdinal: int(ord) + 1}
+				c.top.pos[c.limit] = pos
+				c.top.keys[c.limit*n] = k0
+				for j := 1; j < n; j++ {
+					c.top.keys[c.limit*n+j] = keyForHit(hit, c.specs[j])
+				}
+				if !c.top.before(c.limit, last) {
+					return
+				}
+				copy(c.top.keys[last*n:(last+1)*n], c.top.keys[c.limit*n:])
+				c.top.pos[last] = pos
+				c.hits[last] = hit
+				c.top.siftDown(0)
+				return
+			}
+		}
+	}
+	c.Add(MultiHit{Idx: idx, Id: idx.Order[ord], DocOrdinal: int(ord) + 1})
 }
 
 func (c *TopSortCollector) Results() ([]MultiHit, int) {
