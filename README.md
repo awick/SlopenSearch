@@ -12,10 +12,9 @@ The goal: same REST API, same responses, same errors — faster and leaner, in a
 
 > [!NOTE]
 > SlopenSearch is under active development and not production-ready yet: part of the API
-> is still missing (see [Status](#status)), there is a single node only, and access
-> control currently covers a limited set of permissions. See the
-> [single-node deployment guide](docs/single-node.md) for HTTPS, authentication and recovery.
-> Planned work is listed in [ROADMAP.md](ROADMAP.md).
+> is still missing (see [Status](#status)), and access control currently covers a limited
+> set of permissions. See the [single-node deployment guide](docs/single-node.md) for
+> HTTPS, authentication and recovery. Planned work is listed in [ROADMAP.md](ROADMAP.md).
 
 SlopenSearch aims to speak the OpenSearch 3.9 REST API closely enough that an existing
 client does not notice the difference. There are two independent implementations, one in
@@ -34,24 +33,63 @@ Two things are measured, and both matter:
 
 ## Status
 
-Local run on 2026-12-16 using working-tree builds based on `834a159`.
+Local run on 2026-12-17 (Go and Rust on `main`).
 
 | Test suite | Go | Rust |
 |---|---:|---:|
 | Single-node REST, sequential | 7,201 passed | 7,201 passed |
 | Single-node REST, four parallel workers | 7,201 passed | 7,201 passed |
-| Crash recovery with `SIGKILL` | 31 passed | 31 passed |
-| Server configuration, including storage failures and scoped authorization | 9 passed | 9 passed |
+| Crash recovery with `SIGKILL` (`test_95`) | 31 passed | 31 passed |
+| Multi-node cluster & shard routing (`test_96`) | 148 passed | 148 passed |
+| Cross-DC & Cross-Cluster Search (`test_97`) | 147 passed | 147 passed |
+| Server configuration, including storage failures and scoped authorization (`test_98`) | 9 passed | 9 passed |
 
 Use `make go-score` or `make rust-score` for results by area.
-Multi-node and cross-DC support (`test_96` and `test_97`) are planned in the
-[roadmap](ROADMAP.md).
 Both servers store their state on disk by default (`SLOP_DATA_DIR`, default `./data`; in Docker a named volume per server) and survive restarts and crashes; `SLOP_IN_MEMORY=true` keeps everything in memory instead (see [servers/go/README.md](servers/go/README.md#persistence) and [servers/rust/README.md](servers/rust/README.md)).
 
 ## Performance
 
 Standard benchmark results are recorded in [`bench/history.jsonl`](bench/history.jsonl)
 as ratios against the OpenSearch reference (`> 1` means better than OpenSearch).
+
+### Go and Rust native benchmark, 2026-12-17
+
+Recent optimizations across both implementations:
+
+- **Full-text & multi-field search**: direct BM25 posting scorers for `match` and `multi_match`, direct constant-score filter & numeric `term` execution, and skip-aware `deep_from` top-K selection.
+- **k-NN vector search**: compact contiguous `f32` vector storage with parallel 4×-unrolled exact scan (`recall@10 = 1.000` on 20k × 128d) and indexed numeric pre-filtering (`knn_filter`).
+- **Geo, scripting & scroll**: 2D `GeoBox` lat/lon intersection in Rust, parallel columnar float64 VM for Painless/expressions/`field_value_factor`/geo decay in Go, and zero-clone raw JSON scroll streaming.
+- **Writes & durability**: off-lock parallel `DocValues` bulk preparation in Go (`+43%` text bulk, `+50%` vector bulk), group-committed WAL `fdatasync` outside the store write lock in Rust (`update_single` 11.8× faster, `delete_single` 5.4× faster), and index-backed `delete_by_query`.
+
+Native run (`bench/run.py --size small`, 100,000 text docs + 20,000 × 128d vectors, 4 search clients / 8 write clients, durable on-disk WAL, `recall@10 = 1.000` and 10/10 totals & aggs parity):
+
+| Workload | Go (ops/s) | Go p50 / p99 (ms) | Rust (ops/s) | Rust p50 / p99 (ms) |
+|---|---:|---:|---:|---:|
+| `index_text` (100k docs) | 27,183 docs/s | 186.5 / 1,528.5 | 26,101 docs/s | 261.3 / 695.4 |
+| `index_vectors` (20k × 128d) | 28,595 docs/s | 97.8 / 212.7 | 29,984 docs/s | 124.5 / 163.9 |
+| `match` | 12,550.0 | 0.29 / 0.74 | 7,363.8 | 0.49 / 1.15 |
+| `match_frequent` | 8,127.0 | 0.45 / 1.14 | 1,242.5 | 3.03 / 6.51 |
+| `match_and` | 9,181.2 | 0.41 / 0.89 | 5,373.8 | 0.68 / 1.53 |
+| `multi_match` | 6,325.1 | 0.55 / 1.78 | 4,423.1 | 0.77 / 2.39 |
+| `bool` | 3,937.1 | 0.82 / 3.94 | 1,257.1 | 2.97 / 5.31 |
+| `filter_term_range` | 10,115.2 | 0.37 / 0.75 | 3,126.6 | 1.05 / 3.78 |
+| `geo_distance` | 7,972.4 | 0.45 / 1.14 | 4,119.6 | 0.91 / 1.84 |
+| `sort_price` | 2,177.5 | 1.53 / 5.62 | 1,354.5 | 2.60 / 6.17 |
+| `sort_date` | 6,820.2 | 0.53 / 1.27 | 4,255.2 | 0.84 / 2.09 |
+| `agg_terms` | 23,761.2 | 0.15 / 0.35 | 19,633.0 | 0.19 / 0.41 |
+| `agg_date_histogram` | 12,736.2 | 0.18 / 0.45 | 6,722.0 | 0.50 / 1.40 |
+| `agg_metrics` | 22,492.2 | 0.16 / 0.41 | 14,059.9 | 0.19 / 0.51 |
+| `highlight` | 4,878.6 | 0.72 / 1.84 | 2,224.0 | 1.52 / 5.85 |
+| `deep_from` (`from=5000`) | 959.5 | 3.76 / 9.49 | 705.8 | 5.42 / 11.06 |
+| `search_after` | 1,643.6 | 1.70 / 3.26 | 937.8 | 3.24 / 7.90 |
+| `knn` (`recall@10 = 1.000`) | 1,859.9 | 2.06 / 3.63 | 2,754.3 | 1.38 / 2.33 |
+| `knn_filter` (`recall@10 = 1.000`) | 2,977.3 | 1.27 / 2.45 | 4,660.9 | 0.77 / 1.66 |
+| `update_single` | 1,949.0 | 4.00 / 5.42 | 744.4 | 4.69 / 12.82 |
+| `delete_single` | 1,962.5 | 4.01 / 5.55 | 1,599.5 | 4.93 / 9.69 |
+| `bulk_update` | 23,805 docs/s | 309.6 / 398.9 | 12,233 docs/s | 519.5 / 1,243.9 |
+| `delete_by_query` | 33.7 | 7.69 / 122.7 | 39.4 | 17.94 / 57.14 |
+| `first_query_after_restart` | — | 1.3 ms | — | 8.4 ms |
+| Idle memory after index / restart | — | 705 / 1,595 MiB | — | 1,586 / 2,042 MiB |
 
 ### Rust and Go bulk indexing, 2026-12-12
 
