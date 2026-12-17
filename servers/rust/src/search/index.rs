@@ -1219,11 +1219,41 @@ fn run(inv: &InvertedIndex, p: &Plan) -> Vec<u32> {
             } else {
                 (numeric_range(lons, *west, 180.0), numeric_range(lons, -180.0, *east))
             };
-            if lats.len() <= west_values.len() + east_values.len() {
-                range_docs(inv, lats.iter())
-            } else {
-                range_docs(inv, west_values.iter().chain(east_values))
+            let lon_len = west_values.len() + east_values.len();
+            if lats.is_empty() || lon_len == 0 {
+                return Vec::new();
             }
+            // Intersect both latitude and longitude ranges so candidates are a 2D box,
+            // not a full global stripe.
+            let mut in_smaller = vec![false; inv.ids.len()];
+            let mut out = Vec::new();
+            if lats.len() <= lon_len {
+                for &(_, doc) in lats {
+                    if inv.live(doc) {
+                        in_smaller[doc as usize] = true;
+                    }
+                }
+                for &(_, doc) in west_values.iter().chain(east_values) {
+                    if in_smaller[doc as usize] {
+                        in_smaller[doc as usize] = false;
+                        out.push(doc);
+                    }
+                }
+            } else {
+                for &(_, doc) in west_values.iter().chain(east_values) {
+                    if inv.live(doc) {
+                        in_smaller[doc as usize] = true;
+                    }
+                }
+                for &(_, doc) in lats {
+                    if in_smaller[doc as usize] {
+                        in_smaller[doc as usize] = false;
+                        out.push(doc);
+                    }
+                }
+            }
+            out.sort_unstable();
+            out
         }
         Plan::Ids(ids) => {
             let mut out: Vec<u32> = ids.iter().filter_map(|id| inv.doc_of(id)).collect();

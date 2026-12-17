@@ -3555,6 +3555,7 @@ pub(crate) fn try_fast_bulk(
     let refresh_after_bulk = refresh || refresh_param == "wait_for";
     let mut items = Vec::with_capacity(prepared.len());
     let mut has_errors = false;
+    let mut sync_tok = None;
     {
         let mut guard = store.write().unwrap_or_else(|e| e.into_inner());
         crate::model::visibility::scheduled_refresh(&mut guard);
@@ -3654,14 +3655,28 @@ pub(crate) fn try_fast_bulk(
         if refresh_after_bulk {
             crate::model::visibility::refresh(idx);
         }
-        if persist && crate::storage::after_request(&mut guard).is_err() {
+        if persist {
+            match crate::storage::record_request(&mut guard) {
+                Ok(tok) => sync_tok = tok,
+                Err(_) => {
+                    return Some(err_response(ApiError::new(
+                        "io_exception",
+                        "Storage journal is unavailable",
+                        503,
+                    )));
+                }
+            }
+        }
+        crate::model::visibility::scheduled_refresh(&mut guard);
+    }
+    if let Some(tok) = sync_tok {
+        if crate::storage::sync_to(tok).is_err() {
             return Some(err_response(ApiError::new(
                 "io_exception",
                 "Storage journal is unavailable",
                 503,
             )));
         }
-        crate::model::visibility::scheduled_refresh(&mut guard);
     }
     // Build inverted index postings under a shared read lock so concurrent
     // searches on other indices run in parallel.
@@ -4343,6 +4358,38 @@ fn byq_matched(store: &Store, target: &str, req: &Req, body: &Map<String, Value>
     let idx = &store.indices[target];
     let extra = precompute_doc_values(idx);
     let mut ids = Vec::new();
+    if let Some(cands) = crate::search::index::candidates(idx, &qm, !extra.is_empty()) {
+        if !cands.dup_ids && req.index_access.is_none() {
+            if let Some(results) = cands.results {
+                for (&pos, (ok, _)) in cands.positions.iter().zip(results) {
+                    if !ok {
+                        continue;
+                    }
+                    let id = &idx.order[pos];
+                    if idx.pending.contains(id) || !idx.docs.contains_key(id) {
+                        continue;
+                    }
+                    ids.push(id.clone());
+                }
+                return Ok(ids);
+            }
+            for pos in cands.positions {
+                let id = &idx.order[pos];
+                if idx.pending.contains(id) {
+                    continue;
+                }
+                let Some(doc) = idx.docs.get(id) else {
+                    continue;
+                };
+                match crate::search::fetch::eval_doc_with_access(idx, id, doc, &extra, &qm, None) {
+                    Ok((true, _)) => ids.push(id.clone()),
+                    Ok(_) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            return Ok(ids);
+        }
+    }
     for id in &idx.order {
         if idx.pending.contains(id) { continue; }
         let Some(doc) = idx.docs.get(id) else { continue; };

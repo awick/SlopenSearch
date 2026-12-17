@@ -420,19 +420,24 @@ async fn handle_plain_inner(store: Shared, request: axum::extract::Request) -> a
                 }
             }
             let durable = durable_request(&req);
-            let resp = {
+            let (resp, sync_tok) = {
                 let mut guard = store.write().unwrap_or_else(|e| e.into_inner());
                 crate::search::index::trace("locked");
                 // Runtime threads have a large stack (main.rs): scripts and nested
                 // queries recurse.
                 crate::model::visibility::scheduled_refresh(&mut guard);
                 crate::search::index::trace("refreshed");
-                let resp = dispatch_persisted(&mut guard, &req);
+                let (resp, tok) = dispatch_persisted_deferred(&mut guard, &req);
                 crate::model::visibility::scheduled_refresh(&mut guard);
                 crate::search::index::trace("after request");
-                resp
+                (resp, tok)
             };
-            if durable {
+            if let Some(tok) = sync_tok {
+                if storage::sync_to(tok).is_err() {
+                    return (storage_unavailable(), req);
+                }
+            }
+            if durable && (req.path.ends_with("_bulk") || req.path.ends_with("_refresh")) {
                 let guard = store.read().unwrap_or_else(|e| e.into_inner());
                 crate::search::index::after_write(&guard);
                 crate::search::index::trace("indexed");
@@ -631,16 +636,29 @@ fn durable_request(req: &Req) -> bool {
 }
 
 fn dispatch_persisted(store: &mut Store, req: &Req) -> Response {
+    let (resp, tok) = dispatch_persisted_deferred(store, req);
+    if let Some(tok) = tok {
+        if storage::sync_to(tok).is_err() {
+            return storage_unavailable();
+        }
+    }
+    resp
+}
+
+fn dispatch_persisted_deferred(store: &mut Store, req: &Req) -> (Response, Option<(u64, u64, std::fs::File)>) {
     let persist = storage::enabled() && durable_request(req);
     if persist && storage::failed() {
-        return storage_unavailable();
+        return (storage_unavailable(), None);
     }
     let response = dispatch(store, req);
     crate::search::index::trace("dispatched");
-    if persist && storage::after_request(store).is_err() {
-        return storage_unavailable();
+    if persist {
+        match storage::record_request(store) {
+            Ok(tok) => return (response, tok),
+            Err(_) => return (storage_unavailable(), None),
+        }
     }
-    response
+    (response, None)
 }
 
 fn dispatch(store: &mut Store, req: &Req) -> Response {

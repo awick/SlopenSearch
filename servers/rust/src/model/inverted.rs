@@ -299,6 +299,22 @@ impl FieldIndex {
         }
         let cmp = |a: &(f64, u32), b: &(f64, u32)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
         let k = self.nums_sorted;
+        let tail_len = self.nums.len() - k;
+        if k > 0 && tail_len <= 32 {
+            // In-place insertion avoids allocating & copying the whole Vec on small writes.
+            for idx in k..self.nums.len() {
+                let item = self.nums[idx];
+                let pos = self.nums[..idx]
+                    .binary_search_by(|a| cmp(a, &item))
+                    .unwrap_or_else(|p| p);
+                if pos < idx {
+                    self.nums.copy_within(pos..idx, pos + 1);
+                    self.nums[pos] = item;
+                }
+            }
+            self.nums_sorted = self.nums.len();
+            return;
+        }
         self.nums[k..].sort_by(cmp);
         if k > 0 {
             let tail = self.nums.split_off(k);

@@ -42,6 +42,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 const SNAPSHOT: &str = "rust-state.json";
@@ -117,6 +118,9 @@ struct Persister {
 }
 
 static PERSISTER: OnceLock<Mutex<Persister>> = OnceLock::new();
+static WRITTEN_SEQ: AtomicU64 = AtomicU64::new(0);
+static CURRENT_GEN: AtomicU64 = AtomicU64::new(0);
+static SYNC_MU: Mutex<u64> = Mutex::new(0);
 
 fn truthy(v: &str) -> bool {
     matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on")
@@ -346,10 +350,45 @@ pub fn flush() -> io::Result<()> {
     Ok(())
 }
 
+/// Journals a potentially mutating request while the caller holds the store lock,
+/// returning a sync token if the caller should call [`sync_to`] after releasing the lock.
+pub fn record_request(store: &mut Store) -> io::Result<Option<(u64, u64, File)>> {
+    if let Some(p) = PERSISTER.get() {
+        return p.lock().unwrap_or_else(|e| e.into_inner()).persist_deferred(store);
+    }
+    Ok(None)
+}
+
+/// Completes a group-committed fsync for a token returned by [`record_request`].
+/// Must be called after releasing the store write lock so concurrent writers
+/// can append to the journal and share a single `sync_data()`.
+pub fn sync_to(token: (u64, u64, File)) -> io::Result<()> {
+    let (seq, gen, file) = token;
+    let mut synced = SYNC_MU.lock().unwrap_or_else(|e| e.into_inner());
+    if *synced >= seq {
+        return Ok(());
+    }
+    let latest = WRITTEN_SEQ.load(Ordering::Acquire);
+    let cur_gen = CURRENT_GEN.load(Ordering::Acquire);
+    if let Err(e) = file.sync_data() {
+        if let Some(p) = PERSISTER.get() {
+            let mut g = p.lock().unwrap_or_else(|e| e.into_inner());
+            return Err(g.fail("sync journal", e));
+        }
+        return Err(e);
+    }
+    if cur_gen == gen && latest >= seq {
+        *synced = (*synced).max(latest);
+    } else {
+        *synced = (*synced).max(seq);
+    }
+    Ok(())
+}
+
 /// Journals a potentially mutating request while the caller holds the store lock.
 pub fn after_request(store: &mut Store) -> io::Result<()> {
-    if let Some(p) = PERSISTER.get() {
-        return p.lock().unwrap_or_else(|e| e.into_inner()).persist(store);
+    if let Some(tok) = record_request(store)? {
+        sync_to(tok)?;
     }
     Ok(())
 }
@@ -377,11 +416,19 @@ impl Persister {
         Ok(())
     }
 
+    #[cfg(test)]
     fn persist(&mut self, store: &mut Store) -> io::Result<()> {
+        if let Some((_, _, file)) = self.persist_deferred(store)? {
+            file.sync_data().map_err(|e| self.fail("sync journal", e))?;
+        }
+        Ok(())
+    }
+
+    fn persist_deferred(&mut self, store: &mut Store) -> io::Result<Option<(u64, u64, File)>> {
         self.check_failure()?;
         let (recs, sync_needed) = self.diff(store);
         if recs.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let mut line = Vec::with_capacity(recs.iter().map(|r| r.len() + 1).sum::<usize>() + 12);
         line.extend_from_slice(b"{\"recs\":[");
@@ -395,14 +442,22 @@ impl Persister {
         self.journal.write_all(&line).map_err(|e| self.fail("append journal", e))?;
         self.dirty_unsynced = true;
         self.journal_bytes += line.len() as u64;
-        if sync_needed && !global_async_durability() {
-            self.flush()?;
-        }
+        CURRENT_GEN.store(self.gen, Ordering::Release);
+        let seq = WRITTEN_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
         if self.journal_bytes > COMPACT_BYTES {
             self.compact(store).map_err(|e| self.fail("compact journal", e))?;
             self.dirty_unsynced = false;
+            CURRENT_GEN.store(self.gen, Ordering::Release);
+            let mut synced = SYNC_MU.lock().unwrap_or_else(|e| e.into_inner());
+            *synced = (*synced).max(seq);
+            return Ok(None);
         }
-        Ok(())
+        if sync_needed && !global_async_durability() {
+            let dup = self.journal.try_clone().map_err(|e| self.fail("clone journal fd", e))?;
+            self.dirty_unsynced = false;
+            return Ok(Some((seq, self.gen, dup)));
+        }
+        Ok(None)
     }
 
     /// The journal records (serialized) of everything that changed since the last call,
