@@ -203,6 +203,8 @@ pub struct Store {
     pub scroll_counter: u64,
     pub pits: HashMap<String, PitState>,
     pub pit_counter: u64,
+    pub alloc_overrides: HashMap<String, HashMap<usize, crate::cluster::allocation::AllocationOverride>>,
+    pub added_replicas: HashSet<String>,
 }
 
 impl Store {
@@ -224,6 +226,8 @@ impl Store {
             scroll_counter: 0,
             pits: HashMap::new(),
             pit_counter: 0,
+            alloc_overrides: HashMap::new(),
+            added_replicas: HashSet::new(),
         }
     }
 

@@ -322,7 +322,7 @@ func (s *Server) routeServerEndpoints(w http.ResponseWriter, r *http.Request, se
 		case "voting_config_exclusions":
 			writeJSON(w, 200, map[string]any{})
 		case "reroute":
-			writeJSON(w, 200, map[string]any{"acknowledged": true, "state": s.snapshotState()})
+			s.handleReroute(w, r)
 		default:
 			writeNoHandler(w, r)
 		}

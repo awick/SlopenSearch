@@ -21,6 +21,8 @@ use serde::{Deserialize, Serialize};
 use crate::model::{CLUSTER_NAME, CLUSTER_UUID, NODE_ID, NODE_NAME};
 use crate::resp::glob_match;
 
+pub mod allocation;
+
 static CLUSTER: OnceLock<Arc<ClusterManager>> = OnceLock::new();
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

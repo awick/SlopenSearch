@@ -13,6 +13,7 @@ import (
 
 	"slopensearch/internal/aggs"
 	"slopensearch/internal/apierr"
+	"slopensearch/internal/cluster"
 	"slopensearch/internal/jsonv"
 	"slopensearch/internal/mapping"
 	"slopensearch/internal/model"
@@ -695,6 +696,34 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 	}
 	shards := 0
 	sf := newShardFilter(r, indices)
+	snap := s.clusterSnapshot()
+	pref := urlQuery.Get("preference")
+	var shardChosenNode map[string]map[int]string
+	wantExplain := paramBool(r, "explain")
+	if v, ok := body["explain"].(bool); ok && v {
+		wantExplain = true
+	}
+	if snap.MultiNode && (pref != "" || wantExplain) {
+		shardChosenNode = make(map[string]map[int]string, len(indices))
+		for _, idx := range indices {
+			alloc := s.indexAllocation(idx)
+			m := make(map[int]string, idx.NumShards())
+			for sh := 0; sh < idx.NumShards(); sh++ {
+				if !sf.allowsShard(idx, sh) {
+					continue
+				}
+				chosen, selErr := cluster.SelectShardCopies(snap, alloc.Shards[sh], pref)
+				if selErr != nil {
+					writeError(w, &apierr.Error{Type: "illegal_argument_exception", Reason: selErr.Error(), Status: 400})
+					return
+				}
+				if len(chosen) > 0 {
+					m[sh] = chosen[0].NodeID
+				}
+			}
+			shardChosenNode[idx.Name] = m
+		}
+	}
 	typedAggs := urlQuery.Get("typed_keys") != "" && urlQuery.Get("typed_keys") != "false"
 	allDocsDirectAggs := collectTotal && hasAggs && !hasMinScore && len(postFilter) == 0 &&
 		len(indices) == 1 && indices[0].Name == name && sf == nil &&
@@ -1510,8 +1539,17 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 			entry["_ignored"] = vals
 		}
 		if explainFlag {
-			entry["_shard"] = "[" + h.Idx.Name + "][" + strconv.Itoa(h.Idx.DocShard(h.Id)) + "]"
-			entry["_node"] = "slopensearch-node-1"
+			hitShard := h.Idx.DocShard(h.Id)
+			entry["_shard"] = "[" + h.Idx.Name + "][" + strconv.Itoa(hitShard) + "]"
+			hitNode := "slopensearch-node-1"
+			if snap.MultiNode {
+				if m := shardChosenNode[h.Idx.Name]; m != nil && m[hitShard] != "" {
+					hitNode = m[hitShard]
+				} else {
+					hitNode = snap.Local.ID
+				}
+			}
+			entry["_node"] = hitNode
 			if ss, ok := query["script_score"].(map[string]any); ok && len(query) == 1 {
 				entry["_explanation"] = map[string]any{"value": search.ScoreJSON(h.Score),
 					"description": "script score function, computed with script:\"" + scriptToString(ss["script"]) + "\"",

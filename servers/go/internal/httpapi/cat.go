@@ -614,10 +614,8 @@ func (s *Server) catIndices(r *http.Request, spec, endpoint string) ([]catCol, [
 		return nil, nil, apiErr
 	}
 	rows := []catRow{}
-	snap := s.clusterSnapshot()
-	dataNodes := snap.DataNodeCount()
 	for _, idx := range indices {
-		h := computeIndexHealth(idx, dataNodes)
+		h := s.computeIndexHealthAlloc(idx)
 		row := catRow{values: map[string]any{}}
 		row.values["health"] = h.Status
 		status := "open"
@@ -627,8 +625,8 @@ func (s *Server) catIndices(r *http.Request, spec, endpoint string) ([]catCol, [
 		row.values["status"] = status
 		row.values["index"] = idx.Name
 		row.values["uuid"] = idx.UUID
-		row.values["pri"] = strconv.Itoa(idx.NumShards())
-		row.values["rep"] = strconv.Itoa(idx.NumReplicas())
+		row.values["pri"] = strconv.Itoa(h.NumShards)
+		row.values["rep"] = strconv.Itoa(h.NumReplicas)
 		if idx.Closed {
 			row.values["docs.count"] = nil
 			row.values["docs.deleted"] = nil
@@ -716,9 +714,8 @@ func (s *Server) catHealth(r *http.Request) ([]catCol, []catRow) {
 	status := "green"
 	pri, active, unassigned := 0, 0, 0
 	snap := s.clusterSnapshot()
-	dataNodes := snap.DataNodeCount()
 	for _, idx := range indices {
-		h := computeIndexHealth(idx, dataNodes)
+		h := s.computeIndexHealthAlloc(idx)
 		status = worstStatus(status, h.Status)
 		pri += h.ActivePrimary
 		active += h.Active
@@ -899,49 +896,39 @@ func (s *Server) catShards(r *http.Request, spec string) ([]catCol, []catRow, *a
 			return nil, nil, &apierr.Error{Type: "index_closed_exception", Reason: "closed (" + idx.Name + ")", Status: 400}
 		}
 	}
-	snap := s.clusterSnapshot()
-	dataNodes := snap.DataNodes()
 	rows := []catRow{}
 	for _, idx := range indices {
 		perShard := docsPerShard(idx)
+		alloc := s.indexAllocation(idx)
 		for i := 0; i < idx.NumShards(); i++ {
-			primNode := model.NodeName
-			if len(dataNodes) > 0 {
-				primNode = dataNodes[i%len(dataNodes)].Name
-			}
-			row := catRow{values: map[string]any{}}
-			row.values["index"] = idx.Name
-			row.values["shard"] = strconv.Itoa(i)
-			row.values["prirep"] = "p"
-			row.values["state"] = "STARTED"
-			row.values["docs"] = strconv.Itoa(perShard[i])
-			row.values["store"] = formatCatBytes(int64(perShard[i])*64, r.URL.Query().Get("bytes"))
-			row.values["ip"] = nodeHost
-			row.values["node"] = primNode
-			row.values["unassigned.reason"] = nil
-			rows = append(rows, row)
-			for rp := 0; rp < idx.NumReplicas(); rp++ {
-				replica := catRow{values: map[string]any{}}
-				replica.values["index"] = idx.Name
-				replica.values["shard"] = strconv.Itoa(i)
-				replica.values["prirep"] = "r"
-				if snap.MultiNode && rp+1 < len(dataNodes) {
-					repNode := dataNodes[(i+rp+1)%len(dataNodes)].Name
-					replica.values["state"] = "STARTED"
-					replica.values["docs"] = strconv.Itoa(perShard[i])
-					replica.values["store"] = formatCatBytes(int64(perShard[i])*64, r.URL.Query().Get("bytes"))
-					replica.values["ip"] = nodeHost
-					replica.values["node"] = repNode
-					replica.values["unassigned.reason"] = nil
+			for _, c := range alloc.Shards[i] {
+				row := catRow{values: map[string]any{}}
+				row.values["index"] = idx.Name
+				row.values["shard"] = strconv.Itoa(i)
+				if c.Primary {
+					row.values["prirep"] = "p"
 				} else {
-					replica.values["state"] = "UNASSIGNED"
-					replica.values["docs"] = nil
-					replica.values["store"] = nil
-					replica.values["ip"] = nil
-					replica.values["node"] = nil
-					replica.values["unassigned.reason"] = "INDEX_CREATED"
+					row.values["prirep"] = "r"
 				}
-				rows = append(rows, replica)
+				row.values["state"] = c.State
+				if c.State == "STARTED" {
+					row.values["docs"] = strconv.Itoa(perShard[i])
+					row.values["store"] = formatCatBytes(int64(perShard[i])*64, r.URL.Query().Get("bytes"))
+					row.values["ip"] = nodeHost
+					row.values["node"] = c.NodeName
+					row.values["unassigned.reason"] = nil
+				} else {
+					row.values["docs"] = nil
+					row.values["store"] = nil
+					row.values["ip"] = nil
+					row.values["node"] = nil
+					reason := c.UnassignedReason
+					if reason == "" {
+						reason = "INDEX_CREATED"
+					}
+					row.values["unassigned.reason"] = reason
+				}
+				rows = append(rows, row)
 			}
 		}
 	}

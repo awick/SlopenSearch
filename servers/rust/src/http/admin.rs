@@ -83,10 +83,20 @@ pub fn create_index(store: &mut Store, req: &Req, name: &str) -> Response {
         Err(e) => return err_response(e),
     };
     match create_index_internal(store, name, &body, false) {
-        Ok(_) => json_response(
-            200,
-            json!({"acknowledged": true, "shards_acknowledged": true, "index": name}),
-        ),
+        Ok(_) => {
+            if let Some(idx) = store.indices.get_mut(name) {
+                crate::http::allocation_api::apply_auto_expand_setting(idx);
+            }
+            let shards_ack = store
+                .indices
+                .get(name)
+                .map(|idx| crate::http::allocation_api::create_shards_acknowledged(store, req, idx))
+                .unwrap_or(true);
+            json_response(
+                200,
+                json!({"acknowledged": true, "shards_acknowledged": shards_ack, "index": name}),
+            )
+        }
         Err(e) => err_response(e),
     }
 }
@@ -1034,6 +1044,7 @@ pub fn put_settings_api(store: &mut Store, req: &Req, spec: &str) -> Response {
         }
     }
     for name in &names {
+        let old_replicas = store.indices[name].num_replicas();
         let idx = store.indices.get_mut(name).unwrap();
         for (k, v) in &updates {
             if preserve && idx.settings.contains_key(k) {
@@ -1050,6 +1061,15 @@ pub fn put_settings_api(store: &mut Store, req: &Req, spec: &str) -> Response {
             if let Ok(val) = validate_setting_value(k, v, false) {
                 idx.settings.insert(k.clone(), Value::String(val));
             }
+        }
+        if updates.contains_key("index.auto_expand_replicas") {
+            crate::http::allocation_api::apply_auto_expand_setting(idx);
+        }
+        let new_replicas = idx.num_replicas();
+        if new_replicas > old_replicas {
+            store.added_replicas.insert(name.clone());
+        } else if new_replicas < old_replicas {
+            store.added_replicas.remove(name);
         }
     }
     store.bump_state();

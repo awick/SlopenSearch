@@ -253,10 +253,32 @@ pub fn run_search(
             .map(|x| x.to_string())
             .collect()
     });
+    let pref_raw = req.param("preference").unwrap_or("");
     let pref_shard: Option<i64> = req
         .param("preference")
         .and_then(|p| p.strip_prefix("_shards:"))
         .and_then(|n| n.parse::<i64>().ok());
+    let snap = crate::cluster::snapshot();
+    if snap.multi_node && !pref_raw.is_empty() {
+        for n in names {
+            let idx = &store.indices[n];
+            let alloc = crate::http::allocation_api::index_allocation(store, idx);
+            for sh in 0..idx.num_shards().max(0) as usize {
+                if let Some(ps) = pref_shard {
+                    if ps != sh as i64 {
+                        continue;
+                    }
+                }
+                if let Err(reason) = crate::cluster::allocation::select_shard_copies(
+                    &snap,
+                    &alloc.shards[sh],
+                    pref_raw,
+                ) {
+                    return Err(ApiError::new("illegal_argument_exception", &reason, 400));
+                }
+            }
+        }
+    }
     let terminate_after: Option<i64> = bodym
         .get("terminate_after")
         .and_then(to_f64)
@@ -2003,9 +2025,38 @@ fn apply_search_extras(
                         None => json!({"value": score, "description": "match", "details": []}),
                     };
                     o.insert("_explanation".to_string(), expl);
-                    let shard = store.indices.get(&idx_name).map(|i| i.doc_shard(&id)).unwrap_or(0);
-                    o.insert("_shard".to_string(), json!(format!("[{}][{}]", idx_name, shard)));
-                    o.insert("_node".to_string(), json!("node-1"));
+                    let hit_idx_name = o
+                        .get("_index")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or(&idx_name)
+                        .to_string();
+                    let shard = store
+                        .indices
+                        .get(&hit_idx_name)
+                        .map(|i| i.doc_shard(&id))
+                        .unwrap_or(0);
+                    o.insert("_shard".to_string(), json!(format!("[{}][{}]", hit_idx_name, shard)));
+                    let snap = crate::cluster::snapshot();
+                    let hit_node = if snap.multi_node {
+                        let pref_raw = req.param("preference").unwrap_or("");
+                        store
+                            .indices
+                            .get(&hit_idx_name)
+                            .and_then(|idx| {
+                                let alloc = crate::http::allocation_api::index_allocation(store, idx);
+                                let sh_u = shard.max(0) as usize;
+                                alloc.shards.get(sh_u).and_then(|copies| {
+                                    crate::cluster::allocation::select_shard_copies(&snap, copies, pref_raw)
+                                        .ok()
+                                        .and_then(|c| c.into_iter().next())
+                                        .map(|c| c.node_id)
+                                })
+                            })
+                            .unwrap_or_else(|| snap.local.id.clone())
+                    } else {
+                        "node-1".to_string()
+                    };
+                    o.insert("_node".to_string(), json!(hit_node));
                     *o = canonical_hit_order(std::mem::take(o));
                 }
             }
@@ -2685,6 +2736,14 @@ pub fn handle_search_shards(store: &mut Store, req: &Req, name: &str) -> Respons
             .map(|x| x.to_string())
             .collect()
     });
+    let snap = crate::cluster::snapshot();
+    let pref = req.param("preference").unwrap_or("");
+    let pref_shards: Option<HashSet<i64>> = pref.strip_prefix("_shards:").map(|rest| {
+        let part = rest.split('|').next().unwrap_or("");
+        part.split(',')
+            .filter_map(|s| s.trim().parse::<i64>().ok())
+            .collect()
+    });
     let mut indices = Map::new();
     let mut shards_out = Vec::new();
     for n in &names {
@@ -2703,25 +2762,66 @@ pub fn handle_search_shards(store: &mut Store, req: &Req, name: &str) -> Respons
         } else {
             wanted.extend(0..nsh);
         }
+        let alloc = crate::http::allocation_api::index_allocation(store, idx);
         for sh in wanted {
-            shards_out.push(json!([{
-                "state": "STARTED",
-                "primary": true,
-                "node": crate::model::NODE_ID,
-                "shard": sh,
-                "index": n,
-            }]));
+            if let Some(ref allow) = pref_shards {
+                if !allow.contains(&sh) {
+                    continue;
+                }
+            }
+            let sh_u = sh.max(0) as usize;
+            let chosen = match crate::cluster::allocation::select_shard_copies(
+                &snap,
+                &alloc.shards[sh_u],
+                pref,
+            ) {
+                Ok(c) => c,
+                Err(reason) => {
+                    return err_response(ApiError::new("illegal_argument_exception", &reason, 400));
+                }
+            };
+            let group: Vec<Value> = chosen
+                .into_iter()
+                .map(|c| {
+                    json!({
+                        "state": c.state,
+                        "primary": c.primary,
+                        "node": c.node_id,
+                        "shard": sh,
+                        "index": n,
+                    })
+                })
+                .collect();
+            shards_out.push(Value::Array(group));
         }
     }
-    let nodes = json!({crate::model::NODE_ID: {
-        "name": "slopensearch",
-        "transport_address": "127.0.0.1:9300",
-        "host": "127.0.0.1",
-        "ip": "127.0.0.1",
-        "port": 9300,
-        "attributes": {}
-    }});
-    json_response(200, json!({"nodes": nodes, "indices": indices, "shards": shards_out}))
+    let mut nodes_map = Map::new();
+    for n in &snap.nodes {
+        let taddr = if n.transport_addr.is_empty() {
+            "127.0.0.1:9300".to_string()
+        } else {
+            n.transport_addr.clone()
+        };
+        let mut attrs = Map::new();
+        attrs.insert("shard_indexing_pressure_enabled".into(), json!("true"));
+        for (k, v) in &n.attrs {
+            attrs.insert(k.clone(), json!(v));
+        }
+        nodes_map.insert(
+            n.id.clone(),
+            json!({
+                "name": n.name,
+                "ephemeral_id": "slopensearch-ephemeral-id",
+                "transport_address": taddr,
+                "attributes": Value::Object(attrs),
+                "roles": n.roles,
+            }),
+        );
+    }
+    json_response(
+        200,
+        json!({"nodes": Value::Object(nodes_map), "indices": indices, "shards": shards_out}),
+    )
 }
 
 pub fn handle_search(store: &mut Store, req: &Req, name: &str) -> Response {

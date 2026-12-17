@@ -32,10 +32,12 @@ type Server struct {
 	pits          map[string]*pitContext
 	pitMu         sync.Mutex
 	pitCounter    int64
-	persist       *storage.Store // nil in memory-only mode (SLOP_IN_MEMORY=true)
-	ingest        *ingest.Engine
-	breaker       *memoryBreaker
-	cluster       *cluster.Manager
+	persist        *storage.Store // nil in memory-only mode (SLOP_IN_MEMORY=true)
+	ingest         *ingest.Engine
+	breaker        *memoryBreaker
+	cluster        *cluster.Manager
+	allocOverrides map[string]map[int]*cluster.AllocationOverride
+	addedReplicas  map[string]bool
 }
 
 // NewServer returns a node with an empty cluster state.

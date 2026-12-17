@@ -183,6 +183,53 @@ pub(crate) struct IndexHealth {
     shards: Vec<ShardHealth>,
 }
 
+pub(crate) fn compute_index_health_alloc(store: &Store, idx: &Index) -> IndexHealth {
+    let alloc = crate::http::allocation_api::index_allocation(store, idx);
+    let mut h = IndexHealth {
+        status: "green".to_string(),
+        num_shards: alloc.num_shards as i64,
+        num_replicas: alloc.num_replicas as i64,
+        active_primary: 0,
+        active: 0,
+        unassigned: 0,
+        shards: vec![],
+    };
+    if idx.closed {
+        return h;
+    }
+    for copies in &alloc.shards {
+        let mut sh = ShardHealth {
+            status: "green".to_string(),
+            primary_active: false,
+            active_shards: 0,
+            relocating: 0,
+            initializing: 0,
+            unassigned: 0,
+        };
+        for c in copies {
+            if c.state == "STARTED" {
+                sh.active_shards += 1;
+                h.active += 1;
+                if c.primary {
+                    sh.primary_active = true;
+                    h.active_primary += 1;
+                }
+            } else {
+                sh.unassigned += 1;
+                h.unassigned += 1;
+            }
+        }
+        if !sh.primary_active {
+            sh.status = "red".to_string();
+        } else if sh.unassigned > 0 {
+            sh.status = "yellow".to_string();
+        }
+        h.status = worst_status(&h.status, &sh.status);
+        h.shards.push(sh);
+    }
+    h
+}
+
 pub(crate) fn compute_index_health(idx: &Index) -> IndexHealth {
     let data_nodes = (crate::cluster::snapshot().data_node_count() as i64).max(1);
     let mut h = IndexHealth {
@@ -380,7 +427,7 @@ pub fn handle_health(store: &mut Store, req: &Req, index_spec: &str) -> Response
     }
     let mut per_index: Vec<(String, IndexHealth)> = vec![];
     for idx in &indices {
-        let h = compute_index_health(idx);
+        let h = compute_index_health_alloc(store, idx);
         status = worst_status(&status, &h.status);
         total_prim += h.active_primary;
         total_active += h.active;
@@ -613,10 +660,10 @@ pub fn handle_cluster_state(
         body.insert("metadata".into(), build_state_metadata(&indices));
     }
     if want("routing_table") {
-        body.insert("routing_table".into(), build_routing_table(&indices));
+        body.insert("routing_table".into(), build_routing_table(store, &indices));
     }
     if want("routing_nodes") {
-        body.insert("routing_nodes".into(), build_routing_nodes(&indices));
+        body.insert("routing_nodes".into(), build_routing_nodes(store, &indices));
     }
     if want("blocks") {
         body.insert("blocks".into(), build_blocks(&indices));
@@ -712,38 +759,47 @@ fn mappings_for_metadata(idx: &Index) -> Value {
     json!({"_doc": {"properties": Value::Object(props)}})
 }
 
-fn build_routing_table(indices: &[&Index]) -> Value {
+fn build_routing_table(store: &Store, indices: &[&Index]) -> Value {
     let mut idx_map = Map::new();
     for idx in indices {
         let mut shards = Map::new();
         if !idx.closed {
-            for i in 0..idx.num_shards() {
+            let alloc = crate::http::allocation_api::index_allocation(store, idx);
+            for (i, sh_copies) in alloc.shards.iter().enumerate() {
                 let mut copies: Vec<Value> = vec![];
-                copies.push(json!({
-                    "index": idx.name,
-                    "shard": i,
-                    "primary": true,
-                    "state": "STARTED",
-                    "node": NODE_ID,
-                    "allocation_id": {"id": NODE_ID},
-                    "recovery_source": {"type": "PEER"},
-                    "unassigned_info": Value::Null,
-                }));
-                for _ in 0..idx.num_replicas() {
-                    copies.push(json!({
-                        "index": idx.name,
-                        "shard": i,
-                        "primary": false,
-                        "state": "UNASSIGNED",
-                        "node": Value::Null,
-                        "allocation_id": {"id": ""},
-                        "recovery_source": {"type": "PEER"},
-                        "unassigned_info": {
-                            "reason": "INDEX_CREATED",
-                            "at": format_utc_millis(idx.creation_date),
-                            "last_allocation_status": "no_valid_shard_copy",
-                        },
-                    }));
+                for c in sh_copies {
+                    if c.state == "STARTED" {
+                        copies.push(json!({
+                            "index": idx.name,
+                            "shard": i,
+                            "primary": c.primary,
+                            "state": "STARTED",
+                            "node": c.node_id,
+                            "allocation_id": {"id": c.node_id},
+                            "recovery_source": {"type": "PEER"},
+                            "unassigned_info": Value::Null,
+                        }));
+                    } else {
+                        let reason = if c.unassigned_reason.is_empty() {
+                            "INDEX_CREATED"
+                        } else {
+                            c.unassigned_reason.as_str()
+                        };
+                        copies.push(json!({
+                            "index": idx.name,
+                            "shard": i,
+                            "primary": c.primary,
+                            "state": "UNASSIGNED",
+                            "node": Value::Null,
+                            "allocation_id": {"id": ""},
+                            "recovery_source": {"type": "PEER"},
+                            "unassigned_info": {
+                                "reason": reason,
+                                "at": format_utc_millis(idx.creation_date),
+                                "last_allocation_status": "no_valid_shard_copy",
+                            },
+                        }));
+                    }
                 }
                 shards.insert(i.to_string(), Value::Array(copies));
             }
@@ -753,26 +809,39 @@ fn build_routing_table(indices: &[&Index]) -> Value {
     json!({"indices": Value::Object(idx_map)})
 }
 
-fn build_routing_nodes(indices: &[&Index]) -> Value {
-    let mut assigned: Vec<Value> = vec![];
+fn build_routing_nodes(store: &Store, indices: &[&Index]) -> Value {
+    let snap = crate::cluster::snapshot();
+    let mut by_node: Map<String, Value> = Map::new();
+    for n in &snap.nodes {
+        by_node.insert(n.id.clone(), Value::Array(vec![]));
+    }
     let mut unassigned: Vec<Value> = vec![];
     for idx in indices {
         if idx.closed {
             continue;
         }
-        for i in 0..idx.num_shards() {
-            assigned.push(json!({
-                "index": idx.name, "shard": i, "primary": true, "state": "STARTED", "node": NODE_ID,
-            }));
-            for _ in 0..idx.num_replicas() {
-                unassigned.push(json!({
-                    "index": idx.name, "shard": i, "primary": false, "state": "UNASSIGNED", "node": Value::Null,
-                }));
+        let alloc = crate::http::allocation_api::index_allocation(store, idx);
+        for (i, sh_copies) in alloc.shards.iter().enumerate() {
+            for c in sh_copies {
+                if c.state == "STARTED" {
+                    let entry = by_node
+                        .entry(c.node_id.clone())
+                        .or_insert_with(|| Value::Array(vec![]));
+                    if let Value::Array(arr) = entry {
+                        arr.push(json!({
+                            "index": idx.name, "shard": i, "primary": c.primary, "state": "STARTED", "node": c.node_id,
+                        }));
+                    }
+                } else {
+                    unassigned.push(json!({
+                        "index": idx.name, "shard": i, "primary": c.primary, "state": "UNASSIGNED", "node": Value::Null,
+                    }));
+                }
             }
         }
     }
     json!({
-        "nodes": {NODE_ID: assigned},
+        "nodes": Value::Object(by_node),
         "unassigned": unassigned,
     })
 }
@@ -1073,11 +1142,58 @@ fn handle_cluster_settings_put(store: &mut Store, req: &Req) -> Response {
             400,
         ));
     }
+    let old_enable = crate::http::allocation_api::cluster_allocation_enable(store);
+    let pre_alloc: Vec<(String, crate::cluster::allocation::IndexAllocation)> =
+        if old_enable == "all" {
+            store
+                .indices
+                .values()
+                .filter(|idx| !idx.closed)
+                .map(|idx| {
+                    (
+                        idx.name.clone(),
+                        crate::http::allocation_api::index_allocation(store, idx),
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
     if let Err(e) = apply_cluster_settings(store, "persistent", &persistent_raw) {
         return err_response(e);
     }
     if let Err(e) = apply_cluster_settings(store, "transient", &transient_raw) {
         return err_response(e);
+    }
+    let new_enable = crate::http::allocation_api::cluster_allocation_enable(store);
+    if old_enable == "all" && new_enable != "all" {
+        for (name, alloc) in pre_alloc {
+            let entry = store.alloc_overrides.entry(name).or_default();
+            for (sh, copies) in alloc.shards.iter().enumerate() {
+                let ov = entry.entry(sh).or_default();
+                let mut reps = Vec::new();
+                for c in copies {
+                    if c.state == "STARTED" && !c.node_id.is_empty() {
+                        if c.primary && ov.primary_node.is_empty() {
+                            ov.primary_node = c.node_id.clone();
+                        } else if !c.primary {
+                            reps.push(c.node_id.clone());
+                        }
+                    }
+                }
+                if !reps.is_empty() && ov.replica_nodes.is_empty() {
+                    ov.replica_nodes = reps;
+                }
+            }
+        }
+    }
+    if new_enable == "all" {
+        for m in store.alloc_overrides.values_mut() {
+            for ov in m.values_mut() {
+                ov.cancelled_replicas = 0;
+                ov.cancel_reason.clear();
+            }
+        }
     }
     store.bump_state();
 
@@ -1233,12 +1349,24 @@ pub fn handle_allocation_explain(store: &mut Store, req: &Req) -> Response {
             if idx.closed {
                 continue;
             }
-            let h = compute_index_health(idx);
-            if h.unassigned > 0 {
-                index_name = idx.name.clone();
-                shard_num = 0;
-                primary = false;
-                has_shard = true;
+            let alloc = crate::http::allocation_api::index_allocation(store, idx);
+            let mut found = false;
+            for (s_idx, copies) in alloc.shards.iter().enumerate() {
+                for c in copies {
+                    if c.state == "UNASSIGNED" {
+                        index_name = idx.name.clone();
+                        shard_num = s_idx as i64;
+                        primary = c.primary;
+                        has_shard = true;
+                        found = true;
+                        break;
+                    }
+                }
+                if found {
+                    break;
+                }
+            }
+            if found {
                 break;
             }
         }
@@ -1269,6 +1397,21 @@ pub fn handle_allocation_explain(store: &mut Store, req: &Req) -> Response {
         );
         e.extra = Some(Value::String(shard_num.to_string()));
         return err_response(e);
+    }
+    let snap = crate::cluster::snapshot();
+    if snap.multi_node {
+        let alloc = crate::http::allocation_api::index_allocation(store, idx);
+        let cfg = crate::http::allocation_api::index_allocation_settings(store, idx);
+        return json_response(
+            200,
+            crate::cluster::allocation::explain_unassigned(
+                &snap,
+                &alloc,
+                shard_num as usize,
+                primary,
+                &cfg,
+            ),
+        );
     }
     if primary {
         return json_response(

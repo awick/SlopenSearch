@@ -2,7 +2,9 @@ use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use serde_json::{json, Map, Value};
 
-use crate::http::cluster::{compute_index_health, format_utc_millis, worst_status, NODE_HOST};
+use crate::http::cluster::{
+    compute_index_health_alloc, format_utc_millis, worst_status, NODE_HOST,
+};
 use crate::errors::{err_response, no_handler, text_response, ApiError};
 use crate::resp::encode_string;
 use crate::http::shared::{parse_expand_wildcards, resolve_indices, resolve_spec2, ResolveOpts2};
@@ -796,7 +798,7 @@ fn cat_indices(store: &Store, req: &Req, spec: &str) -> (Vec<CatCol>, Vec<CatRow
     let mut rows: Vec<CatRow> = vec![];
     for name in &names {
         let idx = &store.indices[name];
-        let h = compute_index_health(idx);
+        let h = compute_index_health_alloc(store, idx);
         let mut values = Map::new();
         values.insert("health".into(), json!(h.status));
         values.insert(
@@ -805,8 +807,8 @@ fn cat_indices(store: &Store, req: &Req, spec: &str) -> (Vec<CatCol>, Vec<CatRow
         );
         values.insert("index".into(), json!(idx.name));
         values.insert("uuid".into(), json!(idx.uuid));
-        values.insert("pri".into(), json!(idx.num_shards().to_string()));
-        values.insert("rep".into(), json!(idx.num_replicas().to_string()));
+        values.insert("pri".into(), json!(h.num_shards.to_string()));
+        values.insert("rep".into(), json!(h.num_replicas.to_string()));
         if idx.closed {
             values.insert("docs.count".into(), Value::Null);
             values.insert("docs.deleted".into(), Value::Null);
@@ -872,7 +874,7 @@ fn cat_health(store: &Store) -> (Vec<CatCol>, Vec<CatRow>) {
     let mut active = 0;
     let mut unassigned = 0;
     for idx in &indices {
-        let h = compute_index_health(idx);
+        let h = compute_index_health_alloc(store, idx);
         status = worst_status(&status, &h.status);
         pri += h.active_primary;
         active += h.active;
@@ -1068,57 +1070,40 @@ fn cat_shards(store: &Store, req: &Req, spec: &str) -> (Vec<CatCol>, Vec<CatRow>
             );
         }
     }
-    let snap = crate::cluster::snapshot();
-    let data_nodes = snap.data_nodes();
     let bytes_unit = req.param_or("bytes", "");
     let mut rows: Vec<CatRow> = vec![];
     for idx in &indices {
         let per_shard = idx.docs_per_shard();
-        for i in 0..idx.num_shards() as usize {
-            let prim_node = if !data_nodes.is_empty() {
-                data_nodes[i % data_nodes.len()].name.as_str()
-            } else {
-                NODE_NAME
-            };
-            let mut values = Map::new();
-            values.insert("index".into(), json!(idx.name));
-            values.insert("shard".into(), json!(i.to_string()));
-            values.insert("prirep".into(), json!("p"));
-            values.insert("state".into(), json!("STARTED"));
-            values.insert("docs".into(), json!(per_shard[i].to_string()));
-            values.insert(
-                "store".into(),
-                json!(format_cat_bytes(per_shard[i] as i64 * 64, &bytes_unit)),
-            );
-            values.insert("ip".into(), json!(NODE_HOST));
-            values.insert("node".into(), json!(prim_node));
-            values.insert("unassigned.reason".into(), Value::Null);
-            rows.push(CatRow { values });
-            for rp in 0..idx.num_replicas() as usize {
-                let mut replica = Map::new();
-                replica.insert("index".into(), json!(idx.name));
-                replica.insert("shard".into(), json!(i.to_string()));
-                replica.insert("prirep".into(), json!("r"));
-                if snap.multi_node && rp + 1 < data_nodes.len() {
-                    let rep_node = data_nodes[(i + rp + 1) % data_nodes.len()].name.as_str();
-                    replica.insert("state".into(), json!("STARTED"));
-                    replica.insert("docs".into(), json!(per_shard[i].to_string()));
-                    replica.insert(
+        let alloc = crate::http::allocation_api::index_allocation(store, idx);
+        for (i, copies) in alloc.shards.iter().enumerate() {
+            for c in copies {
+                let mut values = Map::new();
+                values.insert("index".into(), json!(idx.name));
+                values.insert("shard".into(), json!(i.to_string()));
+                values.insert("prirep".into(), json!(if c.primary { "p" } else { "r" }));
+                values.insert("state".into(), json!(c.state));
+                if c.state == "STARTED" {
+                    values.insert("docs".into(), json!(per_shard[i].to_string()));
+                    values.insert(
                         "store".into(),
                         json!(format_cat_bytes(per_shard[i] as i64 * 64, &bytes_unit)),
                     );
-                    replica.insert("ip".into(), json!(NODE_HOST));
-                    replica.insert("node".into(), json!(rep_node));
-                    replica.insert("unassigned.reason".into(), Value::Null);
+                    values.insert("ip".into(), json!(NODE_HOST));
+                    values.insert("node".into(), json!(c.node_name));
+                    values.insert("unassigned.reason".into(), Value::Null);
                 } else {
-                    replica.insert("state".into(), json!("UNASSIGNED"));
-                    replica.insert("docs".into(), Value::Null);
-                    replica.insert("store".into(), Value::Null);
-                    replica.insert("ip".into(), Value::Null);
-                    replica.insert("node".into(), Value::Null);
-                    replica.insert("unassigned.reason".into(), json!("INDEX_CREATED"));
+                    values.insert("docs".into(), Value::Null);
+                    values.insert("store".into(), Value::Null);
+                    values.insert("ip".into(), Value::Null);
+                    values.insert("node".into(), Value::Null);
+                    let reason = if c.unassigned_reason.is_empty() {
+                        "INDEX_CREATED"
+                    } else {
+                        c.unassigned_reason.as_str()
+                    };
+                    values.insert("unassigned.reason".into(), json!(reason));
                 }
-                rows.push(CatRow { values: replica });
+                rows.push(CatRow { values });
             }
         }
     }
@@ -1357,7 +1342,7 @@ fn cat_allocation(store: &Store, req: &Req) -> (Vec<CatCol>, Vec<CatRow>, Option
         if idx.closed {
             continue;
         }
-        let h = compute_index_health(idx);
+        let h = compute_index_health_alloc(store, idx);
         shards += h.active;
         unassigned += h.unassigned;
         assigned_bytes += idx.store_bytes();

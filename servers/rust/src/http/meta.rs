@@ -82,10 +82,7 @@ pub fn route_server_endpoints(store: &mut Store, req: &Req, segs: &[String]) -> 
                 "voting_config_exclusions" => {
                     Some(json_response(200, Value::Object(serde_json::Map::new())))
                 }
-                "reroute" => Some(json_response(
-                    200,
-                    json!({"acknowledged": true, "state": crate::http::cluster::snapshot_state(store)}),
-                )),
+                "reroute" => Some(crate::http::allocation_api::handle_reroute(store, req)),
                 _ => Some(no_handler(&req.method, &req.path)),
             };
             return resp;

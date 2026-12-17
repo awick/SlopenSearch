@@ -564,10 +564,6 @@ func (s *Server) handleIndexDoc(w http.ResponseWriter, r *http.Request, name, id
 		writeError(w, apiErr)
 		return
 	}
-	if apiErr := waitForActiveShards(r, idx); apiErr != nil {
-		writeError(w, apiErr)
-		return
-	}
 	if idx.DataStream != "" && opType != "create" && id != "" {
 		writeError(w, &apierr.Error{Type: "illegal_argument_exception", Status: 400,
 			Reason: "only write ops with an op_type of create are allowed in data streams"})
@@ -580,6 +576,11 @@ func (s *Server) handleIndexDoc(w http.ResponseWriter, r *http.Request, name, id
 	autoID := id == ""
 	if id == "" {
 		id = randomID20(s)
+	}
+	writeShard := idx.ShardFor(id, routing)
+	if apiErr := s.checkWriteWaitForActiveShards(r, idx, writeShard); apiErr != nil {
+		writeError(w, apiErr)
+		return
 	}
 	if idx.RoutingRequired() && routing == "" {
 		if autoID {
@@ -741,7 +742,7 @@ func (s *Server) handleIndexDoc(w http.ResponseWriter, r *http.Request, name, id
 	if rv == "true" {
 		resp = append(resp, ojson.KV{"forced_refresh", true})
 	}
-	resp = append(resp, ojson.KV{"_shards", s.docWriteShards(idx)},
+	resp = append(resp, ojson.KV{"_shards", s.docWriteShardsAlloc(idx, writeShard)},
 		ojson.KV{"_seq_no", seq}, ojson.KV{"_primary_term", int64(1)})
 	if routing != "" {
 		resp = append(resp, ojson.KV{"_routing", routing})

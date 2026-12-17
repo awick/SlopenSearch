@@ -5,6 +5,7 @@
 
 pub(crate) mod admin;
 pub(crate) mod alias;
+pub(crate) mod allocation_api;
 pub(crate) mod analyze_api;
 pub(crate) mod byquery_multi;
 pub(crate) mod cat;

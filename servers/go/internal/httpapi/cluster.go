@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"slopensearch/internal/apierr"
+	"slopensearch/internal/cluster"
 	"slopensearch/internal/jsonv"
 	"slopensearch/internal/mapping"
 	"slopensearch/internal/model"
@@ -74,20 +75,7 @@ func computeIndexHealth(idx *model.Index, dataNodes int) indexHealth {
 }
 
 func (s *Server) docWriteShards(idx *model.Index) map[string]any {
-	snap := s.clusterSnapshot()
-	if !snap.MultiNode {
-		return map[string]any{"total": idx.NumShards(), "successful": idx.NumShards(), "failed": 0}
-	}
-	dataNodes := snap.DataNodeCount()
-	if dataNodes < 1 {
-		dataNodes = 1
-	}
-	total := 1 + idx.NumReplicas()
-	succ := total
-	if succ > dataNodes {
-		succ = dataNodes
-	}
-	return map[string]any{"total": total, "successful": succ, "failed": 0}
+	return s.docWriteShardsAlloc(idx, 0)
 }
 
 func (s *Server) refreshShardCounts(idx *model.Index) (total, successful int) {
@@ -95,16 +83,16 @@ func (s *Server) refreshShardCounts(idx *model.Index) (total, successful int) {
 	if !snap.MultiNode {
 		return idx.NumShards(), idx.NumShards()
 	}
-	dataNodes := snap.DataNodeCount()
-	if dataNodes < 1 {
-		dataNodes = 1
+	alloc := s.indexAllocation(idx)
+	for _, copies := range alloc.Shards {
+		for _, c := range copies {
+			total++
+			if c.State == "STARTED" {
+				successful++
+			}
+		}
 	}
-	copies := 1 + idx.NumReplicas()
-	assigned := copies
-	if assigned > dataNodes {
-		assigned = dataNodes
-	}
-	return idx.NumShards() * copies, idx.NumShards() * assigned
+	return total, successful
 }
 
 func worstStatus(a, b string) string {
@@ -181,7 +169,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request, indexSpec 
 	}
 	perIndex := map[string]indexHealth{}
 	for _, idx := range indices {
-		h := computeIndexHealth(idx, s.clusterSnapshot().DataNodeCount())
+		h := s.computeIndexHealthAlloc(idx)
 		perIndex[idx.Name] = h
 		status = worstStatus(status, h.Status)
 		totalPrim += h.ActivePrimary
@@ -525,33 +513,41 @@ func (s *Server) buildRoutingTable(indices []*model.Index) map[string]any {
 	for _, idx := range indices {
 		shards := map[string]any{}
 		if !idx.Closed {
+			alloc := s.indexAllocation(idx)
 			for i := 0; i < idx.NumShards(); i++ {
 				copies := []any{}
-				copies = append(copies, map[string]any{
-					"index":           idx.Name,
-					"shard":           i,
-					"primary":         true,
-					"state":           "STARTED",
-					"node":            model.NodeID,
-					"allocation_id":   map[string]any{"id": model.NodeID},
-					"recovery_source": map[string]any{"type": "PEER"},
-					"unassigned_info": nil,
-				})
-				for r := 0; r < idx.NumReplicas(); r++ {
-					copies = append(copies, map[string]any{
-						"index":           idx.Name,
-						"shard":           i,
-						"primary":         false,
-						"state":           "UNASSIGNED",
-						"node":            nil,
-						"allocation_id":   map[string]any{"id": ""},
-						"recovery_source": map[string]any{"type": "PEER"},
-						"unassigned_info": map[string]any{
-							"reason":                 "INDEX_CREATED",
-							"at":                     time.UnixMilli(idx.CreationDate).UTC().Format("2006-01-02T15:04:05.000Z"),
-							"last_allocation_status": "no_valid_shard_copy",
-						},
-					})
+				for _, c := range alloc.Shards[i] {
+					if c.State == "STARTED" {
+						copies = append(copies, map[string]any{
+							"index":           idx.Name,
+							"shard":           i,
+							"primary":         c.Primary,
+							"state":           "STARTED",
+							"node":            c.NodeID,
+							"allocation_id":   map[string]any{"id": c.NodeID},
+							"recovery_source": map[string]any{"type": "PEER"},
+							"unassigned_info": nil,
+						})
+					} else {
+						reason := c.UnassignedReason
+						if reason == "" {
+							reason = "INDEX_CREATED"
+						}
+						copies = append(copies, map[string]any{
+							"index":           idx.Name,
+							"shard":           i,
+							"primary":         c.Primary,
+							"state":           "UNASSIGNED",
+							"node":            nil,
+							"allocation_id":   map[string]any{"id": ""},
+							"recovery_source": map[string]any{"type": "PEER"},
+							"unassigned_info": map[string]any{
+								"reason":                 reason,
+								"at":                     time.UnixMilli(idx.CreationDate).UTC().Format("2006-01-02T15:04:05.000Z"),
+								"last_allocation_status": "no_valid_shard_copy",
+							},
+						})
+					}
 				}
 				shards[strconv.Itoa(i)] = copies
 			}
@@ -562,25 +558,37 @@ func (s *Server) buildRoutingTable(indices []*model.Index) map[string]any {
 }
 
 func (s *Server) buildRoutingNodes(indices []*model.Index) map[string]any {
-	assigned := []any{}
+	byNode := map[string][]any{}
+	snap := s.clusterSnapshot()
+	for _, n := range snap.Nodes {
+		byNode[n.ID] = []any{}
+	}
 	unassigned := []any{}
 	for _, idx := range indices {
 		if idx.Closed {
 			continue
 		}
+		alloc := s.indexAllocation(idx)
 		for i := 0; i < idx.NumShards(); i++ {
-			assigned = append(assigned, map[string]any{
-				"index": idx.Name, "shard": i, "primary": true, "state": "STARTED", "node": model.NodeID,
-			})
-			for r := 0; r < idx.NumReplicas(); r++ {
-				unassigned = append(unassigned, map[string]any{
-					"index": idx.Name, "shard": i, "primary": false, "state": "UNASSIGNED", "node": nil,
-				})
+			for _, c := range alloc.Shards[i] {
+				if c.State == "STARTED" {
+					byNode[c.NodeID] = append(byNode[c.NodeID], map[string]any{
+						"index": idx.Name, "shard": i, "primary": c.Primary, "state": "STARTED", "node": c.NodeID,
+					})
+				} else {
+					unassigned = append(unassigned, map[string]any{
+						"index": idx.Name, "shard": i, "primary": c.Primary, "state": "UNASSIGNED", "node": nil,
+					})
+				}
 			}
 		}
 	}
+	nodesOut := map[string]any{}
+	for nid, list := range byNode {
+		nodesOut[nid] = list
+	}
 	return map[string]any{
-		"nodes":      map[string]any{model.NodeID: assigned},
+		"nodes":      nodesOut,
 		"unassigned": unassigned,
 	}
 }
@@ -894,6 +902,18 @@ func (s *Server) handleClusterSettingsPut(w http.ResponseWriter, r *http.Request
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	oldEnable := s.clusterAllocationEnable()
+	// Snapshot current allocations before tightening cluster.routing.allocation.enable
+	// so already-started shards stay started until cancelled or removed.
+	var preAlloc map[string]cluster.IndexAllocation
+	if oldEnable == "all" {
+		preAlloc = make(map[string]cluster.IndexAllocation, len(s.Indices))
+		for _, idx := range s.Indices {
+			if !idx.Closed {
+				preAlloc[idx.Name] = s.indexAllocation(idx)
+			}
+		}
+	}
 	if _, err := apply("persistent", persistentRaw, s.ClusterPersistent); err != nil {
 		writeError(w, err)
 		return
@@ -901,6 +921,45 @@ func (s *Server) handleClusterSettingsPut(w http.ResponseWriter, r *http.Request
 	if _, err := apply("transient", transientRaw, s.ClusterTransient); err != nil {
 		writeError(w, err)
 		return
+	}
+	newEnable := s.clusterAllocationEnable()
+	if oldEnable == "all" && newEnable != "all" {
+		if s.allocOverrides == nil {
+			s.allocOverrides = map[string]map[int]*cluster.AllocationOverride{}
+		}
+		for name, alloc := range preAlloc {
+			if s.allocOverrides[name] == nil {
+				s.allocOverrides[name] = map[int]*cluster.AllocationOverride{}
+			}
+			for sh, copies := range alloc.Shards {
+				ov := s.allocOverrides[name][sh]
+				if ov == nil {
+					ov = &cluster.AllocationOverride{}
+					s.allocOverrides[name][sh] = ov
+				}
+				var reps []string
+				for _, c := range copies {
+					if c.State == "STARTED" && c.NodeID != "" {
+						if c.Primary && ov.PrimaryNode == "" {
+							ov.PrimaryNode = c.NodeID
+						} else if !c.Primary {
+							reps = append(reps, c.NodeID)
+						}
+					}
+				}
+				if len(reps) > 0 && len(ov.ReplicaNodes) == 0 {
+					ov.ReplicaNodes = reps
+				}
+			}
+		}
+	}
+	if newEnable == "all" && s.allocOverrides != nil {
+		for _, m := range s.allocOverrides {
+			for _, ov := range m {
+				ov.CancelledReplicas = 0
+				ov.CancelReason = ""
+			}
+		}
 	}
 	s.bumpState()
 	resp := map[string]any{"acknowledged": true}
@@ -957,12 +1016,24 @@ func (s *Server) handleAllocationExplain(w http.ResponseWriter, r *http.Request)
 			if idx.Closed {
 				continue
 			}
-			h := computeIndexHealth(idx, s.clusterSnapshot().DataNodeCount())
-			if h.Unassigned > 0 {
-				indexName = idx.Name
-				shardNum = 0
-				primary = false
-				hasShard = true
+			alloc := s.indexAllocation(idx)
+			found := false
+			for sIdx, copies := range alloc.Shards {
+				for _, c := range copies {
+					if c.State == "UNASSIGNED" {
+						indexName = idx.Name
+						shardNum = sIdx
+						primary = c.Primary
+						hasShard = true
+						found = true
+						break
+					}
+				}
+				if found {
+					break
+				}
+			}
+			if found {
 				break
 			}
 		}
@@ -985,6 +1056,13 @@ func (s *Server) handleAllocationExplain(w http.ResponseWriter, r *http.Request)
 	if shardNum >= idx.NumShards() {
 		writeError(w, &apierr.Error{Type: "shard_not_found_exception",
 			Reason: "no shard with id [" + strconv.Itoa(shardNum) + "]", Status: 404, Extra: strconv.Itoa(shardNum)})
+		return
+	}
+	snap := s.clusterSnapshot()
+	if snap.MultiNode {
+		alloc := s.indexAllocation(idx)
+		cfg := s.indexAllocationSettings(idx)
+		writeJSON(w, 200, cluster.ExplainUnassigned(snap, alloc, shardNum, primary, cfg))
 		return
 	}
 	h := computeIndexHealth(idx, s.clusterSnapshot().DataNodeCount())

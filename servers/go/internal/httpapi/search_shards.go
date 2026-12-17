@@ -3,7 +3,8 @@ package httpapi
 import (
 	"net/http"
 
-	"slopensearch/internal/model"
+	"slopensearch/internal/apierr"
+	"slopensearch/internal/cluster"
 )
 
 func (s *Server) handleSearchShards(w http.ResponseWriter, r *http.Request, indexSpec string) {
@@ -17,24 +18,56 @@ func (s *Server) handleSearchShards(w http.ResponseWriter, r *http.Request, inde
 		writeError(w, apiErr)
 		return
 	}
+	snap := s.clusterSnapshot()
+	pref := r.URL.Query().Get("preference")
 	sf := newShardFilter(r, indices)
 	indicesOut := map[string]any{}
 	shardsOut := []any{}
+	nodesOut := map[string]any{}
+	for _, n := range snap.Nodes {
+		taddr := n.TransportAddr
+		if taddr == "" {
+			taddr = nodeTransport
+		}
+		attrs := nodeAttributes()
+		for k, v := range n.Attrs {
+			attrs[k] = v
+		}
+		nodesOut[n.ID] = map[string]any{
+			"name":              n.Name,
+			"ephemeral_id":      nodeEphemeral,
+			"transport_address": taddr,
+			"attributes":        attrs,
+			"roles":             n.Roles,
+		}
+	}
 	for _, idx := range indices {
 		indicesOut[idx.Name] = map[string]any{}
+		alloc := s.indexAllocation(idx)
 		for shard := 0; shard < idx.NumShards(); shard++ {
 			if !sf.allowsShard(idx, shard) {
 				continue
 			}
-			shardsOut = append(shardsOut, []any{map[string]any{
-				"index": idx.Name, "shard": shard, "primary": true, "state": "STARTED", "node": model.NodeID,
-			}})
+			chosen, selErr := cluster.SelectShardCopies(snap, alloc.Shards[shard], pref)
+			if selErr != nil {
+				writeError(w, &apierr.Error{Type: "illegal_argument_exception", Reason: selErr.Error(), Status: 400})
+				return
+			}
+			group := make([]any, 0, len(chosen))
+			for _, c := range chosen {
+				group = append(group, map[string]any{
+					"index":   idx.Name,
+					"shard":   shard,
+					"primary": c.Primary,
+					"state":   c.State,
+					"node":    c.NodeID,
+				})
+			}
+			shardsOut = append(shardsOut, group)
 		}
 	}
 	writeJSON(w, 200, map[string]any{
-		"nodes": map[string]any{model.NodeID: map[string]any{
-			"name": model.NodeName, "transport_address": nodeTransport,
-		}},
+		"nodes":   nodesOut,
 		"indices": indicesOut,
 		"shards":  shardsOut,
 	})

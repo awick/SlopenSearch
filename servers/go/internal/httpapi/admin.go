@@ -640,11 +640,17 @@ func (s *Server) createIndex(w http.ResponseWriter, r *http.Request, name string
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, apiErr2 := s.createIndexInternal(name, body, false); apiErr2 != nil {
+	idx, apiErr2 := s.createIndexInternal(name, body, false)
+	if apiErr2 != nil {
 		writeError(w, apiErr2)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"acknowledged": true, "shards_acknowledged": true, "index": name})
+	s.applyAutoExpandSetting(idx)
+	writeJSON(w, 200, map[string]any{
+		"acknowledged":        true,
+		"shards_acknowledged": s.createShardsAcknowledged(r, idx),
+		"index":               name,
+	})
 }
 
 // createIndexInternal builds and registers a new index (s.mu must be held).
@@ -1267,6 +1273,7 @@ func (s *Server) putSettingsAPI(w http.ResponseWriter, r *http.Request, spec str
 				return
 			}
 		}
+		oldReplicas := idx.NumReplicas()
 		for k, v := range updates {
 			if preserve && settingPresent(idx, k) {
 				continue
@@ -1281,6 +1288,17 @@ func (s *Server) putSettingsAPI(w http.ResponseWriter, r *http.Request, spec str
 			}
 			val, _ := validateSettingValue(k, v, false)
 			idx.Settings[k] = val
+		}
+		if _, hasAuto := updates["index.auto_expand_replicas"]; hasAuto {
+			s.applyAutoExpandSetting(idx)
+		}
+		if idx.NumReplicas() > oldReplicas {
+			if s.addedReplicas == nil {
+				s.addedReplicas = map[string]bool{}
+			}
+			s.addedReplicas[idx.Name] = true
+		} else if idx.NumReplicas() < oldReplicas && s.addedReplicas != nil {
+			delete(s.addedReplicas, idx.Name)
 		}
 	}
 	s.bumpState()

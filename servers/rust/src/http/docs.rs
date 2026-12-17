@@ -500,7 +500,16 @@ pub fn handle_index_doc(store: &mut Store, req: &Req, name: &str, id: &str, op_t
         if let Some(e) = crate::http::shared::write_block_error(idx) {
             return err_response(e);
         }
-        if let Some(w) = req.param("wait_for_active_shards") {
+        let snap = crate::cluster::snapshot();
+        if snap.multi_node {
+            let routing_hint = req.param("routing").unwrap_or("");
+            let sh = idx.shard_for(id, routing_hint).max(0) as usize;
+            if let Err(e) =
+                crate::http::allocation_api::check_write_wait_for_active_shards(store, req, idx, sh)
+            {
+                return err_response(e);
+            }
+        } else if let Some(w) = req.param("wait_for_active_shards") {
             if let Ok(n) = w.parse::<i64>() {
                 if n > idx.num_shards() {
                     return err_response(ApiError::new(
@@ -809,10 +818,13 @@ pub fn handle_index_doc(store: &mut Store, req: &Req, name: &str, id: &str, op_t
     if req.bool_param("refresh") {
         resp.insert("forced_refresh".to_string(), json!(true));
     }
-    resp.insert(
-        "_shards".to_string(),
-        crate::http::cluster::doc_write_shards(idx),
-    );
+    let write_shard = idx.shard_for(&doc_id, &routing).max(0) as usize;
+    let write_shards_json = {
+        let idx_ref = &store.indices[&target];
+        crate::http::allocation_api::doc_write_shards_alloc(store, idx_ref, write_shard)
+    };
+    let idx = &store.indices[&target];
+    resp.insert("_shards".to_string(), write_shards_json);
     resp.insert("_seq_no".to_string(), json!(seq));
     resp.insert("_primary_term".to_string(), json!(1));
     if !routing.is_empty() {
