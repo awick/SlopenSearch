@@ -37,6 +37,7 @@ pub(crate) mod shared;
 pub(crate) mod tasks_async;
 pub(crate) mod templates;
 pub(crate) mod tls;
+pub(crate) mod weighted_api;
 pub(crate) mod xcontent;
 
 use axum::extract::{ConnectInfo, State};

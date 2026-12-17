@@ -36,9 +36,13 @@ type Server struct {
 	ingest         *ingest.Engine
 	breaker        *memoryBreaker
 	cluster        *cluster.Manager
-	allocOverrides map[string]map[int]*cluster.AllocationOverride
-	addedReplicas  map[string]bool
-	lastAlloc      map[string]cluster.IndexAllocation
+	allocOverrides  map[string]map[int]*cluster.AllocationOverride
+	addedReplicas   map[string]bool
+	lastAlloc       map[string]cluster.IndexAllocation
+	weightedInit    bool
+	weightedVersion int64
+	weightedAttr    string
+	weightedWeights map[string]float64
 }
 
 // NewServer returns a node with an empty cluster state.

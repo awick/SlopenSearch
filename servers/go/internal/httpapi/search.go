@@ -703,25 +703,57 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 	if v, ok := body["explain"].(bool); ok && v {
 		wantExplain = true
 	}
-	if snap.MultiNode && (pref != "" || wantExplain) {
-		shardChosenNode = make(map[string]map[int]string, len(indices))
-		for _, idx := range indices {
-			alloc := s.indexAllocation(idx)
-			m := make(map[int]string, idx.NumShards())
-			for sh := 0; sh < idx.NumShards(); sh++ {
-				if !sf.allowsShard(idx, sh) {
-					continue
-				}
-				chosen, selErr := cluster.SelectShardCopies(snap, alloc.Shards[sh], pref)
-				if selErr != nil {
-					writeError(w, &apierr.Error{Type: "illegal_argument_exception", Reason: selErr.Error(), Status: 400})
-					return
-				}
-				if len(chosen) > 0 {
-					m[sh] = chosen[0].NodeID
-				}
+	if snap.MultiNode {
+		awAttr, zeroZones := s.activeZeroWeightZones()
+		if awAttr != "" && s.isWeightedRoutingStrict() {
+			if strings.HasPrefix(pref, "_only_nodes:") || strings.HasPrefix(pref, "_prefer_nodes:") {
+				writeError(w, &apierr.Error{
+					Type:   "preference_based_search_not_allowed_exception",
+					Status: 403,
+					Reason: "Preference type based routing not allowed with strict weighted shard routing enabled",
+				})
+				return
 			}
-			shardChosenNode[idx.Name] = m
+		}
+		if pref != "" || wantExplain || awAttr != "" {
+			applyWeights := awAttr != "" && !strings.HasPrefix(pref, "_primary") &&
+				!strings.HasPrefix(pref, "_replica") &&
+				pref != "_local" && pref != "_only_local" &&
+				!strings.HasPrefix(pref, "_only_nodes:") &&
+				!strings.HasPrefix(pref, "_prefer_nodes:")
+			shardChosenNode = make(map[string]map[int]string, len(indices))
+			for _, idx := range indices {
+				alloc := s.indexAllocation(idx)
+				m := make(map[int]string, idx.NumShards())
+				for sh := 0; sh < idx.NumShards(); sh++ {
+					if !sf.allowsShard(idx, sh) {
+						continue
+					}
+					copies := alloc.Shards[sh]
+					if applyWeights {
+						var weighted []cluster.ShardCopy
+						for _, c := range copies {
+							if c.State == "STARTED" {
+								if n, ok := snap.NodeByID(c.NodeID); ok && !zeroZones[n.Attrs[awAttr]] {
+									weighted = append(weighted, c)
+								}
+							}
+						}
+						if len(weighted) > 0 {
+							copies = weighted
+						}
+					}
+					chosen, selErr := cluster.SelectShardCopies(snap, copies, pref)
+					if selErr != nil {
+						writeError(w, &apierr.Error{Type: "illegal_argument_exception", Reason: selErr.Error(), Status: 400})
+						return
+					}
+					if len(chosen) > 0 {
+						m[sh] = chosen[0].NodeID
+					}
+				}
+				shardChosenNode[idx.Name] = m
+			}
 		}
 	}
 	missingShardCount := 0
@@ -739,6 +771,9 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 				hasStarted := false
 				for _, c := range alloc.Shards[sh] {
 					if c.State == "STARTED" {
+						if pref == "_only_local" && c.NodeID != snap.Local.ID {
+							continue
+						}
 						hasStarted = true
 						break
 					}
@@ -791,6 +826,27 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 				return
 			}
 			indices = activeIndices
+			if pref == "_only_local" {
+				localSF := &shardFilter{active: true, allowed: map[*model.Index]map[int]bool{}}
+				for _, idx := range indices {
+					alloc := s.indexAllocation(idx)
+					set := map[int]bool{}
+					for sh := 0; sh < idx.NumShards(); sh++ {
+						if !sf.allowsShard(idx, sh) {
+							continue
+						}
+						for _, c := range alloc.Shards[sh] {
+							if c.State == "STARTED" && c.NodeID == snap.Local.ID {
+								set[sh] = true
+								localSF.total++
+								break
+							}
+						}
+					}
+					localSF.allowed[idx] = set
+				}
+				sf = localSF
+			}
 		}
 	}
 	typedAggs := urlQuery.Get("typed_keys") != "" && urlQuery.Get("typed_keys") != "false"

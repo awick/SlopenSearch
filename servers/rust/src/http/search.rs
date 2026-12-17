@@ -259,6 +259,21 @@ pub fn run_search(
         .and_then(|p| p.strip_prefix("_shards:"))
         .and_then(|n| n.parse::<i64>().ok());
     let snap = crate::cluster::snapshot();
+    if snap.multi_node {
+        if let Some((ref _aw_attr, ref _zeros)) =
+            crate::http::weighted_api::active_zero_weight_zones(store)
+        {
+            if crate::http::weighted_api::is_weighted_routing_strict(store)
+                && (pref_raw.starts_with("_only_nodes:") || pref_raw.starts_with("_prefer_nodes:"))
+            {
+                return Err(ApiError::new(
+                    "preference_based_search_not_allowed_exception",
+                    "Preference type based routing not allowed with strict weighted shard routing enabled",
+                    403,
+                ));
+            }
+        }
+    }
     if snap.multi_node && !pref_raw.is_empty() {
         for n in names {
             let idx = &store.indices[n];
@@ -295,7 +310,9 @@ pub fn run_search(
                         continue;
                     }
                 }
-                let has_started = alloc.shards[sh].iter().any(|c| c.state == "STARTED");
+                let has_started = alloc.shards[sh].iter().any(|c| {
+                    c.state == "STARTED" && (pref_raw != "_only_local" || c.node_id == snap.local.id)
+                });
                 if has_started {
                     active_count += 1;
                     idx_active += 1;
@@ -1608,9 +1625,27 @@ pub fn run_search(
         resp.insert("terminated_early".to_string(), json!(te));
     }
     if failed_sort.is_empty() {
+        let (tot_sh, suc_sh) = if snap.multi_node && pref_raw == "_only_local" {
+            let mut local_cnt = 0i64;
+            for n in names {
+                let idx = &store.indices[n];
+                let alloc = crate::http::allocation_api::index_allocation(store, idx);
+                for sh in 0..idx.num_shards().max(0) as usize {
+                    if alloc.shards[sh]
+                        .iter()
+                        .any(|c| c.state == "STARTED" && c.node_id == snap.local.id)
+                    {
+                        local_cnt += 1;
+                    }
+                }
+            }
+            (shards, local_cnt)
+        } else {
+            (shards + missing_shard_count, shards)
+        };
         resp.insert(
             "_shards".to_string(),
-            json!({"total": shards + missing_shard_count, "successful": shards, "skipped": 0, "failed": 0}),
+            json!({"total": tot_sh, "successful": suc_sh, "skipped": 0, "failed": 0}),
         );
     } else {
         let failures: Vec<Value> = failed_sort
@@ -2133,6 +2168,15 @@ fn apply_search_extras(
                     let snap = crate::cluster::snapshot();
                     let hit_node = if snap.multi_node {
                         let pref_raw = req.param("preference").unwrap_or("");
+                        let weighted_zeros =
+                            crate::http::weighted_api::active_zero_weight_zones(store);
+                        let apply_weights = weighted_zeros.is_some()
+                            && !pref_raw.starts_with("_primary")
+                            && !pref_raw.starts_with("_replica")
+                            && pref_raw != "_local"
+                            && pref_raw != "_only_local"
+                            && !pref_raw.starts_with("_only_nodes:")
+                            && !pref_raw.starts_with("_prefer_nodes:");
                         store
                             .indices
                             .get(&hit_idx_name)
@@ -2140,10 +2184,38 @@ fn apply_search_extras(
                                 let alloc = crate::http::allocation_api::index_allocation(store, idx);
                                 let sh_u = shard.max(0) as usize;
                                 alloc.shards.get(sh_u).and_then(|copies| {
-                                    crate::cluster::allocation::select_shard_copies(&snap, copies, pref_raw)
-                                        .ok()
-                                        .and_then(|c| c.into_iter().next())
-                                        .map(|c| c.node_id)
+                                    let filtered_owned;
+                                    let eff_copies: &[crate::cluster::allocation::ShardCopy] =
+                                        if apply_weights {
+                                            let (ref aw_attr, ref zeros) =
+                                                weighted_zeros.as_ref().unwrap();
+                                            let w: Vec<_> = copies
+                                                .iter()
+                                                .filter(|c| {
+                                                    c.state == "STARTED"
+                                                        && snap
+                                                            .node_by_id(&c.node_id)
+                                                            .and_then(|n| n.attrs.get(aw_attr))
+                                                            .map(|z| !zeros.contains(z))
+                                                            .unwrap_or(true)
+                                                })
+                                                .cloned()
+                                                .collect();
+                                            if !w.is_empty() {
+                                                filtered_owned = w;
+                                                &filtered_owned
+                                            } else {
+                                                copies
+                                            }
+                                        } else {
+                                            copies
+                                        };
+                                    crate::cluster::allocation::select_shard_copies(
+                                        &snap, eff_copies, pref_raw,
+                                    )
+                                    .ok()
+                                    .and_then(|c| c.into_iter().next())
+                                    .map(|c| c.node_id)
                                 })
                             })
                             .unwrap_or_else(|| snap.local.id.clone())

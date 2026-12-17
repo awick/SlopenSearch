@@ -83,6 +83,11 @@ pub fn route_server_endpoints(store: &mut Store, req: &Req, segs: &[String]) -> 
                     Some(crate::http::cluster::handle_voting_config_exclusions(store, req))
                 }
                 "reroute" => Some(crate::http::allocation_api::handle_reroute(store, req)),
+                "routing" => Some(crate::http::weighted_api::handle_weighted_routing(
+                    store,
+                    req,
+                    &segs[2..],
+                )),
                 _ => Some(no_handler(&req.method, &req.path)),
             };
             return resp;

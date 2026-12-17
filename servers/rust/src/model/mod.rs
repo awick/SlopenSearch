@@ -208,6 +208,10 @@ pub struct Store {
     pub last_alloc: HashMap<String, crate::cluster::allocation::IndexAllocation>,
     pub shard_primary_terms: HashMap<String, HashMap<usize, i64>>,
     pub doc_primary_terms: HashMap<String, HashMap<String, i64>>,
+    pub weighted_init: bool,
+    pub weighted_version: i64,
+    pub weighted_attr: String,
+    pub weighted_weights: HashMap<String, f64>,
 }
 
 impl Store {
@@ -234,6 +238,10 @@ impl Store {
             last_alloc: HashMap::new(),
             shard_primary_terms: HashMap::new(),
             doc_primary_terms: HashMap::new(),
+            weighted_init: false,
+            weighted_version: -1,
+            weighted_attr: String::new(),
+            weighted_weights: HashMap::new(),
         }
     }
 

@@ -22,6 +22,7 @@ var healthKnownParams = map[string]bool{
 	"master_timeout": true, "local": true, "human": true, "expand_wildcards": true,
 	"ignore_unavailable": true, "allow_no_indices": true, "filter_path": true,
 	"pretty": true, "format": true, "error_trace": true,
+	"ensure_node_weighed_in": true,
 }
 
 type shardHealth struct {
@@ -111,6 +112,24 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request, indexSpec 
 	if err := validateKnownParams(r, healthKnownParams, "/_cluster/health"); err != nil {
 		writeError(w, err)
 		return
+	}
+	if paramBool(r, "ensure_node_weighed_in") {
+		if !paramBool(r, "local") {
+			writeError(w, &apierr.Error{
+				Type:   "action_request_validation_exception",
+				Status: 400,
+				Reason: "Validation Failed: 1: not a local request to ensure local node commissioned or weighed in;",
+			})
+			return
+		}
+		if s.isLocalNodeWeighedAway() {
+			writeError(w, &apierr.Error{
+				Type:   "node_weighed_away_exception",
+				Status: 421,
+				Reason: "local node is weighed away",
+			})
+			return
+		}
 	}
 	q := r.URL.Query()
 	if v := q.Get("wait_for_status"); v != "" {
@@ -465,7 +484,7 @@ func (s *Server) buildStateMetadata(indices []*model.Index) map[string]any {
 	for _, e := range snap.VotingConfigExclusions {
 		excl = append(excl, map[string]any{"node_id": e.NodeID, "node_name": e.NodeName})
 	}
-	return map[string]any{
+	meta := map[string]any{
 		"cluster_uuid": snap.ClusterUUID,
 		"cluster_coordination": map[string]any{
 			"term":                     snap.Term,
@@ -476,6 +495,17 @@ func (s *Server) buildStateMetadata(indices []*model.Index) map[string]any {
 		"templates": map[string]any{},
 		"indices":   idxMap,
 	}
+	if s.weightedInit && len(s.weightedWeights) > 0 && s.weightedAttr != "" {
+		wcopy := make(map[string]any, len(s.weightedWeights))
+		for k, v := range s.weightedWeights {
+			wcopy[k] = v
+		}
+		meta["weighted_shard_routing"] = map[string]any{
+			"awareness": map[string]any{s.weightedAttr: wcopy},
+			"_version":  s.weightedVersion,
+		}
+	}
+	return meta
 }
 
 func indexSettingsForMetadata(idx *model.Index) map[string]any {
@@ -883,13 +913,13 @@ func (s *Server) handleClusterSettingsPut(w http.ResponseWriter, r *http.Request
 		candidates := map[string]any{}
 		flattenMap("", rawMap, candidates)
 		for key, val := range candidates {
+			if val == nil {
+				deleteWildcardClusterSettings(store, key)
+				continue
+			}
 			if !isKnownClusterSetting(key) {
 				return nil, &apierr.Error{Type: "settings_exception",
 					Reason: scope + " setting [" + key + "], not recognized", Status: 400}
-			}
-			if val == nil {
-				delete(store, key)
-				continue
 			}
 			strVal := settingsString(val)
 			if validator, ok := clusterSettingValidators[key]; ok {

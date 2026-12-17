@@ -323,6 +323,8 @@ func (s *Server) routeServerEndpoints(w http.ResponseWriter, r *http.Request, se
 			s.handleVotingConfigExclusions(w, r)
 		case "reroute":
 			s.handleReroute(w, r)
+		case "routing":
+			s.handleWeightedRouting(w, r, segs[2:])
 		default:
 			writeNoHandler(w, r)
 		}

@@ -128,6 +128,7 @@ const HEALTH_KNOWN_PARAMS: &[&str] = &[
     "pretty",
     "format",
     "error_trace",
+    "ensure_node_weighed_in",
 ];
 
 fn validate_known_params(req: &Req, known: &[&str], req_path: &str) -> Option<ApiError> {
@@ -346,6 +347,22 @@ pub fn handle_health(store: &mut Store, req: &Req, index_spec: &str) -> Response
     }
     if let Some(e) = validate_known_params(req, HEALTH_KNOWN_PARAMS, "/_cluster/health") {
         return err_response(e);
+    }
+    if req.bool_param("ensure_node_weighed_in") {
+        if !req.bool_param("local") {
+            return err_response(ApiError::new(
+                "action_request_validation_exception",
+                "Validation Failed: 1: not a local request to ensure local node commissioned or weighed in;",
+                400,
+            ));
+        }
+        if crate::http::weighted_api::is_local_node_weighed_away(store) {
+            return err_response(ApiError::new(
+                "node_weighed_away_exception",
+                "local node is weighed away",
+                421,
+            ));
+        }
     }
     if let Some(v) = req.param("wait_for_status") {
         if !v.is_empty() {
@@ -710,17 +727,34 @@ fn build_state_metadata(store: &Store, indices: &[&Index]) -> Value {
         );
     }
     let snap = crate::cluster::snapshot();
-    json!({
-        "cluster_uuid": snap.cluster_uuid,
-        "cluster_coordination": {
+    let mut meta = Map::new();
+    meta.insert("cluster_uuid".into(), json!(snap.cluster_uuid));
+    meta.insert(
+        "cluster_coordination".into(),
+        json!({
             "term": snap.term,
             "last_committed_config": snap.last_committed_config,
             "last_accepted_config": snap.last_accepted_config,
             "voting_config_exclusions": snap.voting_config_exclusions,
-        },
-        "templates": {},
-        "indices": Value::Object(idx_map),
-    })
+        }),
+    );
+    meta.insert("templates".into(), json!({}));
+    meta.insert("indices".into(), Value::Object(idx_map));
+    if store.weighted_init && !store.weighted_weights.is_empty() && !store.weighted_attr.is_empty()
+    {
+        let mut wmap = Map::new();
+        for (k, &v) in &store.weighted_weights {
+            wmap.insert(k.clone(), json!(v));
+        }
+        meta.insert(
+            "weighted_shard_routing".into(),
+            json!({
+                "awareness": { store.weighted_attr.clone(): Value::Object(wmap) },
+                "_version": store.weighted_version,
+            }),
+        );
+    }
+    Value::Object(meta)
 }
 
 fn index_settings_for_metadata(idx: &Index) -> Value {
@@ -1265,16 +1299,16 @@ fn apply_cluster_settings(
     flatten_map("", &Value::Object(raw_map.clone()), &mut candidates);
     let mut ops: Vec<(String, Option<String>)> = vec![];
     for (key, val) in &candidates {
+        if val.is_null() {
+            ops.push((key.clone(), None));
+            continue;
+        }
         if !is_known_cluster_setting(key) {
             return Err(ApiError::new(
                 "settings_exception",
                 &format!("{} setting [{}], not recognized", scope, key),
                 400,
             ));
-        }
-        if val.is_null() {
-            ops.push((key.clone(), None));
-            continue;
         }
         let str_val = settings_value_string(val);
         if key == "cluster.max_shards_per_node" {
@@ -1306,7 +1340,18 @@ fn apply_cluster_settings(
     for (key, val) in ops {
         match val {
             None => {
-                target.remove(&key);
+                if key.contains('*') || key.contains('?') {
+                    let matching: Vec<String> = target
+                        .keys()
+                        .filter(|k| crate::resp::glob_match(&key, k))
+                        .cloned()
+                        .collect();
+                    for mk in matching {
+                        target.remove(&mk);
+                    }
+                } else {
+                    target.remove(&key);
+                }
             }
             Some(s) => {
                 target.insert(key, Value::String(s));
