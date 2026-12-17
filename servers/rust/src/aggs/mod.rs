@@ -5495,7 +5495,7 @@ fn terms_agg<'a>(
     // same `doc_field_values`, cached per index content), with the doc
     // numbers of each bucket for its sub-aggregations
     let joined = agg_join_field(idx).is_some_and(|jf| field == jf || field.starts_with(&format!("{}#", jf)));
-    let fast = if script_src.is_none() && missing.is_none() && value_type.is_empty() && prefix.is_empty() && !field.is_empty() && !joined {
+    let fast = if script_src.is_none() && missing.is_none() && value_type.is_empty() && prefix.is_empty() && !field.is_empty() && !joined && field != "_index" {
         terms_column::bucket_docs(idx, docs, &field, collect_docs, include_empty)
     } else {
         None
@@ -5561,6 +5561,11 @@ fn terms_agg<'a>(
                     vec![]
                 }
             }
+        } else if field == "_index" {
+            vec![d
+                .get("_index")
+                .cloned()
+                .unwrap_or_else(|| Value::String(idx.name.clone()))]
         } else if script_only {
             let r = run_agg_script(idx, d, script_src.as_deref().unwrap(), &script_params, None)?;
             let items = match r {

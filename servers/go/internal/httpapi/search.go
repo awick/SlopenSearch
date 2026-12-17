@@ -273,6 +273,9 @@ func validateSearchURLParams(r *http.Request) *apierr.Error {
 }
 
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name string) {
+	if s.handleCCSSearch(w, r, name) {
+		return
+	}
 	urlQuery := r.URL.Query()
 	if _, has := urlQuery["source"]; has && urlQuery.Get("source_content_type") == "" {
 		writeError(w, &apierr.Error{Type: "illegal_state_exception", Status: 500,

@@ -379,7 +379,23 @@ pub fn init(cfg: Config) -> Arc<ClusterManager> {
     peer_seen.insert(local.id.clone(), Instant::now());
     let mut committed = meta.last_committed_config;
     let mut accepted = meta.last_accepted_config;
-    if !multi && local.has_role("cluster_manager") && committed.is_empty() {
+    let standalone_single = multi
+        && cfg.seed_hosts.is_empty()
+        && cfg.initial_manager_nodes.is_empty()
+        && local.has_role("cluster_manager");
+    let mut cluster_uuid = meta.cluster_uuid;
+    let mut term = meta.term;
+    let mut voted_for = meta.voted_for;
+    if standalone_single {
+        if cluster_uuid.is_empty() || cluster_uuid == "_na_" {
+            cluster_uuid = random_node_id();
+        }
+        if term == 0 {
+            term = 1;
+        }
+        voted_for = local.id.clone();
+    }
+    if (!multi || standalone_single) && local.has_role("cluster_manager") && committed.is_empty() {
         committed.push(local.id.clone());
         accepted.push(local.id.clone());
     }
@@ -388,12 +404,16 @@ pub fn init(cfg: Config) -> Arc<ClusterManager> {
         meta_path,
         store: OnceLock::new(),
         inner: Mutex::new(Inner {
-            manager_id: if multi { String::new() } else { local.id.clone() },
-            has_quorum: !multi,
+            manager_id: if !multi || standalone_single {
+                local.id.clone()
+            } else {
+                String::new()
+            },
+            has_quorum: !multi || standalone_single,
             local,
-            cluster_uuid: meta.cluster_uuid,
-            term: meta.term,
-            voted_for: meta.voted_for,
+            cluster_uuid,
+            term,
+            voted_for,
             last_leader_ping: Instant::now(),
             election_timeout: random_election_timeout(),
             peers,
@@ -988,6 +1008,8 @@ struct HelloResp {
     cluster_uuid: String,
     term: i64,
     manager_id: String,
+    #[serde(default)]
+    node_count: usize,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1038,8 +1060,77 @@ async fn handle_hello(State(mgr): State<Arc<ClusterManager>>, headers: HeaderMap
         cluster_uuid: g.cluster_uuid.clone(),
         term: g.term,
         manager_id: g.manager_id.clone(),
+        node_count: g.peers.len().max(1),
     })
     .into_response()
+}
+
+pub fn probe_remote(transport_addr: &str) -> Option<(String, usize)> {
+    let mgr = CLUSTER.get()?;
+    let resp: HelloResp = mgr.do_rpc("GET", transport_addr, "/_transport/hello", None)?;
+    if resp.node.http_addr.is_empty() {
+        return None;
+    }
+    let nc = if resp.node_count < 1 { 1 } else { resp.node_count };
+    Some((resp.node.http_addr, nc))
+}
+
+pub fn remote_http_request(
+    http_addr: &str,
+    method: &str,
+    path_and_query: &str,
+    body: &[u8],
+) -> Option<(u16, Vec<u8>)> {
+    let sa: SocketAddr = http_addr.parse().ok()?;
+    let mut stream = TcpStream::connect_timeout(&sa, Duration::from_millis(800)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let mut req = format!(
+        "{method} {path_and_query} HTTP/1.1\r\nHost: {http_addr}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if !body.is_empty() {
+        req.push_str("Content-Type: application/json\r\n");
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).ok()?;
+    if !body.is_empty() {
+        stream.write_all(body).ok()?;
+    }
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).ok()?;
+    let split = resp.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = std::str::from_utf8(&resp[..split]).ok()?;
+    let status_line = head.lines().next()?;
+    let status: u16 = status_line.split_whitespace().nth(1)?.parse().ok()?;
+    let is_chunked = head
+        .lines()
+        .any(|l| l.to_ascii_lowercase().starts_with("transfer-encoding:") && l.to_ascii_lowercase().contains("chunked"));
+    let raw_body = &resp[split + 4..];
+    if !is_chunked {
+        return Some((status, raw_body.to_vec()));
+    }
+    let mut decoded = Vec::new();
+    let mut i = 0;
+    while i < raw_body.len() {
+        let Some(crlf) = raw_body[i..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_str = std::str::from_utf8(&raw_body[i..i + crlf]).ok()?.trim();
+        let size_hex = size_str.split(';').next().unwrap_or(size_str).trim();
+        let sz = usize::from_str_radix(size_hex, 16).ok()?;
+        i += crlf + 2;
+        if sz == 0 {
+            break;
+        }
+        if i + sz > raw_body.len() {
+            decoded.extend_from_slice(&raw_body[i..]);
+            break;
+        }
+        decoded.extend_from_slice(&raw_body[i..i + sz]);
+        i += sz + 2;
+    }
+    Some((status, decoded))
 }
 
 async fn handle_vote(

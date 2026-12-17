@@ -2140,6 +2140,9 @@ pub fn parse_q_param(q: &str) -> Value {
 }
 
 pub fn handle_count(store: &mut Store, req: &Req, name: &str) -> Response {
+    if let Some(resp) = crate::http::ccs_api::handle_ccs_count(store, req, name) {
+        return resp;
+    }
     let names: Vec<String> = store.indices.keys().cloned().collect();
     let view = crate::model::visibility::enter(store, &names);
     let r = handle_count_visible(store, req, name);

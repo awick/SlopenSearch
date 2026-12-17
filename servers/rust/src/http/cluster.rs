@@ -1331,7 +1331,8 @@ fn apply_cluster_settings(
     };
     let mut candidates = Map::new();
     flatten_map("", &Value::Object(raw_map.clone()), &mut candidates);
-    let mut ops: Vec<(String, Option<String>)> = vec![];
+    crate::http::ccs_api::validate_remote_cluster_settings(store, &candidates)?;
+    let mut ops: Vec<(String, Option<Value>)> = vec![];
     for (key, val) in &candidates {
         if val.is_null() {
             ops.push((key.clone(), None));
@@ -1343,6 +1344,14 @@ fn apply_cluster_settings(
                 &format!("{} setting [{}], not recognized", scope, key),
                 400,
             ));
+        }
+        if key.starts_with("cluster.remote.") && key.ends_with(".seeds") {
+            let seeds = crate::http::ccs_api::parse_string_slice_setting(val);
+            ops.push((
+                key.clone(),
+                Some(Value::Array(seeds.into_iter().map(Value::String).collect())),
+            ));
+            continue;
         }
         let str_val = settings_value_string(val);
         if key == "cluster.max_shards_per_node" {
@@ -1364,7 +1373,7 @@ fn apply_cluster_settings(
                 )));
             }
         }
-        ops.push((key.clone(), Some(str_val)));
+        ops.push((key.clone(), Some(Value::String(str_val))));
     }
     let target = if scope == "persistent" {
         &mut store.cluster_persistent
@@ -1387,8 +1396,8 @@ fn apply_cluster_settings(
                     target.remove(&key);
                 }
             }
-            Some(s) => {
-                target.insert(key, Value::String(s));
+            Some(v) => {
+                target.insert(key, v);
             }
         }
     }
@@ -1736,11 +1745,8 @@ pub fn handle_pending_tasks(_store: &mut Store, req: &Req) -> Response {
     json_response(200, json!({"tasks": []}))
 }
 
-pub fn handle_remote_info(_store: &mut Store, req: &Req) -> Response {
-    if req.method != "GET" && req.method != "HEAD" {
-        return method_not_allowed(req, &["GET"]);
-    }
-    json_response(200, json!({}))
+pub fn handle_remote_info(store: &mut Store, req: &Req) -> Response {
+    crate::http::ccs_api::handle_remote_info_ccs(store, req)
 }
 
 pub fn snapshot_state(_store: &mut Store) -> Value {

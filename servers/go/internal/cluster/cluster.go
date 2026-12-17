@@ -397,6 +397,21 @@ func New(cfg Config) (*Manager, error) {
 			m.acceptedConfig = []string{local.ID}
 		}
 	} else {
+		if len(cfg.SeedHosts) == 0 && len(cfg.InitialManagerNodes) == 0 && local.HasRole("cluster_manager") {
+			if m.clusterUUID == "" || m.clusterUUID == "_na_" {
+				m.clusterUUID = randomNodeID()
+			}
+			if m.term == 0 {
+				m.term = 1
+			}
+			m.managerID = local.ID
+			m.votedFor = local.ID
+			m.hasQuorum = true
+			if len(m.committedConfig) == 0 {
+				m.committedConfig = []string{local.ID}
+				m.acceptedConfig = []string{local.ID}
+			}
+		}
 		_ = m.saveMetaLocked()
 	}
 	return m, nil
@@ -543,6 +558,7 @@ type helloResp struct {
 	ClusterUUID string   `json:"cluster_uuid"`
 	Term        int64    `json:"term"`
 	ManagerID   string   `json:"manager_id"`
+	NodeCount   int      `json:"node_count"`
 }
 
 func (m *Manager) handleHello(w http.ResponseWriter, r *http.Request) {
@@ -557,10 +573,28 @@ func (m *Manager) handleHello(w http.ResponseWriter, r *http.Request) {
 		ClusterUUID: m.clusterUUID,
 		Term:        m.term,
 		ManagerID:   m.managerID,
+		NodeCount:   len(m.peers),
 	}
 	m.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
+}
+
+// ProbeRemote queries a remote cluster node's transport /_transport/hello
+// endpoint and returns its HTTP address and cluster node count if reachable.
+func (m *Manager) ProbeRemote(transportAddr string) (httpAddr string, nodeCount int, ok bool) {
+	var resp helloResp
+	if !m.doRPC(http.MethodGet, transportAddr, "/_transport/hello", nil, &resp) {
+		return "", 0, false
+	}
+	if resp.Node.HTTPAddr == "" {
+		return "", 0, false
+	}
+	nc := resp.NodeCount
+	if nc < 1 {
+		nc = 1
+	}
+	return resp.Node.HTTPAddr, nc, true
 }
 
 type voteReq struct {

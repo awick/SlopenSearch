@@ -18,21 +18,30 @@ grants and offline backup and restore.
 
 ## Multiple nodes
 
-Both servers now implement multi-node discovery over a separate authenticated
-transport port (`SLOP_TRANSPORT_PORT`, `SLOP_TRANSPORT_TOKEN`, `SLOP_SEED_HOSTS`),
-persistent node identities and voting configuration (`node_meta.json`),
-Raft-style term/vote cluster-manager election, quorum tracking, cluster-manager
-write forwarding and synchronous peer replication, and multi-node shard
-allocation (`servers/slop-cluster.sh`). All **52 `TestTopology` and
-`TestCoordinating`** cases in `test_96_multinode.py` pass on four-node Go and
-Rust clusters.
+Both servers now implement full multi-node clustering and cross-datacenter
+capabilities (`servers/slop-cluster.sh`):
 
-- Extend shard allocation, routing tables, preference routing, cluster reroute
-  APIs, `wait_for_active_shards`, and automatic failover/recovery to pass the
-  remaining `TestAllocation`, `TestVotingExclusions`, `TestFailover`, and
-  `TestManagerFailure` suites in `test_96_multinode.py`.
-- Add zone awareness, weighted routing, zone decommission, and cross-cluster
-  search (`test_97_cross_dc.py`) after the same-cluster failure cases pass.
+- **Discovery, election & replication:** authenticated transport port
+  (`SLOP_TRANSPORT_PORT`, `SLOP_TRANSPORT_TOKEN`, `SLOP_SEED_HOSTS`), persistent
+  node identities and voting configuration (`node_meta.json`), Raft-style
+  term/vote cluster-manager election, quorum tracking, cluster-manager write
+  forwarding, synchronous peer replication, and op-log catch-up
+  (`/_transport/oplog`).
+- **Shard allocation & failover:** routing tables, shard preferences
+  (`_local`, `_only_local`, `_only_nodes`, `_prefer_nodes`, `_shards`),
+  allocation filters (`require`/`include`/`exclude`), `auto_expand_replicas`,
+  `wait_for_active_shards`, allocation explain deciders, `/_cluster/reroute`,
+  `/_cluster/voting_config_exclusions`, automatic primary promotion without
+  failback, and red-shard `503` handling. All **148/148** tests in
+  `test_96_multinode.py` pass on both Go and Rust.
+- **Cross-datacenter & cross-cluster search:** zone awareness and forced
+  awareness (`cluster.routing.allocation.awareness.*`), weighted shard routing
+  (`/_cluster/routing/awareness/{attr}/weights`), zone decommission
+  (`/_cluster/decommission/awareness/...`), primary/secondary DC outage
+  handling, and cross-cluster search (`/_remote/info`, `cluster.remote.*`
+  validation in `sniff` and `proxy` modes, and `alias:index` fan-out for
+  `_search`, `_msearch`, `_count`, `_field_caps`, and `_resolve/index`). All
+  **147/147** tests in `test_97_cross_dc.py` pass on both Go and Rust.
 
 ## Performance
 

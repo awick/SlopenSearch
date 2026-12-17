@@ -10,6 +10,9 @@ import (
 
 // handleResolveIndex implements GET /_resolve/index/{spec}.
 func (s *Server) handleResolveIndex(w http.ResponseWriter, r *http.Request, spec string) {
+	if s.handleCCSResolveIndex(w, r, spec) {
+		return
+	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		methodNotAllowed(w, r, "GET", "HEAD")
 		return

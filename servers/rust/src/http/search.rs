@@ -3079,6 +3079,9 @@ impl StoreRef<'_> {
 }
 
 fn handle_search_in(st: &mut StoreRef, req: &Req, name: &str) -> Response {
+    if let Some(resp) = crate::http::ccs_api::handle_ccs_search(st.get(), req, name) {
+        return resp;
+    }
     let allowed_params = [
         "q", "df", "analyzer", "default_operator", "sort", "from", "size", "scroll",
         "search_type", "request_cache", "batched_reduce_size", "pre_filter_shard_size",
@@ -3086,7 +3089,7 @@ fn handle_search_in(st: &mut StoreRef, req: &Req, name: &str) -> Response {
         "terminate_after", "timeout", "routing", "preference", "_source",
         "_source_includes", "_source_excludes", "stored_fields", "allow_partial_search_results",
         "ignore_unavailable", "allow_no_indices", "expand_wildcards", "ignore_throttled",
-        "typed_keys", "ccs_minimize_roundtrips", "source", "source_content_type",
+        "typed_keys", "ccs_minimize_roundtrips", "num_reduce_phases", "source", "source_content_type",
         "sequence_number_primary_term", "seq_no_primary_term", "version", "explain",
         "profile", "min_score", "pretty", "human", "error_trace", "filter_path",
         "docvalue_fields", "fields", "stats", "include_named_queries_score",
@@ -3819,6 +3822,9 @@ pub fn handle_validate_query(store: &mut Store, req: &Req, name: &str) -> Respon
 }
 
 pub fn handle_field_caps(store: &mut Store, req: &Req, name: &str) -> Response {
+    if let Some(resp) = crate::http::ccs_api::handle_ccs_field_caps(store, req, name) {
+        return resp;
+    }
     if req.method != "GET" && req.method != "POST" {
         return crate::http::method_not_allowed(req, &["GET", "POST"]);
     }

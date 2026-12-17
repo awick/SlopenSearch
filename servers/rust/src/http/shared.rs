@@ -447,6 +447,14 @@ pub fn resolve_read_target<'a>(store: &'a Store, name: &str) -> Result<&'a Index
             return Ok(&store.indices[last]);
         }
     }
+    if name.contains(':') {
+        let mut e = ApiError::not_found(name);
+        e.fields.insert("index".to_string(), serde_json::json!(name));
+        e.fields.insert("index_uuid".to_string(), serde_json::json!("_na_"));
+        e.fields.insert("resource.type".to_string(), serde_json::json!("index_expression"));
+        e.fields.insert("resource.id".to_string(), serde_json::json!(name));
+        return Err(e);
+    }
     validate_index_name(name)?;
     Err(err_index_not_found_named(name))
 }

@@ -358,6 +358,30 @@ func (s *Server) writeNodeInfo(w http.ResponseWriter, r *http.Request, selector,
 				info["jvm"] = nodeJVMInfo(human)
 				continue
 			}
+			if m == "transport" {
+				taddr := n.TransportAddr
+				if taddr == "" {
+					taddr = nodeTransport
+				}
+				info["transport"] = map[string]any{
+					"bound_address":   []any{taddr},
+					"publish_address": taddr,
+					"profiles":        map[string]any{},
+				}
+				continue
+			}
+			if m == "http" {
+				haddr := n.HTTPAddr
+				if haddr == "" {
+					haddr = httpPublishAddress()
+				}
+				info["http"] = map[string]any{
+					"bound_address":               []any{haddr},
+					"publish_address":             haddr,
+					"max_content_length_in_bytes": int64(104857600),
+				}
+				continue
+			}
 			for k, v := range s.nodeInfoForMetric(m) {
 				info[k] = v
 			}

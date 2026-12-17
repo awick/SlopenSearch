@@ -90,6 +90,9 @@ func fieldCapsFields(r *http.Request) []string {
 }
 
 func (s *Server) handleFieldCaps(w http.ResponseWriter, r *http.Request, indexSpec string) {
+	if s.handleCCSFieldCaps(w, r, indexSpec) {
+		return
+	}
 	if r.Method != http.MethodGet && r.Method != http.MethodPost {
 		methodNotAllowed(w, r, "GET", "POST")
 		return

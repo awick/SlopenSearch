@@ -464,6 +464,52 @@ pub fn handle_msearch(store: &mut Store, req: &Req, path: &str, template: bool) 
         if let Some(e) = body_has_negative_param(&body) {
             return err_response(e);
         }
+        let header_index = header
+            .get("index")
+            .map(|v| match v {
+                Value::String(s) => s.clone(),
+                Value::Array(a) => a
+                    .iter()
+                    .filter_map(|x| x.as_str())
+                    .collect::<Vec<_>>()
+                    .join(","),
+                _ => String::new(),
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| path.to_string());
+        if crate::http::ccs_api::has_ccs_target(store, &header_index) {
+            let mut sub_query = req.query.clone();
+            if let Some(o) = header.as_object() {
+                for key in ["ignore_unavailable", "allow_no_indices", "expand_wildcards"] {
+                    if let Some(v) = o.get(key) {
+                        let vs = match v {
+                            Value::Bool(b) => b.to_string(),
+                            Value::String(s) => s.clone(),
+                            _ => continue,
+                        };
+                        sub_query.push((key.to_string(), vs));
+                    }
+                }
+            }
+            let sub_req = Req {
+                method: "POST".to_string(),
+                path: format!("/{header_index}/_search"),
+                query: sub_query,
+                headers: req.headers.clone(),
+                body: vec![],
+                cancel: req.cancel.clone(),
+                index_access: req.index_access.clone(),
+            };
+            if let Some((status, mut v)) =
+                crate::http::ccs_api::execute_ccs_search(store, &sub_req, &header_index, Some(&body))
+            {
+                if let Some(o) = v.as_object_mut() {
+                    o.entry("status".to_string()).or_insert_with(|| json!(status));
+                }
+                responses.push(v);
+                continue;
+            }
+        }
         let names = match resolve_header_names(store, req, &header, path) {
             Ok(n) => n,
             Err(e) => {

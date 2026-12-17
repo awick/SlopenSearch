@@ -930,6 +930,9 @@ func (s *Server) handleClusterSettingsPut(w http.ResponseWriter, r *http.Request
 		}
 		candidates := map[string]any{}
 		flattenMap("", rawMap, candidates)
+		if rerr := s.validateRemoteClusterSettings(candidates, store); rerr != nil {
+			return nil, rerr
+		}
 		for key, val := range candidates {
 			if val == nil {
 				deleteWildcardClusterSettings(store, key)
@@ -938,6 +941,10 @@ func (s *Server) handleClusterSettingsPut(w http.ResponseWriter, r *http.Request
 			if !isKnownClusterSetting(key) {
 				return nil, &apierr.Error{Type: "settings_exception",
 					Reason: scope + " setting [" + key + "], not recognized", Status: 400}
+			}
+			if strings.HasPrefix(key, "cluster.remote.") && strings.HasSuffix(key, ".seeds") {
+				store[key] = parseStringSliceSetting(val)
+				continue
 			}
 			strVal := settingsString(val)
 			if validator, ok := clusterSettingValidators[key]; ok {
@@ -1339,9 +1346,5 @@ func (s *Server) handlePendingTasks(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRemoteInfo(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		methodNotAllowed(w, r, "GET")
-		return
-	}
-	writeJSON(w, 200, map[string]any{})
+	s.handleRemoteInfoCCS(w, r)
 }

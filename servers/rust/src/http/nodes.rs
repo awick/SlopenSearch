@@ -443,6 +443,38 @@ fn write_node_info(req: &Req, selector: &str, metric: &str) -> Response {
                 info.insert("jvm".to_string(), node_jvm_info(human));
                 continue;
             }
+            if m == "transport" {
+                let taddr = if n.transport_addr.is_empty() {
+                    NODE_TRANSPORT.to_string()
+                } else {
+                    n.transport_addr.clone()
+                };
+                info.insert(
+                    "transport".to_string(),
+                    json!({
+                        "bound_address": [taddr],
+                        "publish_address": taddr,
+                        "profiles": {},
+                    }),
+                );
+                continue;
+            }
+            if m == "http" {
+                let haddr = if n.http_addr.is_empty() {
+                    http_publish_address()
+                } else {
+                    n.http_addr.clone()
+                };
+                info.insert(
+                    "http".to_string(),
+                    json!({
+                        "bound_address": [haddr],
+                        "publish_address": haddr,
+                        "max_content_length_in_bytes": 104857600i64,
+                    }),
+                );
+                continue;
+            }
             for (k, v) in node_info_for_metric(m) {
                 info.insert(k, v);
             }

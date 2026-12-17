@@ -9,6 +9,7 @@ pub(crate) mod allocation_api;
 pub(crate) mod analyze_api;
 pub(crate) mod byquery_multi;
 pub(crate) mod cat;
+pub(crate) mod ccs_api;
 pub(crate) mod cluster;
 pub(crate) mod compression;
 pub(crate) mod datastreams;

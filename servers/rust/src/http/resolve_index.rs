@@ -9,6 +9,9 @@ use crate::model::Store;
 use crate::http::Req;
 
 pub fn handle_resolve_index(store: &mut Store, req: &Req, spec: &str) -> Response {
+    if let Some(resp) = crate::http::ccs_api::handle_ccs_resolve_index(store, req, spec) {
+        return resp;
+    }
     if req.method != "GET" && req.method != "HEAD" {
         return method_not_allowed(req, &["GET", "HEAD"]);
     }

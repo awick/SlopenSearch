@@ -1021,6 +1021,12 @@ func (s *Server) resolveReadTarget(name string) (*model.Index, *apierr.Error) {
 			return indices[len(indices)-1], nil
 		}
 	}
+	if strings.Contains(name, ":") {
+		e := apierr.IndexNotFound(name)
+		e.Fields = map[string]any{"index": name, "index_uuid": "_na_",
+			"resource.type": "index_expression", "resource.id": name}
+		return nil, e
+	}
 	if verr := validateIndexName(name); verr != nil {
 		return nil, verr
 	}
@@ -1054,6 +1060,9 @@ func parseQParamOpts(q, df, op string) (map[string]any, *apierr.Error) {
 }
 
 func (s *Server) handleCount(w http.ResponseWriter, r *http.Request, name string) {
+	if s.handleCCSCount(w, r, name) {
+		return
+	}
 	body, bodyRaw, apiErr := readJSONRaw(r)
 	if apiErr != nil {
 		writeError(w, apiErr)

@@ -188,6 +188,9 @@ func aggDocs(hits []Hit, idx *model.Index, field string) []map[string]any {
 				injectAggDocValues(h, d, fields)
 			}
 		}
+		if h.Idx != nil {
+			d["_index"] = h.Idx.Name
+		}
 		if h.ID != "" {
 			d["__slop_id"] = h.ID
 			d["__slop_score"] = h.Score
@@ -227,6 +230,9 @@ func projectTermDoc(h Hit, field string) (map[string]any, bool) {
 	}
 	if _, prepared := h.Doc["__slop_id"]; prepared {
 		return nil, false
+	}
+	if field == "_index" && h.Idx != nil {
+		return map[string]any{"_index": h.Idx.Name}, true
 	}
 	var buf [1]any
 	if vals, indexed := h.Idx.DocValues[h.ID].GetInto(field, &buf); indexed {
@@ -873,6 +879,10 @@ func termsAgg(name string, spec map[string]any, docs []map[string]any, idx *mode
 	if !mapped && resolved != field {
 		// inside a nested aggregation the mapping knows the full path
 		ft, mapped = idx.FieldTypes[field]
+	}
+	if field == "_index" && !mapped {
+		ft = "keyword"
+		mapped = true
 	}
 	if !mapped {
 		ft = ""
