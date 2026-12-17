@@ -2,7 +2,9 @@ package search
 
 import (
 	"math"
+	"runtime"
 	"sort"
+	"sync"
 
 	"slopensearch/internal/apierr"
 	"slopensearch/internal/mapping"
@@ -99,12 +101,21 @@ func CanStreamTopSort(specs []SortSpec) bool {
 // TopSortCollector maintains a bounded top-K heap in sort order while counting
 // all matching documents (including those filtered out by search_after).
 type TopSortCollector struct {
-	limit int
-	total int
-	specs []SortSpec
-	after []any
-	top   topSortHeap
-	hits  []MultiHit
+	limit      int
+	total      int
+	specs      []SortSpec
+	after      []any
+	top        topSortHeap
+	hits       []MultiHit
+	preBuilt   bool
+	preResults []MultiHit
+}
+
+// SetResults installs pre-computed top-K results (e.g. from parallel collection).
+func (c *TopSortCollector) SetResults(hits []MultiHit, total int) {
+	c.preBuilt = true
+	c.preResults = hits
+	c.total = total
 }
 
 func NewTopSortCollector(limit int, specs []SortSpec, after []any) *TopSortCollector {
@@ -255,6 +266,9 @@ func (c *TopSortCollector) AddOrdinal(idx *model.Index, ord int32) {
 }
 
 func (c *TopSortCollector) Results() ([]MultiHit, int) {
+	if c.preBuilt {
+		return c.preResults, c.total
+	}
 	if len(c.top.slots) == 0 {
 		return nil, c.total
 	}
@@ -267,6 +281,64 @@ func (c *TopSortCollector) Results() ([]MultiHit, int) {
 		selected[i] = c.hits[slot]
 	}
 	return selected, c.total
+}
+
+// EvalMatchAllTopSortParallel collects the top `limit` hits of a match_all
+// query across all live documents of idx in parallel across GOMAXPROCS workers
+// when the primary sort spec is backed by a NumericSortColumn.
+func EvalMatchAllTopSortParallel(idx *model.Index, limit int, specs []SortSpec, after []any) ([]MultiHit, int) {
+	n := len(idx.Order)
+	if n == 0 {
+		return nil, 0
+	}
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 8 {
+		workers = 8
+	}
+	if n < 4096 || workers <= 1 || len(specs) == 0 || specs[0].numeric == nil {
+		col := NewTopSortCollector(limit, specs, after)
+		for ord := 0; ord < n; ord++ {
+			col.AddOrdinal(idx, int32(ord))
+		}
+		return col.Results()
+	}
+
+	type partRes struct {
+		hits []MultiHit
+	}
+	parts := make([]partRes, workers)
+	chunk := (n + workers - 1) / workers
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		start := w * chunk
+		if start >= n {
+			break
+		}
+		end := start + chunk
+		if end > n {
+			end = n
+		}
+		wg.Add(1)
+		go func(wi, s, e int) {
+			defer wg.Done()
+			col := NewTopSortCollector(limit, specs, after)
+			for ord := s; ord < e; ord++ {
+				col.AddOrdinal(idx, int32(ord))
+			}
+			h, _ := col.Results()
+			parts[wi] = partRes{hits: h}
+		}(w, start, end)
+	}
+	wg.Wait()
+
+	merged := NewTopSortCollector(limit, specs, nil)
+	for i := range parts {
+		for _, h := range parts[i].hits {
+			merged.Add(h)
+		}
+	}
+	hits, _ := merged.Results()
+	return hits, n
 }
 
 func prepareSort(hits []MultiHit, specs []SortSpec, indices []*model.Index) *apierr.Error {

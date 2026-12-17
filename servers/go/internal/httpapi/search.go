@@ -1135,6 +1135,12 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 					}
 				}
 			}
+			if simpleMatchAll && allLive && sf == nil && shardScore == nil && !hasMinScore && topSort != nil {
+				afterPre, _ := body["search_after"].([]any)
+				sHits, sTotal := search.EvalMatchAllTopSortParallel(idx, from+size, preSortSpecs, afterPre)
+				topSort.SetResults(sHits, sTotal)
+				continue
+			}
 			if simpleMatchAll && allLive && sf == nil && shardScore == nil && !hasMinScore &&
 				!collectTotal && topScores == nil && topSort == nil {
 				s := baseMatchAllScore
