@@ -235,6 +235,7 @@ func (p *QueryPlan) keywordTermSet(idx *model.Index, field string, list []any) m
 		p.keywordTerms = make(map[termsListKey]map[string]struct{})
 	}
 	set := make(map[string]struct{}, len(list))
+	hasNorm := fieldHasNormalizer(idx, field)
 	for _, value := range list {
 		if _, invalid := value.(map[string]any); invalid {
 			// The evaluator may match an earlier term before reaching the error.
@@ -242,7 +243,10 @@ func (p *QueryPlan) keywordTermSet(idx *model.Index, field string, list []any) m
 			return nil
 		}
 		term, _ := jsonv.ScalarString(value)
-		set[mapping.NormalizeQueryValue(idx, field, term)] = struct{}{}
+		if hasNorm {
+			term = mapping.NormalizeQueryValue(idx, field, term)
+		}
+		set[term] = struct{}{}
 	}
 	p.keywordTerms[key] = set
 	return set

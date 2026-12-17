@@ -168,72 +168,197 @@ func readJSONRaw(r *http.Request) (map[string]any, []byte, *apierr.Error) {
 	if err != nil {
 		return nil, nil, apierr.BadRequest("failed to read body")
 	}
-	if len(strings.TrimSpace(string(body))) == 0 {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
 		if src := r.URL.Query().Get("source"); src != "" {
 			body = []byte(src)
+			trimmed = bytes.TrimSpace(body)
 		} else {
 			return map[string]any{}, body, nil
 		}
 	}
-	if err := checkDuplicateJSONKeys(body); err != nil {
+	if err := checkDuplicateJSONKeys(trimmed); err != nil {
 		return nil, body, &apierr.Error{Type: "json_parse_exception", Status: 400, Reason: err.Error()}
 	}
-	trimmed := strings.TrimSpace(string(body))
-	if strings.HasPrefix(trimmed, "[") {
+	if len(trimmed) > 0 && trimmed[0] == '[' {
 		return nil, body, &apierr.Error{Type: "parsing_exception", Status: 400,
 			Reason: "Expected [START_OBJECT] but found [START_ARRAY]"}
 	}
 	var out map[string]any
-	if err := jsonv.Unmarshal(body, &out); err != nil {
+	if err := jsonv.Unmarshal(trimmed, &out); err != nil {
 		return nil, body, &apierr.Error{Type: "json_parse_exception", Status: 400,
 			Reason: "Failed to parse request body: " + err.Error()}
 	}
 	return out, body, nil
 }
 
-func checkDuplicateJSONKeys(body []byte) error {
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
-	// A syntax error is left to the caller's parse; it must end the walk:
-	// dec.More() keeps reporting true in front of an invalid token.
+// checkDuplicateJSONKeys scans JSON bytes directly to reject duplicate object
+// keys without allocating tokens for array elements or scalar values.
+// Syntax errors are ignored here and left to the caller's jsonv.Unmarshal.
+func checkDuplicateJSONKeys(b []byte) error {
+	n := len(b)
+	i := 0
+	skipWS := func() {
+		for i < n {
+			switch b[i] {
+			case ' ', '\t', '\r', '\n':
+				i++
+			default:
+				return
+			}
+		}
+	}
+	skipString := func() (start, end int, hasEscape, ok bool) {
+		if i >= n || b[i] != '"' {
+			return 0, 0, false, false
+		}
+		i++
+		start = i
+		for i < n {
+			c := b[i]
+			if c == '"' {
+				end = i
+				i++
+				return start, end, hasEscape, true
+			}
+			if c == '\\' {
+				hasEscape = true
+				i += 2
+				continue
+			}
+			if c < 0x20 {
+				return 0, 0, false, false
+			}
+			i++
+		}
+		return 0, 0, false, false
+	}
 	errSyntax := errors.New("syntax")
 	var walk func() error
 	walk = func() error {
-		tok, err := dec.Token()
-		if err != nil {
+		skipWS()
+		if i >= n {
 			return errSyntax
 		}
-		delim, ok := tok.(json.Delim)
-		if !ok {
-			return nil
-		}
-		switch delim {
+		switch b[i] {
 		case '{':
-			seen := map[string]bool{}
-			for dec.More() {
-				kt, err := dec.Token()
-				if err != nil {
+			i++
+			skipWS()
+			if i < n && b[i] == '}' {
+				i++
+				return nil
+			}
+			// Fast small-object slice avoids map allocation for typical 1-4 key objects.
+			var smallKeys [8]string
+			smallLen := 0
+			var seen map[string]struct{}
+			for {
+				skipWS()
+				start, end, hasEsc, ok := skipString()
+				if !ok {
 					return errSyntax
 				}
-				k, _ := kt.(string)
-				if seen[k] {
-					return fmt.Errorf("Duplicate Object property %q", k)
+				var k string
+				if hasEsc {
+					if err := json.Unmarshal(b[start-1:end+1], &k); err != nil {
+						return errSyntax
+					}
+				} else {
+					k = string(b[start:end])
 				}
-				seen[k] = true
+				if seen != nil {
+					if _, dup := seen[k]; dup {
+						return fmt.Errorf("Duplicate Object property %q", k)
+					}
+					seen[k] = struct{}{}
+				} else {
+					for j := 0; j < smallLen; j++ {
+						if smallKeys[j] == k {
+							return fmt.Errorf("Duplicate Object property %q", k)
+						}
+					}
+					if smallLen < len(smallKeys) {
+						smallKeys[smallLen] = k
+						smallLen++
+					} else {
+						seen = make(map[string]struct{}, 16)
+						for j := 0; j < smallLen; j++ {
+							seen[smallKeys[j]] = struct{}{}
+						}
+						seen[k] = struct{}{}
+					}
+				}
+				skipWS()
+				if i >= n || b[i] != ':' {
+					return errSyntax
+				}
+				i++
 				if err := walk(); err != nil {
 					return err
 				}
+				skipWS()
+				if i >= n {
+					return errSyntax
+				}
+				if b[i] == ',' {
+					i++
+					continue
+				}
+				if b[i] == '}' {
+					i++
+					return nil
+				}
+				return errSyntax
 			}
-			_, _ = dec.Token()
 		case '[':
-			for dec.More() {
+			i++
+			skipWS()
+			if i < n && b[i] == ']' {
+				i++
+				return nil
+			}
+			for {
 				if err := walk(); err != nil {
 					return err
 				}
+				skipWS()
+				if i >= n {
+					return errSyntax
+				}
+				if b[i] == ',' {
+					i++
+					continue
+				}
+				if b[i] == ']' {
+					i++
+					return nil
+				}
+				return errSyntax
 			}
-			_, _ = dec.Token()
+		case '"':
+			_, _, _, ok := skipString()
+			if !ok {
+				return errSyntax
+			}
+			return nil
+		default:
+			// number, true, false, null: scan until delimiter or whitespace
+			start := i
+			for i < n {
+				switch b[i] {
+				case ' ', '\t', '\r', '\n', ',', ']', '}':
+					if i == start {
+						return errSyntax
+					}
+					return nil
+				}
+				i++
+			}
+			if i == start {
+				return errSyntax
+			}
+			return nil
 		}
-		return nil
 	}
 	if err := walk(); err != errSyntax {
 		return err

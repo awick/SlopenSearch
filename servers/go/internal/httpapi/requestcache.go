@@ -91,6 +91,17 @@ func (s *Server) requestCacheKey(r *http.Request, raw []byte) string {
 	if explicit == "false" || (explicit != "" && explicit != "true") {
 		return ""
 	}
+	// When request_cache is not explicitly enabled, only size=0 queries are
+	// cacheable. Skip parsing the body and regex-scanning large payloads when
+	// neither the query string nor the body mentions size.
+	if explicit == "" {
+		if qs := q.Get("size"); qs != "" && qs != "0" {
+			return ""
+		}
+		if q.Get("size") != "0" && !bytes.Contains(raw, []byte(`"size"`)) {
+			return ""
+		}
+	}
 	var body map[string]any
 	if len(bytes.TrimSpace(raw)) > 0 {
 		if err := jsonv.Unmarshal(raw, &body); err != nil {
@@ -102,9 +113,6 @@ func (s *Server) requestCacheKey(r *http.Request, raw []byte) string {
 			return ""
 		}
 	}
-	if nowDateMath.Match(raw) || nowDateMath.MatchString(r.URL.RawQuery) {
-		return ""
-	}
 	size := int64(10)
 	if v, ok := jsonv.ToFloat(body["size"]); ok {
 		size = int64(v)
@@ -114,6 +122,12 @@ func (s *Server) requestCacheKey(r *http.Request, raw []byte) string {
 		if v == "0" {
 			size = 0
 		}
+	}
+	if explicit == "" && size != 0 {
+		return ""
+	}
+	if nowDateMath.Match(raw) || nowDateMath.MatchString(r.URL.RawQuery) {
+		return ""
 	}
 	unlock := s.lockAllIndicesRead()
 	indices, e := s.resolveSpec(target, specOpts{})
@@ -134,9 +148,6 @@ func (s *Server) requestCacheKey(r *http.Request, raw []byte) string {
 		}
 	}
 	unlock()
-	if explicit == "" && size != 0 {
-		return ""
-	}
 	keys := make([]string, 0, len(q))
 	for k := range q {
 		if !formatParams[k] {

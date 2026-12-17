@@ -1,6 +1,7 @@
 package search
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/binary"
 	"fmt"
@@ -183,7 +184,7 @@ func knnXContentErr(raw []byte, off int, msg string, cause ojson.Object) *apierr
 // CheckKnnClauses validates every knn clause of a search body the way the
 // query parser does, before any shard is involved.
 func CheckKnnClauses(raw []byte) *apierr.Error {
-	if len(raw) == 0 {
+	if len(raw) == 0 || !bytes.Contains(raw, []byte(`"knn"`)) {
 		return nil
 	}
 	for _, kp := range jsonFindKnn(raw) {

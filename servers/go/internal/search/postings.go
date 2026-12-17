@@ -79,40 +79,198 @@ func keywordCandidates(idx *model.Index, query map[string]any) ([]int32, bool) {
 }
 
 // ExactKeywordPostings returns exact matching document ordinals and constant
-// score for a simple keyword term/terms query whose postings already guarantee
-// the match without per-document re-evaluation.
+// score for a simple keyword term/terms query (or a bool query composed solely
+// of simple keyword must/filter/must_not clauses) whose postings already
+// guarantee the match without per-document re-evaluation.
 func ExactKeywordPostings(idx *model.Index, query map[string]any) ([]int32, float64, bool) {
-	clause, ok := parseKeywordClause(idx, query, false)
-	if !ok {
-		return nil, 0, false
+	if clause, boost, ok := parseExactKeywordClause(idx, query, false); ok {
+		ords, ok := clause.candidates(idx)
+		if !ok {
+			return nil, 0, false
+		}
+		return ords, boost, true
+	}
+	return exactBoolKeywordPostings(idx, query)
+}
+
+func parseExactKeywordClause(idx *model.Index, query map[string]any, allowMatch bool) (keywordClause, float64, bool) {
+	if len(query) != 1 {
+		return keywordClause{}, 0, false
 	}
 	boost := 1.0
 	if body, ok := query["term"].(map[string]any); ok {
 		for _, raw := range body {
 			if spec, wrapped := raw.(map[string]any); wrapped {
+				if spec["_name"] != nil {
+					return keywordClause{}, 0, false
+				}
 				if bRaw, has := spec["boost"]; has {
 					b, ok := jsonv.ToFloat(bRaw)
 					if !ok {
-						return nil, 0, false
+						return keywordClause{}, 0, false
 					}
 					boost = b
 				}
 			}
 		}
 	} else if body, ok := query["terms"].(map[string]any); ok {
+		if body["_name"] != nil {
+			return keywordClause{}, 0, false
+		}
 		if bRaw, has := body["boost"]; has {
 			b, ok := jsonv.ToFloat(bRaw)
 			if !ok {
-				return nil, 0, false
+				return keywordClause{}, 0, false
 			}
 			boost = b
 		}
+	} else if body, ok := query["match"].(map[string]any); ok && allowMatch && len(body) == 1 {
+		for _, raw := range body {
+			if _, ok := raw.(string); !ok {
+				return keywordClause{}, 0, false
+			}
+		}
 	}
-	ords, ok := clause.candidates(idx)
+	clause, ok := parseKeywordClause(idx, query, allowMatch)
 	if !ok {
+		return keywordClause{}, 0, false
+	}
+	return clause, boost, true
+}
+
+func exactBoolKeywordPostings(idx *model.Index, query map[string]any) ([]int32, float64, bool) {
+	if idx == nil || len(query) != 1 {
 		return nil, 0, false
 	}
-	return ords, boost, true
+	bm, ok := query["bool"].(map[string]any)
+	if !ok || len(bm) == 0 {
+		return nil, 0, false
+	}
+	boolBoost := 1.0
+	for k, v := range bm {
+		switch k {
+		case "must", "filter", "must_not":
+		case "boost":
+			b, ok := jsonv.ToFloat(v)
+			if !ok {
+				return nil, 0, false
+			}
+			boolBoost = b
+		default:
+			return nil, 0, false
+		}
+	}
+	var smallPos []keywordClause
+	var largePos []keywordClause
+	var negs []keywordClause
+	mustScore := 0.0
+	hasPos := false
+
+	addPos := func(list []any, isMust bool) bool {
+		for _, raw := range list {
+			cm, ok := raw.(map[string]any)
+			if !ok {
+				return false
+			}
+			cl, boost, ok := parseExactKeywordClause(idx, cm, true)
+			if !ok {
+				return false
+			}
+			hasPos = true
+			if isMust {
+				mustScore += boost
+			}
+			if len(cl.terms) > 32 {
+				largePos = append(largePos, cl)
+			} else {
+				smallPos = append(smallPos, cl)
+			}
+		}
+		return true
+	}
+	if !addPos(AsQueryList(bm["must"]), true) {
+		return nil, 0, false
+	}
+	if !addPos(AsQueryList(bm["filter"]), false) {
+		return nil, 0, false
+	}
+	for _, raw := range AsQueryList(bm["must_not"]) {
+		cm, ok := raw.(map[string]any)
+		if !ok {
+			return nil, 0, false
+		}
+		cl, _, ok := parseExactKeywordClause(idx, cm, true)
+		if !ok {
+			return nil, 0, false
+		}
+		negs = append(negs, cl)
+	}
+	if !hasPos {
+		return nil, 0, false
+	}
+
+	var base []int32
+	if len(smallPos) > 0 {
+		lists := make([][]int32, 0, len(smallPos))
+		for _, cl := range smallPos {
+			ords, ok := cl.candidates(idx)
+			if !ok {
+				return nil, 0, false
+			}
+			if len(ords) == 0 {
+				return nil, mustScore * boolBoost, true
+			}
+			lists = append(lists, ords)
+		}
+		base = intersectOrdinalLists(lists)
+		if len(base) == 0 {
+			return nil, mustScore * boolBoost, true
+		}
+	} else {
+		ords, ok := largePos[0].candidates(idx)
+		if !ok {
+			return nil, 0, false
+		}
+		if len(ords) == 0 {
+			return nil, mustScore * boolBoost, true
+		}
+		base = ords
+		largePos = largePos[1:]
+	}
+
+	for _, cl := range largePos {
+		bits, ok := cl.bitmap(idx)
+		if !ok {
+			return nil, 0, false
+		}
+		filtered := make([]int32, 0, min(len(base), 256))
+		for _, ord := range base {
+			if int(uint(ord)>>6) < len(bits) && bits[uint(ord)>>6]&(1<<(uint(ord)&63)) != 0 {
+				filtered = append(filtered, ord)
+			}
+		}
+		base = filtered
+		if len(base) == 0 {
+			return nil, mustScore * boolBoost, true
+		}
+	}
+	for _, cl := range negs {
+		bits, ok := cl.bitmap(idx)
+		if !ok {
+			return nil, 0, false
+		}
+		filtered := make([]int32, 0, len(base))
+		for _, ord := range base {
+			if int(uint(ord)>>6) >= len(bits) || bits[uint(ord)>>6]&(1<<(uint(ord)&63)) == 0 {
+				filtered = append(filtered, ord)
+			}
+		}
+		base = filtered
+		if len(base) == 0 {
+			return nil, mustScore * boolBoost, true
+		}
+	}
+	return base, mustScore * boolBoost, true
 }
 
 type keywordClause struct {
@@ -148,8 +306,17 @@ func parseKeywordClause(idx *model.Index, query map[string]any, allowMatch bool)
 	return keywordClause{field, terms}, true
 }
 
-func (clause keywordClause) candidates(idx *model.Index) ([]int32, bool) {
-	postings := idx.FieldPostings(clause.field, "keyword", func(values []any, add func(string)) bool {
+func fieldHasNormalizer(idx *model.Index, field string) bool {
+	def, ok := mapping.FieldDef(idx, field)
+	if !ok {
+		return false
+	}
+	norm, _ := def["normalizer"].(string)
+	return norm != ""
+}
+
+func (clause keywordClause) fieldPostings(idx *model.Index) map[string][]int32 {
+	return idx.FieldPostings(clause.field, "keyword", func(values []any, add func(string)) bool {
 		for _, value := range values {
 			s, ok := value.(string)
 			if !ok {
@@ -159,13 +326,46 @@ func (clause keywordClause) candidates(idx *model.Index) ([]int32, bool) {
 		}
 		return true
 	})
+}
+
+func (clause keywordClause) candidates(idx *model.Index) ([]int32, bool) {
+	postings := clause.fieldPostings(idx)
 	if postings == nil {
 		return nil, false
 	}
-	for i, term := range clause.terms {
-		clause.terms[i] = mapping.NormalizeQueryValue(idx, clause.field, term)
+	if fieldHasNormalizer(idx, clause.field) {
+		for i, term := range clause.terms {
+			clause.terms[i] = mapping.NormalizeQueryValue(idx, clause.field, term)
+		}
 	}
 	return unionOrdinals(postings, clause.terms, len(idx.Order)), true
+}
+
+func (clause keywordClause) bitmap(idx *model.Index) ([]uint64, bool) {
+	postings := clause.fieldPostings(idx)
+	if postings == nil {
+		return nil, false
+	}
+	orderLen := len(idx.Order)
+	if orderLen == 0 {
+		return nil, true
+	}
+	words := make([]uint64, (orderLen+63)/64)
+	if fieldHasNormalizer(idx, clause.field) {
+		for _, term := range clause.terms {
+			norm := mapping.NormalizeQueryValue(idx, clause.field, term)
+			for _, ord := range postings[norm] {
+				words[uint(ord)>>6] |= 1 << (uint(ord) & 63)
+			}
+		}
+	} else {
+		for _, term := range clause.terms {
+			for _, ord := range postings[term] {
+				words[uint(ord)>>6] |= 1 << (uint(ord) & 63)
+			}
+		}
+	}
+	return words, true
 }
 
 type textMatchClause struct {
@@ -526,6 +726,30 @@ func boolCandidates(idx *model.Index, query map[string]any) candidateSet {
 func unionOrdinals(postings map[string][]int32, terms []string, orderLen int) []int32 {
 	if len(terms) == 1 {
 		return postings[terms[0]]
+	}
+	if len(terms) > 32 && orderLen > 0 {
+		words := make([]uint64, (orderLen+63)/64)
+		for _, term := range terms {
+			for _, ord := range postings[term] {
+				words[uint(ord)>>6] |= 1 << (uint(ord) & 63)
+			}
+		}
+		count := 0
+		for _, w := range words {
+			count += bits.OnesCount64(w)
+		}
+		if count == 0 {
+			return nil
+		}
+		candidates := make([]int32, 0, count)
+		for i, w := range words {
+			base := int32(i << 6)
+			for w != 0 {
+				candidates = append(candidates, base+int32(bits.TrailingZeros64(w)))
+				w &= w - 1
+			}
+		}
+		return candidates
 	}
 	seenTerms := make(map[string]struct{}, len(terms))
 	lists := make([][]int32, 0, len(terms))
