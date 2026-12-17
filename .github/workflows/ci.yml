@@ -19,8 +19,8 @@ jobs:
       PORT: 9299
       OS_HOST: 127.0.0.1
       OS_PORT: 9299
-      SLOP_DATA_DIR: ${{ runner.temp }}/slopensearch-data
-      RESTART_LOG: ${{ runner.temp }}/slopensearch.log
+      SLOP_DATA_DIR: /tmp/slopensearch-data
+      RESTART_LOG: /tmp/slopensearch.log
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
