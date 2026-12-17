@@ -53,35 +53,35 @@ OpenSearch; `Rust vs Go < 1×` favors Go).
 
 | Operation | OpenSearch 3.9.0 | Rust | Go | Rust vs OS | Go vs OS |
 |---|---:|---:|---:|---:|---:|
-| `index-append` (5k batch) | 2,825 | 1,217 | 997 | **2.32×** | **2.83×** |
-| `index-stats` | 10.73 | 2.05 | 1.77 | **5.22×** | **6.07×** |
-| `node-stats` | 13.06 | 3.02 | 1.80 | **4.32×** | **7.26×** |
-| `match-all` | 21.56 | 1.12 | 0.92 | **19.32×** | **23.36×** |
-| `term` | 13.42 | 0.93 | 0.91 | **14.46×** | **14.73×** |
-| `phrase` | 28.29 | 0.68 | 0.78 | **41.33×** | **36.20×** |
-| `country_agg_uncached` | 11.82 | 14.09 | 2.28 | 0.84× | **5.19×** |
-| `country_agg_cached` | 5.64 | 0.91 | 0.70 | **6.18×** | **8.04×** |
-| `scroll` (25 × 1,000 hits) | 281 | 529 | 257 | 0.53× | **1.09×** |
-| `expression` | 10.48 | 8.06 | 4.70 | **1.30×** | **2.23×** |
-| `painless_static` | 12.19 | 20.87 | 3.60 | 0.58× | **3.39×** |
-| `painless_dynamic` | 9.28 | 13.66 | 3.23 | 0.68× | **2.87×** |
-| `decay_geo_gauss_function_score` | 11.95 | 6.44 | 5.79 | **1.86×** | **2.06×** |
-| `decay_geo_gauss_script_score` | 10.81 | 12.81 | 5.61 | 0.84× | **1.93×** |
-| `field_value_function_score` | 6.61 | 4.15 | 3.00 | **1.59×** | **2.21×** |
-| `field_value_script_score` | 9.30 | 9.52 | 2.49 | 0.98× | **3.73×** |
-| `large_terms` (45,587 terms) | 95.36 | 23.35 | 88.70 | **4.08×** | **1.08×** |
-| `large_filtered_terms` | 69.01 | 23.58 | 102.18 | **2.93×** | 0.68× |
-| `large_prohibited_terms` | 57.92 | 25.18 | 92.68 | **2.30×** | 0.62× |
-| `desc_sort_population` | 7.92 | 5.87 | 2.58 | **1.35×** | **3.06×** |
-| `asc_sort_population` | 4.37 | 5.06 | 2.44 | 0.86× | **1.79×** |
-| `asc_sort_with_after_population` | 4.88 | 5.29 | 1.61 | 0.92× | **3.04×** |
-| `desc_sort_geonameid` | 8.18 | 6.96 | 3.70 | **1.18×** | **2.21×** |
-| `desc_sort_with_after_geonameid` | 8.44 | 6.91 | 4.41 | **1.22×** | **1.92×** |
-| `asc_sort_geonameid` | 7.21 | 5.89 | 1.72 | **1.22×** | **4.19×** |
-| `asc_sort_with_after_geonameid` | 6.09 | 5.24 | 1.85 | **1.16×** | **3.29×** |
-| `numeric-term-cardinality-agg-high` | 112 | 130 | 69.52 | 0.86× | **1.61×** |
+| `index-append` (5k batch) | 2,825 | 1,263 | 958 | **2.24×** | **2.95×** |
+| `index-stats` | 10.73 | 1.34 | 0.74 | **8.02×** | **14.56×** |
+| `node-stats` | 13.06 | 1.74 | 1.62 | **7.50×** | **8.08×** |
+| `match-all` | 21.56 | 0.72 | 0.60 | **29.86×** | **36.23×** |
+| `term` | 13.42 | 0.43 | 0.42 | **30.93×** | **31.83×** |
+| `phrase` | 28.29 | 0.62 | 0.50 | **45.85×** | **56.87×** |
+| `country_agg_uncached` | 11.82 | 10.61 | 1.79 | **1.11×** | **6.60×** |
+| `country_agg_cached` | 5.64 | 0.56 | 0.43 | **10.02×** | **12.98×** |
+| `scroll` (25 × 1,000 hits) | 281 | 385 | 239 | 0.73× | **1.17×** |
+| `expression` | 10.48 | 6.36 | 4.11 | **1.65×** | **2.55×** |
+| `painless_static` | 12.19 | 4.92 | 3.48 | **2.48×** | **3.50×** |
+| `painless_dynamic` | 9.28 | 4.79 | 3.16 | **1.94×** | **2.94×** |
+| `decay_geo_gauss_function_score` | 11.95 | 6.30 | 5.44 | **1.90×** | **2.20×** |
+| `decay_geo_gauss_script_score` | 10.81 | 7.52 | 7.16 | **1.44×** | **1.51×** |
+| `field_value_function_score` | 6.61 | 3.71 | 2.51 | **1.78×** | **2.63×** |
+| `field_value_script_score` | 9.30 | 4.95 | 2.95 | **1.88×** | **3.15×** |
+| `large_terms` (45,587 terms) | 95.36 | 24.09 | 20.71 | **3.96×** | **4.60×** |
+| `large_filtered_terms` | 69.01 | 19.07 | 18.06 | **3.62×** | **3.82×** |
+| `large_prohibited_terms` | 57.92 | 25.36 | 29.82 | **2.28×** | **1.94×** |
+| `desc_sort_population` | 7.92 | 2.52 | 2.24 | **3.15×** | **3.53×** |
+| `asc_sort_population` | 4.37 | 1.98 | 2.76 | **2.20×** | **1.58×** |
+| `asc_sort_with_after_population` | 4.88 | 2.62 | 1.85 | **1.86×** | **2.64×** |
+| `desc_sort_geonameid` | 8.18 | 2.74 | 3.40 | **2.99×** | **2.41×** |
+| `desc_sort_with_after_geonameid` | 8.44 | 3.71 | 3.88 | **2.28×** | **2.18×** |
+| `asc_sort_geonameid` | 7.21 | 2.21 | 2.22 | **3.26×** | **3.25×** |
+| `asc_sort_with_after_geonameid` | 6.09 | 2.42 | 2.45 | **2.52×** | **2.49×** |
+| `numeric-term-cardinality-agg-high` | 112 | 82.75 | 65.44 | **1.35×** | **1.71×** |
 
-- **Indexing throughput (120k GeoNames):** Go **38,871 docs/s**, Rust **33,922 docs/s**, OpenSearch **8,274 docs/s** (4 GiB heap OpenSearch: 36,135 docs/s).
+- **Indexing throughput (120k GeoNames):** Go **39,510 docs/s**, Rust **24,677 docs/s**, OpenSearch **8,274 docs/s** (4 GiB heap OpenSearch: 36,135 docs/s). Go beats OpenSearch on **27 / 27** operations; Rust beats OpenSearch on **26 / 27**.
 - **Idle memory:** at 120k docs — Go **1.03 GiB**, Rust **1.64 GiB**, OpenSearch **12.71 GiB** (4.61 GiB with 4 GiB heap); at 1M docs — Go **7.48 GiB**, OpenSearch **12.75 GiB**, Rust **13.03 GiB**.
 
 ### Synthetic 100k + k-NN 20k × 128d (Go vs Rust)
