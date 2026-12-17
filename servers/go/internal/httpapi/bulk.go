@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"strconv"
 
 	"slopensearch/internal/apierr"
@@ -256,19 +257,24 @@ func (s *Server) handleBulk(w http.ResponseWriter, r *http.Request, pathIndex st
 	itemsBuf := make([]byte, 0, len(actions)*176+16)
 	itemsBuf = append(itemsBuf, '[')
 	access := scopedIndexAccess(r)
-	func() {
-		defer s.lockBulkWrite(actions)()
-		for i, a := range actions {
-			if i > 0 {
-				itemsBuf = append(itemsBuf, ',')
+	if fbBuf, fbErr, ok := s.tryFastBulkInto(itemsBuf, actions, rv, requireAliasURL, urlRouting, urlPipeline, access); ok {
+		itemsBuf = fbBuf
+		hasErrors = fbErr
+	} else {
+		func() {
+			defer s.lockBulkWrite(actions)()
+			for i, a := range actions {
+				if i > 0 {
+					itemsBuf = append(itemsBuf, ',')
+				}
+				var isErr bool
+				itemsBuf, isErr = s.runBulkActionInto(itemsBuf, a, rv, requireAliasURL, urlRouting, urlPipeline, urlSource, access)
+				if isErr {
+					hasErrors = true
+				}
 			}
-			var isErr bool
-			itemsBuf, isErr = s.runBulkActionInto(itemsBuf, a, rv, requireAliasURL, urlRouting, urlPipeline, urlSource, access)
-			if isErr {
-				hasErrors = true
-			}
-		}
-	}()
+		}()
+	}
 	itemsBuf = append(itemsBuf, ']')
 	respBuf := make([]byte, 0, len(itemsBuf)+64)
 	respBuf = append(respBuf, `{"took":1,"errors":`...)
@@ -604,6 +610,206 @@ func appendBulkOKItem(dst []byte, op, index, id string, version, seq, term int64
 	dst = strconv.AppendInt(dst, int64(status), 10)
 	dst = append(dst, '}', '}')
 	return dst
+}
+
+// tryFastBulkInto prepares DocValues and compact raw sources outside the
+// index write lock when all actions are plain index/create operations against
+// one existing, static-mapping index, then commits them under a brief lock.
+// Returns (nil, false, false) to fall back to the general locked loop.
+func (s *Server) tryFastBulkInto(
+	dst []byte, actions []bulkAction, rv string, requireAliasURL bool,
+	urlRouting, urlPipeline string, access *indexAccess,
+) ([]byte, bool, bool) {
+	if len(actions) < 8 || requireAliasURL || urlPipeline != "" && urlPipeline != "_none" || access != nil {
+		return nil, false, false
+	}
+	if s.clusterSnapshot().MultiNode {
+		return nil, false, false
+	}
+	target := actions[0].indexName
+	if target == "" {
+		return nil, false, false
+	}
+	for i := range actions {
+		a := &actions[i]
+		if a.indexName != target || (a.op != "index" && a.op != "create") ||
+			a.sourceErr != nil || a.nonStdSource != nil || a.updateErr != nil ||
+			(a.idGiven && a.id == "") || len(a.meta) > 0 {
+			return nil, false, false
+		}
+	}
+
+	// Snapshot index schema under a brief read lock.
+	var (
+		origUUID     string
+		origMapVer   int64
+		origMappings map[string]any
+		shell        *model.Index
+		knnEnabled   bool
+	)
+	s.mu.RLock()
+	idx, ok := s.Indices[target]
+	if ok {
+		idx.Mu.RLock()
+		defaultPipe, _ := idx.Settings["index.default_pipeline"].(string)
+		finalPipe, _ := idx.Settings["index.final_pipeline"].(string)
+		noPipeline := (defaultPipe == "" || defaultPipe == "_none") &&
+			(finalPipe == "" || finalPipe == "_none")
+		if idx.Closed || writeBlockError(idx) != nil || idx.DataStream != "" ||
+			!noPipeline || (idx.RoutingRequired() && urlRouting == "") {
+			ok = false
+		} else {
+			origUUID = idx.UUID
+			origMapVer = idx.MappingVersion
+			origMappings = jsonv.DeepCopy(idx.Mappings).(map[string]any)
+			shell = model.NewIndex(idx.Name)
+			shell.UUID = idx.UUID
+			shell.Mappings = jsonv.DeepCopy(idx.Mappings).(map[string]any)
+			shell.Settings = jsonv.DeepCopy(idx.Settings).(map[string]any)
+			for k, v := range idx.FieldTypes {
+				shell.FieldTypes[k] = v
+			}
+			shell.DocValues = make(map[string]model.DocFieldValues, len(actions))
+			shell.DocIgnored = make(map[string][]string)
+			knnEnabled = mapping.IndexKnnEnabled(idx)
+		}
+		idx.Mu.RUnlock()
+	}
+	s.mu.RUnlock()
+	if !ok || shell == nil {
+		return nil, false, false
+	}
+
+	// Precompute DocValues completely outside the write lock (runs in parallel
+	// across concurrent bulk clients).
+	type preparedDoc struct {
+		dv         model.DocFieldValues
+		ignored    []string
+		compactRaw []byte
+	}
+	props := mapping.EnsureProperties(shell.Mappings)
+	// Reject percolator / join fields so full validation runs on the normal path.
+	for _, rawDef := range props {
+		if def, isMap := rawDef.(map[string]any); isMap {
+			if ft, _ := def["type"].(string); ft == "percolator" || ft == "join" {
+				return nil, false, false
+			}
+		}
+	}
+	prepared := make([]preparedDoc, len(actions))
+	for i := range actions {
+		src := actions[i].source
+		if src == nil {
+			src = map[string]any{}
+		}
+		if mappingShapeConflict(props, src) != nil ||
+			checkDynamicStrict(shell, props, src) != nil ||
+			mergeMappingForIndex(shell, props, src) != nil {
+			return nil, false, false
+		}
+		tmpID := strconv.Itoa(i)
+		if mapping.ComputeDocValues(shell, tmpID, src) != nil {
+			return nil, false, false
+		}
+		dv := shell.DocValues[tmpID]
+		delete(shell.DocValues, tmpID)
+		ig := shell.DocIgnored[tmpID]
+		delete(shell.DocIgnored, tmpID)
+		var rawCopy []byte
+		if len(actions[i].sourceRaw) > 0 && !knnEnabled && len(ig) == 0 {
+			rawCopy = append([]byte(nil), actions[i].sourceRaw...)
+		}
+		prepared[i] = preparedDoc{dv: dv, ignored: ig, compactRaw: rawCopy}
+	}
+	if !reflect.DeepEqual(shell.Mappings, origMappings) {
+		// Dynamic mapping changed; fall back so mapping merge & version bump run normally.
+		return nil, false, false
+	}
+
+	// Commit precomputed docs under a brief single-index write lock.
+	unlock := s.lockSingleIndexWrite(target)
+	defer unlock()
+	idx, ok = s.Indices[target]
+	if !ok || idx.UUID != origUUID || idx.MappingVersion != origMapVer ||
+		idx.Closed || writeBlockError(idx) != nil || idx.DataStream != "" {
+		return nil, false, false
+	}
+	idx.EnsureDocState()
+	if idx.DocValues == nil {
+		idx.DocValues = make(map[string]model.DocFieldValues, len(actions))
+	}
+	if idx.DocIgnored == nil {
+		idx.DocIgnored = make(map[string][]string)
+	}
+	hasErrors := false
+	refreshEach := rv == "true" || rv == "wait_for"
+	for i := range actions {
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		a := &actions[i]
+		p := &prepared[i]
+		id := a.id
+		if id == "" {
+			id = randomID20(s)
+		}
+		_, exists := idx.Docs[id]
+		if a.op == "create" && exists {
+			hasErrors = true
+			dst = append(dst, ojson.Marshal(bulkErrItem("create", idx.Name, id, versionConflict(idx, id,
+				fmt.Sprintf("[%s]: version conflict, document already exists (current version [%d])", id, idx.CurrentVersion(id)))))...)
+			continue
+		}
+		ver := idx.CurrentVersion(id) + 1
+		idx.DocValues[id] = p.dv
+		if len(p.ignored) > 0 {
+			idx.DocIgnored[id] = p.ignored
+		} else {
+			delete(idx.DocIgnored, id)
+		}
+		if !exists {
+			idx.AppendOrder(id)
+		}
+		if p.compactRaw != nil {
+			idx.SetCompactDoc(id, p.compactRaw)
+		} else {
+			src := a.source
+			if src == nil {
+				src = map[string]any{}
+			}
+			idx.SetDoc(id, src)
+		}
+		s.markWalDoc(idx, id)
+		delete(idx.RawDocs, id)
+		idx.SetVersion(id, ver, true)
+		seq := idx.AllocSeqNo()
+		idx.SeqNos[id] = seq
+		idx.SetPrimaryTerm(id, 1)
+		idx.IndexTotal++
+		if urlRouting != "" {
+			idx.Routing[id] = urlRouting
+		} else {
+			delete(idx.Routing, id)
+		}
+		if !refreshEach {
+			src := a.source
+			if src == nil {
+				src = map[string]any{}
+			}
+			idx.MarkPending(id, src, exists)
+		}
+		result := "created"
+		status := 201
+		if exists {
+			result = "updated"
+			status = 200
+		}
+		dst = appendBulkOKItem(dst, a.op, idx.Name, id, ver, seq, 1, result, status, rv == "true", 1, 1)
+	}
+	if refreshEach {
+		idx.Refresh()
+	}
+	return dst, hasErrors, true
 }
 
 func (s *Server) runBulkActionInto(dst []byte, a bulkAction, rv string, requireAliasURL bool, urlRouting, urlPipeline, urlSource string, access *indexAccess) ([]byte, bool) {
