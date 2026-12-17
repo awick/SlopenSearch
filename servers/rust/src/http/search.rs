@@ -1626,6 +1626,20 @@ pub fn run_search(
                     eval_aggs_root(aggs, &docs, idx, typed)
                 }
             }?;
+            let max_b = crate::http::cluster::cluster_max_buckets(store);
+            if max_b > 0 {
+                let got = crate::http::cluster::count_agg_buckets(&out);
+                if got > max_b {
+                    return Err(ApiError::new(
+                        "too_many_buckets_exception",
+                        &format!(
+                            "Trying to create too many buckets. Must be less than or equal to: [{}] but was [{}]. This limit can be set by changing the [search.max_buckets] cluster level setting.",
+                            max_b, got
+                        ),
+                        503,
+                    ));
+                }
+            }
             resp.insert("aggregations".to_string(), out);
         }
         if let Some(suggest) = bodym.get("suggest").and_then(|s| s.as_object()).filter(|s| !s.is_empty()) {

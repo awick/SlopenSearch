@@ -80,7 +80,7 @@ pub fn route_server_endpoints(store: &mut Store, req: &Req, segs: &[String]) -> 
                 }
                 "pending_tasks" => Some(crate::http::cluster::handle_pending_tasks(store, req)),
                 "voting_config_exclusions" => {
-                    Some(json_response(200, Value::Object(serde_json::Map::new())))
+                    Some(crate::http::cluster::handle_voting_config_exclusions(store, req))
                 }
                 "reroute" => Some(crate::http::allocation_api::handle_reroute(store, req)),
                 _ => Some(no_handler(&req.method, &req.path)),

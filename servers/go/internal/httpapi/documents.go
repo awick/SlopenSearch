@@ -31,6 +31,9 @@ func (s *Server) resolveOrCreateWriteTarget(name string) (*model.Index, *apierr.
 	if err.Type != "index_not_found_exception" {
 		return nil, err
 	}
+	if !s.autoCreateAllowed(name) {
+		return nil, err
+	}
 	if verr := validateIndexName(name); verr != nil {
 		return nil, verr
 	}

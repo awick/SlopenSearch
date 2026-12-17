@@ -1788,6 +1788,16 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 				writeError(w, err)
 				return
 			}
+			if maxB := s.clusterMaxBuckets(); maxB > 0 {
+				if got := countAggBuckets(out); got > maxB {
+					writeError(w, &apierr.Error{
+						Type:   "too_many_buckets_exception",
+						Status: 503,
+						Reason: fmt.Sprintf("Trying to create too many buckets. Must be less than or equal to: [%d] but was [%d]. This limit can be set by changing the [search.max_buckets] cluster level setting.", maxB, got),
+					})
+					return
+				}
+			}
 			resp["aggregations"] = out
 		}
 		if suggestSpec, ok := body["suggest"].(map[string]any); ok {

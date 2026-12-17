@@ -998,12 +998,34 @@ const CLUSTER_SETTING_EXACT: &[&str] = &[
     "cluster.routing.allocation.enable",
 ];
 
+const KNOWN_CLUSTER_SUB_PREFIXES: &[&str] = &[
+    "cluster.routing.",
+    "cluster.blocks.",
+    "cluster.indices.",
+    "cluster.remote.",
+    "cluster.metadata.",
+    "cluster.decommission.",
+    "cluster.persistent.",
+    "cluster.search.",
+    "cluster.fault_detection.",
+    "cluster.election.",
+    "cluster.follower_lag.",
+    "cluster.no_cluster_manager_block",
+    "cluster.no_master_block",
+    "cluster.auto_shrink_voting_configuration",
+];
+
 fn is_known_cluster_setting(key: &str) -> bool {
     if CLUSTER_SETTING_EXACT.contains(&key) {
         return true;
     }
     if key.starts_with("index.") {
         return false;
+    }
+    if key.starts_with("cluster.") {
+        return KNOWN_CLUSTER_SUB_PREFIXES
+            .iter()
+            .any(|p| key.starts_with(p));
     }
     CLUSTER_SETTING_PREFIXES.iter().any(|p| key.starts_with(p))
 }
@@ -1469,6 +1491,156 @@ pub fn handle_allocation_explain(store: &mut Store, req: &Req) -> Response {
 }
 
 // --------------------------------------------------------------------- misc
+
+pub(crate) fn cluster_setting_str(store: &Store, key: &str) -> String {
+    for src in [&store.cluster_transient, &*store.cluster_persistent] {
+        if let Some(v) = src.get(key) {
+            if !v.is_null() {
+                let s = settings_value_string(v);
+                if !s.is_empty() {
+                    return s;
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+pub(crate) fn cluster_max_buckets(store: &Store) -> usize {
+    let v = cluster_setting_str(store, "search.max_buckets");
+    v.parse::<usize>().unwrap_or(0)
+}
+
+pub(crate) fn count_agg_buckets(v: &Value) -> usize {
+    match v {
+        Value::Object(m) => {
+            let mut n = 0usize;
+            for (k, val) in m {
+                if k == "buckets" {
+                    match val {
+                        Value::Array(arr) => {
+                            n += arr.len();
+                            for item in arr {
+                                n += count_agg_buckets(item);
+                            }
+                        }
+                        Value::Object(bm) => {
+                            n += bm.len();
+                            for item in bm.values() {
+                                n += count_agg_buckets(item);
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    n += count_agg_buckets(val);
+                }
+            }
+            n
+        }
+        Value::Array(arr) => arr.iter().map(count_agg_buckets).sum(),
+        _ => 0,
+    }
+}
+
+pub(crate) fn auto_create_allowed(store: &Store, _name: &str) -> bool {
+    let v = cluster_setting_str(store, "action.auto_create_index");
+    let v = v.trim();
+    if v.is_empty() || v.eq_ignore_ascii_case("true") {
+        return true;
+    }
+    if v.eq_ignore_ascii_case("false") {
+        return false;
+    }
+    true
+}
+
+pub fn handle_voting_config_exclusions(_store: &mut Store, req: &Req) -> Response {
+    match req.method.as_str() {
+        "POST" => {
+            let node_name = req.param("node_name").unwrap_or("").trim();
+            let node_names = req.param("node_names").unwrap_or("").trim();
+            let node_ids = req.param("node_ids").unwrap_or("").trim();
+            let set_count = (!node_name.is_empty() as usize)
+                + (!node_names.is_empty() as usize)
+                + (!node_ids.is_empty() as usize);
+            if set_count != 1 {
+                return err_response(ApiError::new(
+                    "illegal_argument_exception",
+                    "Please set node identifiers correctly. One and only one of [node_name], [node_names] and [node_ids] has to be set",
+                    400,
+                ));
+            }
+            let mut names = Vec::new();
+            let mut ids = Vec::new();
+            if !node_name.is_empty() {
+                names.push(node_name.to_string());
+            } else if !node_names.is_empty() {
+                for p in node_names.split(',') {
+                    let p = p.trim();
+                    if !p.is_empty() {
+                        names.push(p.to_string());
+                    }
+                }
+            } else if !node_ids.is_empty() {
+                for p in node_ids.split(',') {
+                    let p = p.trim();
+                    if !p.is_empty() {
+                        ids.push(p.to_string());
+                    }
+                }
+            }
+            if let Some(cm) = crate::cluster::global() {
+                cm.add_voting_exclusions(&names, &ids);
+            }
+            axum::response::Response::builder()
+                .status(200)
+                .body(axum::body::Body::empty())
+                .unwrap()
+        }
+        "DELETE" => {
+            const KNOWN: &[&str] = &[
+                "wait_for_removal",
+                "master_timeout",
+                "cluster_manager_timeout",
+                "pretty",
+                "human",
+                "error_trace",
+                "filter_path",
+            ];
+            for (k, _) in &req.query {
+                if !KNOWN.contains(&k.as_str()) {
+                    return err_response(ApiError::new(
+                        "illegal_argument_exception",
+                        &format!(
+                            "request [/_cluster/voting_config_exclusions] contains unrecognized parameter: [{}]",
+                            k
+                        ),
+                        400,
+                    ));
+                }
+            }
+            let wait_for_removal = !req
+                .param("wait_for_removal")
+                .map(|v| v.trim().eq_ignore_ascii_case("false"))
+                .unwrap_or(false);
+            if let Some(cm) = crate::cluster::global() {
+                if !cm.clear_voting_exclusions(wait_for_removal) {
+                    return err_response(ApiError::new(
+                        "timeout_exception",
+                        "timed out waiting for removal of nodes; if nodes should not be removed, set waitForRemoval to false.",
+                        504,
+                    ));
+                }
+            }
+            axum::response::Response::builder()
+                .status(200)
+                .body(axum::body::Body::empty())
+                .unwrap()
+        }
+        _ => method_not_allowed(req, &["POST", "DELETE"]),
+    }
+}
 
 pub fn handle_pending_tasks(_store: &mut Store, req: &Req) -> Response {
     if req.method != "GET" && req.method != "HEAD" {

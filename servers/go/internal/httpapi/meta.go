@@ -320,7 +320,7 @@ func (s *Server) routeServerEndpoints(w http.ResponseWriter, r *http.Request, se
 		case "pending_tasks":
 			s.handlePendingTasks(w, r)
 		case "voting_config_exclusions":
-			writeJSON(w, 200, map[string]any{})
+			s.handleVotingConfigExclusions(w, r)
 		case "reroute":
 			s.handleReroute(w, r)
 		default:

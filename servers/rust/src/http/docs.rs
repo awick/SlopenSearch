@@ -420,7 +420,11 @@ pub fn handle_index_doc(store: &mut Store, req: &Req, name: &str, id: &str, op_t
     let mut target = match resolve_write_target(store, name) {
         Ok(t) => t.name.clone(),
         Err(e) => {
-            if e.typ == "index_not_found_exception" && !name.contains('*') && !name.contains(',') {
+            if e.typ == "index_not_found_exception"
+                && !name.contains('*')
+                && !name.contains(',')
+                && crate::http::cluster::auto_create_allowed(store, name)
+            {
                 if crate::http::admin::create_index_internal(store, name, &Map::new(), false).is_err() {
                     return err_response(e);
                 }
@@ -1530,7 +1534,11 @@ pub fn handle_update_doc(store: &mut Store, req: &Req, name: &str, id: &str) -> 
     let target = match resolve_write_target(store, name) {
         Ok(t) => t.name.clone(),
         Err(e) => {
-            if e.typ == "index_not_found_exception" && !name.contains('*') && !name.contains(',') {
+            if e.typ == "index_not_found_exception"
+                && !name.contains('*')
+                && !name.contains(',')
+                && crate::http::cluster::auto_create_allowed(store, name)
+            {
                 if crate::http::admin::create_index_internal(store, name, &Map::new(), false).is_err() {
                     return err_response(e);
                 }

@@ -734,11 +734,27 @@ var clusterSettingExact = map[string]bool{
 	"cluster.max_shards_per_node": true, "cluster.routing.allocation.enable": true,
 }
 
+var knownClusterSubPrefixes = []string{
+	"cluster.routing.", "cluster.blocks.", "cluster.indices.", "cluster.remote.",
+	"cluster.metadata.", "cluster.decommission.", "cluster.persistent.",
+	"cluster.search.", "cluster.fault_detection.", "cluster.election.",
+	"cluster.follower_lag.", "cluster.no_cluster_manager_block", "cluster.no_master_block",
+	"cluster.auto_shrink_voting_configuration",
+}
+
 func isKnownClusterSetting(key string) bool {
 	if clusterSettingExact[key] {
 		return true
 	}
 	if strings.HasPrefix(key, "index.") {
+		return false
+	}
+	if strings.HasPrefix(key, "cluster.") {
+		for _, p := range knownClusterSubPrefixes {
+			if strings.HasPrefix(key, p) {
+				return true
+			}
+		}
 		return false
 	}
 	for _, p := range clusterSettingPrefixes {
@@ -1126,6 +1142,140 @@ func sortedIndexNames(s *Server) []string {
 }
 
 // --------------------------------------------------------------------- misc
+
+func (s *Server) clusterSettingStr(key string) string {
+	for _, src := range []map[string]any{s.ClusterTransient, s.ClusterPersistent} {
+		if v, ok := src[key]; ok && v != nil {
+			if str := settingsString(v); str != "" {
+				return str
+			}
+		}
+	}
+	return ""
+}
+
+func countAggBuckets(v any) int {
+	switch t := v.(type) {
+	case map[string]any:
+		n := 0
+		for k, val := range t {
+			if k == "buckets" {
+				switch b := val.(type) {
+				case []any:
+					n += len(b)
+					for _, item := range b {
+						n += countAggBuckets(item)
+					}
+				case map[string]any:
+					n += len(b)
+					for _, item := range b {
+						n += countAggBuckets(item)
+					}
+				}
+			} else {
+				n += countAggBuckets(val)
+			}
+		}
+		return n
+	case []any:
+		n := 0
+		for _, item := range t {
+			n += countAggBuckets(item)
+		}
+		return n
+	}
+	return 0
+}
+
+func (s *Server) clusterMaxBuckets() int {
+	if v := s.clusterSettingStr("search.max_buckets"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 0
+}
+
+func (s *Server) autoCreateAllowed(name string) bool {
+	v := strings.TrimSpace(s.clusterSettingStr("action.auto_create_index"))
+	if v == "" || strings.EqualFold(v, "true") {
+		return true
+	}
+	if strings.EqualFold(v, "false") {
+		return false
+	}
+	return true
+}
+
+func (s *Server) handleVotingConfigExclusions(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodPost:
+		q := r.URL.Query()
+		nodeName := strings.TrimSpace(q.Get("node_name"))
+		nodeNames := strings.TrimSpace(q.Get("node_names"))
+		nodeIDs := strings.TrimSpace(q.Get("node_ids"))
+		setCount := 0
+		if nodeName != "" {
+			setCount++
+		}
+		if nodeNames != "" {
+			setCount++
+		}
+		if nodeIDs != "" {
+			setCount++
+		}
+		if setCount != 1 {
+			writeError(w, &apierr.Error{
+				Type:   "illegal_argument_exception",
+				Reason: "Please set node identifiers correctly. One and only one of [node_name], [node_names] and [node_ids] has to be set",
+				Status: 400,
+			})
+			return
+		}
+		var names, ids []string
+		if nodeName != "" {
+			names = []string{nodeName}
+		} else if nodeNames != "" {
+			for _, p := range strings.Split(nodeNames, ",") {
+				if p = strings.TrimSpace(p); p != "" {
+					names = append(names, p)
+				}
+			}
+		} else if nodeIDs != "" {
+			for _, p := range strings.Split(nodeIDs, ",") {
+				if p = strings.TrimSpace(p); p != "" {
+					ids = append(ids, p)
+				}
+			}
+		}
+		s.cluster.AddVotingExclusions(names, ids)
+		w.WriteHeader(200)
+	case http.MethodDelete:
+		known := map[string]bool{
+			"wait_for_removal": true, "master_timeout": true, "cluster_manager_timeout": true,
+			"pretty": true, "human": true, "error_trace": true, "filter_path": true,
+		}
+		if err := validateKnownParams(r, known, "/_cluster/voting_config_exclusions"); err != nil {
+			writeError(w, err)
+			return
+		}
+		waitForRemoval := true
+		if v := strings.TrimSpace(r.URL.Query().Get("wait_for_removal")); strings.EqualFold(v, "false") {
+			waitForRemoval = false
+		}
+		if !s.cluster.ClearVotingExclusions(waitForRemoval) {
+			writeError(w, &apierr.Error{
+				Type:   "timeout_exception",
+				Reason: "timed out waiting for removal of nodes; if nodes should not be removed, set waitForRemoval to false.",
+				Status: 504,
+			})
+			return
+		}
+		w.WriteHeader(200)
+	default:
+		methodNotAllowed(w, r, "POST,DELETE")
+	}
+}
 
 func (s *Server) handlePendingTasks(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {

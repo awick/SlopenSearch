@@ -721,12 +721,117 @@ func (m *Manager) quorumNeededLocked() int {
 	return n/2 + 1
 }
 
+func (m *Manager) isLocalExcludedLocked() bool {
+	for _, e := range m.votingExclusions {
+		if e.NodeID == m.local.ID {
+			return true
+		}
+	}
+	return false
+}
+
+// AddVotingExclusions adds the named/ID'd cluster_manager nodes (or absent
+// placeholders) to the voting config exclusions list, recomputes the voting
+// configuration, and forces a leadership step-down if the current manager was
+// excluded.
+func (m *Manager) AddVotingExclusions(names, ids []string) {
+	m.mu.Lock()
+	existing := map[string]bool{}
+	for _, e := range m.votingExclusions {
+		existing[e.NodeID+"|"+e.NodeName] = true
+	}
+	addExcl := func(e VotingExclusion) {
+		k := e.NodeID + "|" + e.NodeName
+		if !existing[k] {
+			existing[k] = true
+			m.votingExclusions = append(m.votingExclusions, e)
+		}
+	}
+	for _, name := range names {
+		var found *NodeInfo
+		for _, p := range m.peers {
+			if p.Name == name {
+				cp := p
+				found = &cp
+				break
+			}
+		}
+		if found != nil {
+			if !found.HasRole("cluster_manager") {
+				continue // data-only node is a no-op
+			}
+			addExcl(VotingExclusion{NodeID: found.ID, NodeName: found.Name})
+		} else {
+			addExcl(VotingExclusion{NodeID: "_absent_", NodeName: name})
+		}
+	}
+	for _, id := range ids {
+		var found *NodeInfo
+		for _, p := range m.peers {
+			if p.ID == id {
+				cp := p
+				found = &cp
+				break
+			}
+		}
+		if found != nil {
+			if !found.HasRole("cluster_manager") {
+				continue
+			}
+			addExcl(VotingExclusion{NodeID: found.ID, NodeName: found.Name})
+		} else {
+			addExcl(VotingExclusion{NodeID: id, NodeName: "_absent_"})
+		}
+	}
+	m.recomputeVotingConfigLocked()
+	// Check if current manager is now excluded.
+	mgrExcluded := false
+	for _, e := range m.votingExclusions {
+		if e.NodeID != "" && e.NodeID == m.managerID {
+			mgrExcluded = true
+			break
+		}
+	}
+	if mgrExcluded {
+		m.term++
+		if len(m.committedConfig) > 0 {
+			m.managerID = m.committedConfig[0]
+			m.hasQuorum = true
+			m.lastLeaderPing = time.Now()
+		} else {
+			m.managerID = ""
+		}
+	}
+	_ = m.saveMetaLocked()
+	m.mu.Unlock()
+}
+
+// ClearVotingExclusions clears voting exclusions. If waitForRemoval is true
+// and any excluded node is still live in the cluster, returns false (timeout).
+func (m *Manager) ClearVotingExclusions(waitForRemoval bool) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if waitForRemoval {
+		for _, e := range m.votingExclusions {
+			if e.NodeID != "" && e.NodeID != "_absent_" {
+				if _, alive := m.peers[e.NodeID]; alive {
+					return false
+				}
+			}
+		}
+	}
+	m.votingExclusions = nil
+	m.recomputeVotingConfigLocked()
+	_ = m.saveMetaLocked()
+	return true
+}
+
 func (m *Manager) step() {
 	m.discoverPeers()
 
 	m.mu.Lock()
 	isManager := m.managerID == m.local.ID
-	isEligible := m.local.HasRole("cluster_manager")
+	isEligible := m.local.HasRole("cluster_manager") && !m.isLocalExcludedLocked()
 	timedOut := time.Since(m.lastLeaderPing) > m.electionTimeout
 	m.mu.Unlock()
 

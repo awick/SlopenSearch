@@ -25,6 +25,10 @@ pub mod allocation;
 
 static CLUSTER: OnceLock<Arc<ClusterManager>> = OnceLock::new();
 
+pub fn global() -> Option<Arc<ClusterManager>> {
+    CLUSTER.get().cloned()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NodeInfo {
     pub id: String,
@@ -582,13 +586,110 @@ impl ClusterManager {
         if n < 1 { 1 } else { n / 2 + 1 }
     }
 
+    pub fn add_voting_exclusions(&self, names: &[String], ids: &[String]) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut existing: HashSet<String> = g
+            .voting_exclusions
+            .iter()
+            .map(|e| format!("{}|{}", e.node_id, e.node_name))
+            .collect();
+        let mut add_excl = |e: VotingExclusion, list: &mut Vec<VotingExclusion>| {
+            let k = format!("{}|{}", e.node_id, e.node_name);
+            if existing.insert(k) {
+                list.push(e);
+            }
+        };
+        let peers_snapshot: Vec<NodeInfo> = g.peers.values().cloned().collect();
+        let mut new_list = g.voting_exclusions.clone();
+        for name in names {
+            if let Some(p) = peers_snapshot.iter().find(|p| p.name == *name) {
+                if !p.has_role("cluster_manager") {
+                    continue;
+                }
+                add_excl(
+                    VotingExclusion {
+                        node_id: p.id.clone(),
+                        node_name: p.name.clone(),
+                    },
+                    &mut new_list,
+                );
+            } else {
+                add_excl(
+                    VotingExclusion {
+                        node_id: "_absent_".to_string(),
+                        node_name: name.clone(),
+                    },
+                    &mut new_list,
+                );
+            }
+        }
+        for id in ids {
+            if let Some(p) = peers_snapshot.iter().find(|p| p.id == *id) {
+                if !p.has_role("cluster_manager") {
+                    continue;
+                }
+                add_excl(
+                    VotingExclusion {
+                        node_id: p.id.clone(),
+                        node_name: p.name.clone(),
+                    },
+                    &mut new_list,
+                );
+            } else {
+                add_excl(
+                    VotingExclusion {
+                        node_id: id.clone(),
+                        node_name: "_absent_".to_string(),
+                    },
+                    &mut new_list,
+                );
+            }
+        }
+        g.voting_exclusions = new_list;
+        recompute_voting_config_locked(&mut g);
+        let mgr_excluded = g
+            .voting_exclusions
+            .iter()
+            .any(|e| !e.node_id.is_empty() && e.node_id == g.manager_id);
+        if mgr_excluded {
+            g.term += 1;
+            if let Some(first) = g.committed_config.first().cloned() {
+                g.manager_id = first;
+                g.has_quorum = true;
+                g.last_leader_ping = Instant::now();
+            } else {
+                g.manager_id.clear();
+            }
+        }
+        self.save_meta_locked(&g);
+    }
+
+    pub fn clear_voting_exclusions(&self, wait_for_removal: bool) -> bool {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if wait_for_removal {
+            for e in &g.voting_exclusions {
+                if !e.node_id.is_empty()
+                    && e.node_id != "_absent_"
+                    && g.peers.contains_key(&e.node_id)
+                {
+                    return false;
+                }
+            }
+        }
+        g.voting_exclusions.clear();
+        recompute_voting_config_locked(&mut g);
+        self.save_meta_locked(&g);
+        true
+    }
+
     fn step(&self) {
         self.discover_peers();
         let (is_manager, is_eligible, timed_out) = {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let local_excluded = g.voting_exclusions.iter().any(|e| e.node_id == g.local.id);
             (
                 g.manager_id == g.local.id,
-                g.local.has_role("cluster_manager"),
+                g.local.has_role("cluster_manager") && !local_excluded,
                 g.last_leader_ping.elapsed() > g.election_timeout,
             )
         };
