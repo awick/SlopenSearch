@@ -1135,6 +1135,23 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 					}
 				}
 			}
+			if simpleMatchAll && allLive && sf == nil && shardScore == nil && !hasMinScore &&
+				!collectTotal && topScores == nil && topSort == nil {
+				s := baseMatchAllScore
+				if hasIdxBoost {
+					s *= idxBoost
+				}
+				order := idx.Order
+				if cap(matched) < len(matched)+len(order) {
+					grown := make([]search.MultiHit, len(matched), len(matched)+len(order))
+					copy(grown, matched)
+					matched = grown
+				}
+				for pos, id := range order {
+					matched = append(matched, search.MultiHit{Idx: idx, Id: id, Score: s, DocOrdinal: pos + 1})
+				}
+				continue
+			}
 			var evalTop func(*search.QueryCtx) (bool, float64, *apierr.Error)
 			if !simpleMatchAll {
 				var prepErr *apierr.Error
@@ -1455,10 +1472,20 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 			return
 		}
 		updateBestScore(matched)
-		if !sortedByField && !matchAllPage && topScores == nil {
-			sort.SliceStable(matched, func(i, j int) bool {
-				return matched[i].Score > matched[j].Score
-			})
+		if !sortedByField && !matchAllPage && !directTotal && topScores == nil {
+			// Skip O(N log N) stable sort when all matched hits already have identical scores.
+			alreadyOrdered := true
+			for i := 1; i < len(matched); i++ {
+				if matched[i].Score > matched[i-1].Score {
+					alreadyOrdered = false
+					break
+				}
+			}
+			if !alreadyOrdered {
+				sort.SliceStable(matched, func(i, j int) bool {
+					return matched[i].Score > matched[j].Score
+				})
+			}
 		}
 		if sortedByField {
 			limit := -1
@@ -2066,11 +2093,6 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 	}
 	orderSearchHits(resp)
 	if scrollParam != "" {
-		for i := end; i < len(matched); i++ {
-			if matched[i].Doc == nil {
-				matched[i].Doc, _ = matched[i].Idx.DocSource(matched[i].Id)
-			}
-		}
 		indexNames := make([]string, 0, len(indices))
 		for _, idx := range indices {
 			indexNames = append(indexNames, idx.Name)
@@ -2087,6 +2109,38 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 				src = scrollSource{includes: inc, excludes: exc, omit: !enabled || omitSource}
 			}
 			ctx.source[idx] = src
+		}
+		// Snapshot immutable CompactDocs bytes when no _source filtering is needed
+		// so subsequent scroll pages stream directly without reflection or unmarshaling.
+		canRawScroll := true
+		for _, src := range ctx.source {
+			if src.omit || len(src.includes) > 0 || len(src.excludes) > 0 {
+				canRawScroll = false
+				break
+			}
+		}
+		if canRawScroll && len(matched) > end {
+			raws := make([][]byte, len(matched))
+			allHaveRaw := true
+			for i := end; i < len(matched); i++ {
+				h := matched[i]
+				if raw := h.Idx.CompactDocs[h.Id]; len(raw) > 0 {
+					raws[i] = raw
+				} else {
+					allHaveRaw = false
+					break
+				}
+			}
+			if allHaveRaw {
+				ctx.rawSources = raws
+			}
+		}
+		if ctx.rawSources == nil {
+			for i := end; i < len(matched); i++ {
+				if matched[i].Doc == nil {
+					matched[i].Doc, _ = matched[i].Idx.DocSource(matched[i].Id)
+				}
+			}
 		}
 		if sortedByField {
 			ctx.sortWidth = len(searchSortSpecs)

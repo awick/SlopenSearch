@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -14,6 +15,7 @@ import (
 
 type scrollContext struct {
 	hits       []search.MultiHit
+	rawSources [][]byte // optional immutable raw JSON per hit (same len as hits)
 	pos        int
 	size       int
 	total      int
@@ -202,10 +204,69 @@ func (s *Server) handleScroll(w http.ResponseWriter, r *http.Request, rest []str
 		end = len(ctx.hits)
 	}
 	page := ctx.hits[start:end]
+	var rawPage [][]byte
+	if len(ctx.rawSources) >= end {
+		rawPage = ctx.rawSources[start:end]
+	}
 	ctx.pos = end
 	restInt := ctx.restInt || r.URL.Query().Get("rest_total_hits_as_int") == "true"
 	total := ctx.total
 	s.scrollMu.Unlock()
+
+	// Fast zero-reflection JSON streaming path for scroll pages when raw
+	// immutable CompactDocs bytes are available and no pretty/filter_path
+	// post-processing is requested.
+	if rawPage != nil && ctx.sortWidth == 0 && !paramBool(r, "pretty") &&
+		r.URL.Query().Get("filter_path") == "" && r.URL.Query().Get("format") == "" {
+		shardsJSON, _ := json.Marshal(ctx.shards)
+		maxScoreJSON, _ := json.Marshal(ctx.maxScore)
+		buf := make([]byte, 0, len(page)*320+256)
+		buf = append(buf, `{"_scroll_id":`...)
+		buf = strconv.AppendQuote(buf, sid)
+		buf = append(buf, `,"took":1,"timed_out":false,"_shards":`...)
+		buf = append(buf, shardsJSON...)
+		buf = append(buf, `,"hits":{"total":`...)
+		if restInt {
+			buf = strconv.AppendInt(buf, int64(total), 10)
+		} else {
+			buf = append(buf, `{"value":`...)
+			buf = strconv.AppendInt(buf, int64(total), 10)
+			buf = append(buf, `,"relation":"eq"}`...)
+		}
+		buf = append(buf, `,"max_score":`...)
+		buf = append(buf, maxScoreJSON...)
+		buf = append(buf, `,"hits":[`...)
+		for i, h := range page {
+			if i > 0 {
+				buf = append(buf, ',')
+			}
+			buf = append(buf, `{"_index":`...)
+			buf = strconv.AppendQuote(buf, h.Idx.Name)
+			buf = append(buf, `,"_id":`...)
+			buf = strconv.AppendQuote(buf, h.Id)
+			buf = append(buf, `,"_score":`...)
+			if ctx.omitScores {
+				buf = append(buf, "null"...)
+			} else if h.Score == 1.0 {
+				buf = append(buf, "1.0"...)
+			} else if h.Score == 0.0 {
+				buf = append(buf, "0.0"...)
+			} else {
+				scoreJSON, _ := json.Marshal(search.ScoreJSON(h.Score))
+				buf = append(buf, scoreJSON...)
+			}
+			if raw := rawPage[i]; len(raw) > 0 {
+				buf = append(buf, `,"_source":`...)
+				buf = append(buf, raw...)
+			}
+			buf = append(buf, '}')
+		}
+		buf = append(buf, "]}}"...)
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(200)
+		_, _ = w.Write(buf)
+		return
+	}
 
 	hits := make([]any, 0, len(page))
 	for i, h := range page {
@@ -215,7 +276,15 @@ func (s *Server) handleScroll(w http.ResponseWriter, r *http.Request, rest []str
 		}
 		hit := map[string]any{"_index": h.Idx.Name, "_id": h.Id, "_score": score}
 		if src := ctx.source[h.Idx]; !src.omit {
-			hit["_source"] = search.FilterSource(h.Doc, src.includes, src.excludes)
+			if rawPage != nil && len(rawPage[i]) > 0 {
+				hit["_source"] = json.RawMessage(rawPage[i])
+			} else {
+				doc := h.Doc
+				if doc == nil {
+					doc, _ = h.Idx.DocSource(h.Id)
+				}
+				hit["_source"] = search.FilterSource(doc, src.includes, src.excludes)
+			}
 		}
 		if ctx.sortWidth > 0 {
 			pos := (start + i - ctx.sortStart) * ctx.sortWidth
