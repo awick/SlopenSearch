@@ -77,8 +77,148 @@ enum N {
     Static { class: String, name: String, args: Vec<N>, casts: Vec<String>, pos: usize, arg_pos: Option<usize> },
     /// A one-argument `Math` function (`lib::math_fn1`) and the parameter conversion.
     Math1(fn(f64) -> f64, Box<N>, Option<String>),
-    Native { f: NativeFn, args: Vec<N>, casts: Vec<String>, pos: usize },
+    Native { name: String, f: NativeFn, args: Vec<N>, casts: Vec<String>, pos: usize },
     Assign(usize, String, Box<N>, usize),
+}
+
+/// Zero-allocation numeric expression tier for pure numeric / geo-decay score scripts.
+enum F64Expr {
+    Const(f64),
+    Score,
+    DocNum(usize),
+    DocGeo(usize, bool),
+    Add(Box<F64Expr>, Box<F64Expr>),
+    Sub(Box<F64Expr>, Box<F64Expr>),
+    Mul(Box<F64Expr>, Box<F64Expr>),
+    Div(Box<F64Expr>, Box<F64Expr>),
+    Neg(Box<F64Expr>),
+    Abs(Box<F64Expr>),
+    AbsInt32(Box<F64Expr>),
+    AbsInt64(Box<F64Expr>),
+    CastInt32(Box<F64Expr>),
+    CastInt64(Box<F64Expr>),
+    CastF32(Box<F64Expr>),
+    Math1(fn(f64) -> f64, Box<F64Expr>),
+    DecayGeo { col: usize, lat: f64, lon: f64, offset: f64, scaling: f64, curve: u8 },
+}
+
+impl F64Expr {
+    #[inline]
+    fn eval(&self, cols: &dyn Cols, score: f64) -> Option<f64> {
+        Some(match self {
+            F64Expr::Const(v) => *v,
+            F64Expr::Score => score,
+            F64Expr::DocNum(col) => match cols.vals(*col).first().copied()? {
+                CV::L(v) => v as f64,
+                CV::D(v) => v,
+                _ => return None,
+            },
+            F64Expr::DocGeo(col, is_lat) => match cols.vals(*col).first().copied()? {
+                CV::G(lat, lon) => if *is_lat { lat } else { lon },
+                _ => return None,
+            },
+            F64Expr::Add(l, r) => l.eval(cols, score)? + r.eval(cols, score)?,
+            F64Expr::Sub(l, r) => l.eval(cols, score)? - r.eval(cols, score)?,
+            F64Expr::Mul(l, r) => l.eval(cols, score)? * r.eval(cols, score)?,
+            F64Expr::Div(l, r) => l.eval(cols, score)? / r.eval(cols, score)?,
+            F64Expr::Neg(x) => -x.eval(cols, score)?,
+            F64Expr::Abs(x) => x.eval(cols, score)?.abs(),
+            F64Expr::AbsInt32(x) => (x.eval(cols, score)? as i64 as i32).wrapping_abs() as f64,
+            F64Expr::AbsInt64(x) => (x.eval(cols, score)? as i64).wrapping_abs() as f64,
+            F64Expr::CastInt32(x) => (x.eval(cols, score)? as i64 as i32) as f64,
+            F64Expr::CastInt64(x) => (x.eval(cols, score)? as i64) as f64,
+            F64Expr::CastF32(x) => (x.eval(cols, score)? as f32) as f64,
+            F64Expr::Math1(g, x) => g(x.eval(cols, score)?),
+            F64Expr::DecayGeo { col, lat, lon, offset, scaling, curve } => match cols.vals(*col).first().copied()? {
+                CV::G(dlat, dlon) => crate::painless::decay::eval_geo_decay(*lat, *lon, *offset, *scaling, *curve, dlat, dlon),
+                _ => return None,
+            },
+        })
+    }
+}
+
+fn is_zero_index(n: &N) -> bool {
+    match n {
+        N::Const(PV::Int(0) | PV::Long(0)) => true,
+        N::Cast(t, inner, _) if matches!(t.as_str(), "int" | "long") => is_zero_index(inner),
+        _ => false,
+    }
+}
+
+fn lower_f64(n: &N) -> Option<(F64Expr, bool)> {
+    match n {
+        N::Const(v) if is_number(v) => Some((F64Expr::Const(f64_of(v)), matches!(v, PV::Double(_) | PV::Float(_)))),
+        N::Score => Some((F64Expr::Score, true)),
+        N::DocFirst(col) => Some((F64Expr::DocNum(*col), false)),
+        N::DocGet(col, idx) if is_zero_index(idx) => Some((F64Expr::DocNum(*col), false)),
+        N::DocIndex(col, idx) if is_zero_index(idx) => Some((F64Expr::DocNum(*col), false)),
+        N::DocGeo(col, is_lat) => Some((F64Expr::DocGeo(*col, *is_lat), true)),
+        N::Unary(op, inner, _) if op == "-" => {
+            let (e, flt) = lower_f64(inner)?;
+            Some((F64Expr::Neg(Box::new(e)), flt))
+        }
+        N::Unary(op, inner, _) if op == "+" => lower_f64(inner),
+        N::Cast(typ, inner, _) => {
+            let (e, _) = lower_f64(inner)?;
+            match typ.as_str() {
+                "double" => Some((e, true)),
+                "float" => Some((F64Expr::CastF32(Box::new(e)), true)),
+                "int" => Some((F64Expr::CastInt32(Box::new(e)), false)),
+                "long" => Some((F64Expr::CastInt64(Box::new(e)), false)),
+                _ => None,
+            }
+        }
+        N::Math1(g, inner, _) => {
+            let (e, _) = lower_f64(inner)?;
+            Some((F64Expr::Math1(*g, Box::new(e)), true))
+        }
+        N::Static { class, name, args, casts, .. }
+            if matches!(class.as_str(), "Math" | "StrictMath") && name == "abs" && args.len() == 1 =>
+        {
+            let (e, flt) = lower_f64(&args[0])?;
+            match casts.first().map(|s| s.as_str()) {
+                Some("int") => Some((F64Expr::AbsInt32(Box::new(e)), false)),
+                Some("long") => Some((F64Expr::AbsInt64(Box::new(e)), false)),
+                Some("float") => Some((F64Expr::Abs(Box::new(F64Expr::CastF32(Box::new(e)))), true)),
+                _ => Some((F64Expr::Abs(Box::new(e)), flt)),
+            }
+        }
+        N::Binary(op, l, r, tl, tr, _) => {
+            let (le, lflt) = lower_f64(l)?;
+            let (re, rflt) = lower_f64(r)?;
+            let flt = lflt || rflt || matches!(tl.as_str(), "double" | "float") || matches!(tr.as_str(), "double" | "float");
+            match op.as_str() {
+                "+" => Some((F64Expr::Add(Box::new(le), Box::new(re)), flt)),
+                "-" => Some((F64Expr::Sub(Box::new(le), Box::new(re)), flt)),
+                "*" => Some((F64Expr::Mul(Box::new(le), Box::new(re)), flt)),
+                "/" if flt => Some((F64Expr::Div(Box::new(le), Box::new(re)), true)),
+                _ => None,
+            }
+        }
+        N::Native { name, args, .. } if args.len() == 5 => {
+            let curve = match name.as_str() {
+                "decayGeoGauss" => "Gauss",
+                "decayGeoExp" => "Exp",
+                "decayGeoLinear" => "Linear",
+                _ => return None,
+            };
+            let mut const_args = Vec::with_capacity(4);
+            for a in &args[..4] {
+                match a {
+                    N::Const(v) => const_args.push(v.clone()),
+                    _ => return None,
+                }
+            }
+            let col = match &args[4] {
+                N::DocFirst(c) => *c,
+                N::DocGet(c, idx) | N::DocIndex(c, idx) if is_zero_index(idx) => *c,
+                _ => return None,
+            };
+            let (lat, lon, offset, scaling, cid) = crate::painless::decay::compile_geo_decay(curve, &const_args)?;
+            Some((F64Expr::DecayGeo { col, lat, lon, offset, scaling, curve: cid }, true))
+        }
+        _ => None,
+    }
 }
 
 enum S {
@@ -95,6 +235,7 @@ pub struct Fast {
     body: Vec<S>,
     slots: usize,
     ret: &'static str,
+    num: Option<F64Expr>,
 }
 
 struct Compiler<'a, 'b> {
@@ -115,7 +256,11 @@ pub fn compile(script: &Script, funcs: &HashMap<String, NativeFn>, params: &PV, 
     }
     let mut c = Compiler { prog, info, funcs, params, cols, scopes: vec![HashMap::new()], slots: 0 };
     let body = c.stmts(&prog.body)?;
-    Some(Fast { body, slots: c.slots, ret })
+    let num = match body.as_slice() {
+        [S::Expr(expr, false) | S::Return(expr)] => lower_f64(expr).map(|(e, _)| e),
+        _ => None,
+    };
+    Some(Fast { body, slots: c.slots, ret, num })
 }
 
 fn is_list_type(t: &str) -> bool {
@@ -274,7 +419,7 @@ impl Compiler<'_, '_> {
                             return None;
                         }
                         let f = self.funcs.get(name)?.clone();
-                        N::Native { f, args: self.args(args)?, casts, pos: x.pos }
+                        N::Native { name: name.clone(), f, args: self.args(args)?, casts, pos: x.pos }
                     }
                     Some(o) => {
                         if let EK::Type(class) = &o.kind {
@@ -373,9 +518,20 @@ struct Run<'a, 'i> {
 }
 
 impl Fast {
+    /// Zero-allocation numeric fast path when the script lowered to `F64Expr`.
+    #[inline]
+    pub fn run_f64(&self, cols: &dyn Cols, score: f64) -> Option<f64> {
+        self.num.as_ref()?.eval(cols, score)
+    }
+
     /// The script's result for the current document (`cols`), as the interpreter's
     /// return conversion gives it; None: run the interpreter instead.
     pub fn run(&self, script: &Script, funcs: &HashMap<String, NativeFn>, cols: &dyn Cols, score: f64, slots: &mut Vec<PV>) -> Option<f64> {
+        if let Some(num) = &self.num {
+            if let Some(v) = num.eval(cols, score) {
+                return Some(v);
+            }
+        }
         let (prog, info, _) = script.parts();
         let inp = Interp::new(prog, info, funcs);
         slots.clear();
@@ -570,7 +726,7 @@ impl Run<'_, '_> {
                 }
                 PV::Double(g(f64_of(&v)))
             }
-            N::Native { f, args, casts, pos } => {
+            N::Native { f, args, casts, pos, .. } => {
                 let a = self.eval_args(args, casts)?;
                 ok(f(self.inp, a, *pos))?
             }

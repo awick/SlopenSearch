@@ -132,6 +132,36 @@ fn params_for_new(geo: bool, curve: &str, a: &[PV]) -> Rc<DecayParams> {
     p
 }
 
+/// Pre-compiles constant geo decay arguments (origin, scale, offset, decay) for `painless::fast`.
+/// Returns `(origin_lat, origin_lon, offset_m, scaling, curve_id)` when valid, or `None` if invalid.
+pub fn compile_geo_decay(curve: &str, a: &[PV]) -> Option<(f64, f64, f64, f64, u8)> {
+    if a.len() < 4 {
+        return None;
+    }
+    let p = params_for(true, curve, a);
+    if p.err.is_some() {
+        return None;
+    }
+    let cid = match curve {
+        "Linear" => 2,
+        "Exp" => 1,
+        _ => 0,
+    };
+    Some((p.lat, p.lon, p.offset, p.scaling, cid))
+}
+
+/// Evaluates a pre-compiled geo decay function with zero heap allocations.
+#[inline]
+pub fn eval_geo_decay(origin_lat: f64, origin_lon: f64, offset: f64, scaling: f64, curve: u8, lat: f64, lon: f64) -> f64 {
+    let d = arc_distance_meters(origin_lat, origin_lon, quantize_lat(lat), quantize_lon(lon));
+    let dist = (d - offset).max(0.0);
+    match curve {
+        2 => ((scaling - dist) / scaling).max(0.0),
+        1 => (scaling * dist).exp(),
+        _ => (0.5 * dist * dist / scaling).exp(),
+    }
+}
+
 /// Adds decayGeo{Linear,Exp,Gauss} and decayDate{Linear,Exp,Gauss}.
 pub fn add_decay_bindings(m: &mut HashMap<String, NativeFn>) {
     for curve in ["Linear", "Exp", "Gauss"] {

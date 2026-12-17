@@ -479,6 +479,31 @@ pub fn run_planned_score_script(
     fs: bool,
     at: Option<crate::search::painless_doc::DocAt>,
 ) -> Result<f64, ApiError> {
+    if let Some(at_ref) = &at {
+        let hit = PLANNED.with(|c| {
+            let b = c.borrow();
+            let e = b.iter().rev().find(|e| e.0 == key)?;
+            if let Some(f) = &e.1.expr {
+                let d = at_ref.doc as usize;
+                let s = f.linked.eval_with(score, &|i| f.cols[i].as_ref().and_then(|c| c.get(d).copied()).unwrap_or(0.0));
+                if if fs { s >= 0.0 } else { !s.is_nan() && s >= 0.0 } {
+                    return Some(s);
+                }
+            }
+            if let Some(f) = &e.1.fast {
+                let cols = FastCols { cols: &f.cols, doc: at_ref.doc as usize };
+                if let Some(s) = f.fast.run_f64(&cols, score) {
+                    if if fs { s >= 0.0 } else { !s.is_nan() && s >= 0.0 } {
+                        return Some(s);
+                    }
+                }
+            }
+            None
+        });
+        if let Some(s) = hit {
+            return Ok(s);
+        }
+    }
     let entry = match PLANNED.with(|c| c.borrow().iter().rev().find(|e| e.0 == key).map(|e| e.1.clone())) {
         Some(e) => e,
         None => {
