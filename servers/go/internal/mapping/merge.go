@@ -12,7 +12,7 @@ var KnownBodyKeys = map[string]bool{
 	"properties": true, "dynamic": true, "_source": true, "_meta": true,
 	"dynamic_templates": true, "date_detection": true, "numeric_detection": true,
 	"_routing": true, "_field_names": true, "runtime": true, "_size": true,
-	"_timestamp": true, "_ttl": true, "_doc": false,
+	"_timestamp": true, "_ttl": true, "_doc": false, "enabled": true,
 }
 
 func FieldMappings(idx *model.Index, spec string, includeDefaults bool) map[string]any {

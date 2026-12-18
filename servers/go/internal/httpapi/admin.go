@@ -765,6 +765,7 @@ func (s *Server) createIndexInternal(name string, body map[string]any, isBacking
 	if mappingsRaw != nil {
 		mapping.MergeDeep(mergedMappings, mappingsRaw)
 	}
+	mapping.NormalizeMapping(mergedMappings)
 	if err := mapping.ExpandDottedMapping(mergedMappings); err != nil {
 		reason := err.Reason
 		return nil, &apierr.Error{Type: "mapper_parsing_exception", Status: 400,
@@ -1105,13 +1106,9 @@ func (s *Server) getIndexMeta(w http.ResponseWriter, r *http.Request, spec strin
 		} else {
 			settings = settingsToNested(materializedFlat(idx))
 		}
-		mappings := idx.Mappings
-		if mappings == nil {
-			mappings = map[string]any{}
-		}
 		entry := map[string]any{
 			"aliases":  aliasDefs,
-			"mappings": mappings,
+			"mappings": mapping.ResponseMappings(idx.Mappings),
 			"settings": settings,
 		}
 		if idx.DataStream != "" {

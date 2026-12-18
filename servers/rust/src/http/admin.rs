@@ -233,6 +233,11 @@ pub fn create_index_internal(
     if let Some(mappings_raw) = body.get("mappings").and_then(|m| m.as_object()) {
         merge_mappings_deep(&mut merged_mappings, mappings_raw);
     }
+    let mut merged_value = Value::Object(merged_mappings);
+    crate::http::shared::normalize_mapping_params(&mut merged_value);
+    let Value::Object(mut merged_mappings) = merged_value else {
+        unreachable!()
+    };
     if let Some(props) = merged_mappings.get_mut("properties").and_then(|p| p.as_object_mut()) {
         crate::http::shared::expand_mapping_properties(props)?;
         crate::http::shared::apply_mapper_defaults(props);
@@ -401,7 +406,10 @@ pub fn get_index_meta(store: &mut Store, req: &Req, spec: &str) -> Response {
         };
         let mut entry = Map::new();
         entry.insert("aliases".to_string(), Value::Object(alias_defs));
-        entry.insert("mappings".to_string(), (*idx.mappings).clone());
+        entry.insert(
+            "mappings".to_string(),
+            crate::http::shared::response_mappings(&idx.mappings),
+        );
         entry.insert("settings".to_string(), settings);
         if !idx.data_stream.is_empty() {
             entry.insert("data_stream".to_string(), json!(idx.data_stream));
@@ -523,6 +531,13 @@ fn field_mappings(idx: &Index, spec: &str, include_defaults: bool) -> Value {
     Value::Object(result)
 }
 
+fn response_mappings_empty(mappings: &Value) -> bool {
+    crate::http::shared::response_mappings(mappings)
+        .as_object()
+        .map(|m| m.is_empty())
+        .unwrap_or(true)
+}
+
 fn normalize_mapping_view(v: &mut Value) {
     match v {
         Value::Object(m) => {
@@ -565,7 +580,7 @@ pub fn get_mapping_api(store: &mut Store, req: &Req, spec: &str, fields: &str) -
             return err_response(err);
         }
         if fields.is_empty() {
-            let mut view = idx.mappings.clone();
+            let mut view = crate::http::shared::response_mappings(&idx.mappings);
             normalize_mapping_view(&mut view);
             out.insert(
                 idx.name.clone(),
@@ -583,7 +598,14 @@ pub fn get_mapping_api(store: &mut Store, req: &Req, spec: &str, fields: &str) -
 
 pub fn put_mapping_api(store: &mut Store, req: &Req, spec: &str) -> Response {
     let body = match req.json_body() {
-        Ok(b) => b,
+        Ok(b) => {
+            let mut v = Value::Object(b);
+            crate::http::shared::normalize_mapping_params(&mut v);
+            match v {
+                Value::Object(b) => b,
+                _ => unreachable!(),
+            }
+        }
         Err(e) => return err_response(e),
     };
     let o = parse_resolve_params(req, ResolveOpts2::default());
@@ -607,6 +629,7 @@ pub fn put_mapping_api(store: &mut Store, req: &Req, spec: &str) -> Response {
                 | "_size"
                 | "_timestamp"
                 | "_ttl"
+                | "enabled"
         );
         if !known {
             return err_response(ApiError::bad(
@@ -650,6 +673,8 @@ pub fn put_mapping_api(store: &mut Store, req: &Req, spec: &str) -> Response {
             }
         }
         let idx = store.indices.get_mut(name).unwrap();
+        // an index with no mappings yet takes any _source setting
+        let fresh_mapping = response_mappings_empty(&idx.mappings);
         if idx.mappings.get("properties").and_then(|p| p.as_object()).is_none() {
             idx.mappings
                 .as_object_mut()
@@ -676,7 +701,7 @@ pub fn put_mapping_api(store: &mut Store, req: &Req, spec: &str) -> Response {
                 .unwrap()
                 .insert("dynamic".to_string(), d.clone());
         }
-        if let Some(src) = body.get("_source").and_then(|v| v.as_object()) {
+        if let Some(src) = body.get("_source").and_then(|v| v.as_object()).filter(|_| !fresh_mapping) {
             if src.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
                 let old = idx
                     .mappings

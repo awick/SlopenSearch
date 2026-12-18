@@ -26,11 +26,7 @@ func (s *Server) getMappingAPI(w http.ResponseWriter, r *http.Request, spec, fie
 			return
 		}
 		if fields == "" {
-			mappings := idx.Mappings
-			if mappings == nil {
-				mappings = map[string]any{}
-			}
-			out[idx.Name] = map[string]any{"mappings": mapping.KnnOrderMappings(mappings)}
+			out[idx.Name] = map[string]any{"mappings": mapping.KnnOrderMappings(mapping.ResponseMappings(idx.Mappings))}
 		} else {
 			out[idx.Name] = map[string]any{"mappings": mapping.FieldMappings(idx, fields, includeDefaults)}
 		}
@@ -44,6 +40,7 @@ func (s *Server) putMappingAPI(w http.ResponseWriter, r *http.Request, spec stri
 		writeError(w, apiErr2)
 		return
 	}
+	mapping.NormalizeMapping(body)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	o := s.parseResolveParams(r, specOpts{})
@@ -117,6 +114,8 @@ func (s *Server) putMappingAPI(w http.ResponseWriter, r *http.Request, spec stri
 				}
 			}
 		}
+		// an index with no mappings yet takes any _source setting
+		freshMapping := len(mapping.ResponseMappings(idx.Mappings)) == 0
 		existingProps := mapping.EnsureProperties(idx.Mappings)
 		if props, ok := body["properties"].(map[string]any); ok {
 			if err := mapping.CheckKnnMappingUpdate(idx, existingProps, props); err != nil {
@@ -136,7 +135,7 @@ func (s *Server) putMappingAPI(w http.ResponseWriter, r *http.Request, spec stri
 			idx.Mappings["dynamic"] = d
 		}
 		if src, ok := body["_source"].(map[string]any); ok {
-			if newEnabled, has := src["enabled"]; has {
+			if newEnabled, has := src["enabled"]; has && !freshMapping {
 				oldEnabled := true
 				if old, ok := idx.Mappings["_source"].(map[string]any); ok {
 					if v, ok := old["enabled"].(bool); ok {

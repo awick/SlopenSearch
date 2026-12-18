@@ -1126,6 +1126,11 @@ func (c *ParseContext) indexObject(path string, def map[string]any, raw any) *ap
 }
 
 func (c *ParseContext) indexObjectMap(path string, props map[string]any, src map[string]any) *apierr.Error {
+	// {"dns.ip": x} indexes as dns -> ip, like OpenSearch, not as a field named "dns.ip"
+	src, derr := ExpandDottedObject(src)
+	if derr != nil {
+		return derr
+	}
 	for rawK, v := range src {
 		k := strings.TrimRight(rawK, ".")
 		if k == "" {
@@ -1188,14 +1193,41 @@ func (c *ParseContext) indexObjectMap(path string, props map[string]any, src map
 				}
 			}
 			for _, target := range targets {
-				if _, exists := props[target]; exists {
+				// copy_to targets are full paths from the root, not relative to this object
+				if _, exists := FieldDef(c.Idx, target); exists {
 					continue
 				}
 				if c.dyn == "strict" || c.dyn == "strict_allow_templates" {
 					return &apierr.Error{Type: "strict_dynamic_mapping_exception", Status: 400,
 						Reason: "mapping set to strict, dynamic introduction of [" + target + "] within [_doc] is not allowed"}
 				}
-				props[target] = map[string]any{"type": "text"}
+				root, _ := c.Idx.Mappings["properties"].(map[string]any)
+				if root == nil {
+					root = map[string]any{}
+					c.Idx.Mappings["properties"] = root
+				}
+				parts := strings.Split(target, ".")
+				cur := root
+				for _, part := range parts[:len(parts)-1] {
+					node, _ := cur[part].(map[string]any)
+					if node == nil {
+						node = map[string]any{}
+						cur[part] = node
+					}
+					sub, _ := node["properties"].(map[string]any)
+					if sub == nil {
+						sub = map[string]any{}
+						node["properties"] = sub
+					}
+					cur = sub
+				}
+				leaf := parts[len(parts)-1]
+				// mapped like a dynamic field holding the copied value
+				if nd, _, _ := DynamicDefFor(c.Idx, target, leaf, v); nd != nil {
+					cur[leaf] = nd
+				} else {
+					cur[leaf] = map[string]any{"type": "text"}
+				}
 				c.bumpTotalFields()
 			}
 		}

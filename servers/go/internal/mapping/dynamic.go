@@ -460,8 +460,17 @@ func DynamicDefFor(idx *model.Index, path, name string, raw any) (map[string]any
 			def[k] = substitutePlaceholders(def[k], name, placeholder)
 		}
 		if _, has := def["type"]; !has {
+			if dynType == "object" {
+				// an object takes only object parameters from a typeless template
+				for k := range def {
+					if k != "enabled" && k != "dynamic" {
+						delete(def, k)
+					}
+				}
+			}
+			// only the detected type, not the default mapping's multi-fields
 			for k, v := range inferred {
-				if _, ok := def[k]; !ok {
+				if _, ok := def[k]; !ok && k != "fields" {
 					def[k] = v
 				}
 			}
