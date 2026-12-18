@@ -77,16 +77,24 @@ func (idx *Index) ShardFor(id, routing string) int {
 	return idx.shardRouting().shardFor(id, routing)
 }
 
+// ShardForExplicitRouting uses the supplied routing value even when it is empty.
+func (idx *Index) ShardForExplicitRouting(id, routing string) int {
+	return idx.shardRouting().shardForExplicitRouting(id, routing)
+}
+
 func (r shardRouting) shardFor(id, routing string) int {
-	effective := routing
-	if effective == "" {
-		effective = id
+	if routing == "" {
+		routing = id
 	}
+	return r.shardForExplicitRouting(id, routing)
+}
+
+func (r shardRouting) shardForExplicitRouting(id, routing string) int {
 	offset := 0
 	if p := r.partitionSize; p > 1 {
 		offset = int(floorMod(int64(murmur3.HashRouting(id)), int64(p)))
 	}
-	return r.shardForRouting(effective, offset)
+	return r.shardForRouting(routing, offset)
 }
 
 // DocShard is the shard that holds document id.

@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"slopensearch/internal/apierr"
+	"slopensearch/internal/jsonv"
 	"slopensearch/internal/search"
 )
 
@@ -53,7 +54,7 @@ func (s *Server) handleMget(w http.ResponseWriter, r *http.Request, pathIndex st
 					Reason: fmt.Sprintf("Validation Failed: 1: id is missing for doc %d;", i)})
 				return
 			}
-			if _, ok := m["_id"]; !ok {
+			if m["_id"] == nil {
 				writeError(w, &apierr.Error{Type: "action_request_validation_exception", Status: 400,
 					Reason: fmt.Sprintf("Validation Failed: 1: id is missing for doc %d;", i)})
 				return
@@ -80,7 +81,12 @@ func (s *Server) handleMget(w http.ResponseWriter, r *http.Request, pathIndex st
 			return
 		}
 		for _, e := range arr {
-			id, _ := valueToScriptString(e)
+			id, ok := jsonv.ScalarString(e)
+			if !ok {
+				writeError(w, &apierr.Error{Type: "illegal_argument_exception", Status: 400,
+					Reason: "ids array element should only contain ids"})
+				return
+			}
 			entries = append(entries, map[string]any{"_id": id})
 		}
 	} else {
@@ -88,16 +94,19 @@ func (s *Server) handleMget(w http.ResponseWriter, r *http.Request, pathIndex st
 			Reason: "Validation Failed: 1: no documents to get;"})
 		return
 	}
-	urlInc, urlExc, urlOmit, _ := sourceFilterFromQuery(r.URL.Query())
-	urlStored := r.URL.Query().Get("stored_fields")
-	realtime := r.URL.Query().Get("realtime") != "false"
+	params := r.URL.Query()
+	urlInc, urlExc, urlOmit, _ := sourceFilterFromQuery(params)
+	urlStored := params.Get("stored_fields")
+	urlSourceExplicit := params.Has("_source") || params.Has("_source_includes") || params.Has("_source_excludes")
+	urlRouting, urlRoutingPresent := params.Get("routing"), params.Has("routing")
+	realtime := params.Get("realtime") != "false"
 	docs := make([]any, 0, len(entries))
 	for _, e := range entries {
 		idxName, _ := e["_index"].(string)
 		if idxName == "" {
 			idxName = pathIndex
 		}
-		id, _ := e["_id"].(string)
+		id, _ := jsonv.ScalarString(e["_id"])
 		doc := map[string]any{"_index": idxName, "_id": id}
 		idx, rerr := s.resolveReadTarget(idxName)
 		if rerr != nil {
@@ -106,14 +115,20 @@ func (s *Server) handleMget(w http.ResponseWriter, r *http.Request, pathIndex st
 			continue
 		}
 		doc["_index"] = idx.Name
-		routing, _ := e["routing"].(string)
-		if idx.RoutingRequired() && routing == "" {
-			doc["error"] = errorObject(routingMissing(idx, id))
-			docs = append(docs, doc)
-			continue
+		routing, hasRouting := e["routing"].(string)
+		if !hasRouting {
+			routing, hasRouting = urlRouting, urlRoutingPresent
+		}
+		if !hasRouting {
+			if idx.RoutingRequired() {
+				doc["error"] = errorObject(routingMissing(idx, id))
+				docs = append(docs, doc)
+				continue
+			}
+			routing = id
 		}
 		src, found := idx.DocSource(id)
-		if !found || !idx.RoutingMatches(id, routing) {
+		if !found || (idx.NumShards() > 1 && idx.ShardForExplicitRouting(id, routing) != idx.DocShard(id)) {
 			doc["found"] = false
 			docs = append(docs, doc)
 			continue
@@ -134,12 +149,9 @@ func (s *Server) handleMget(w http.ResponseWriter, r *http.Request, pathIndex st
 		doc["_primary_term"] = term
 		doc["found"] = true
 		inc, exc, omit := urlInc, urlExc, urlOmit
-		if v, ok := e["_source"]; ok {
-			i2, e2, o2 := sourceSpecFromValue(v)
-			inc, exc, omit = i2, e2, o2
-		}
-		if !idx.SourceEnabled() {
-			omit = true
+		perSource, perSourceExplicit := e["_source"]
+		if perSourceExplicit {
+			inc, exc, omit = sourceSpecFromValue(perSource)
 		}
 		storedRaw := urlStored
 		if v, ok := e["stored_fields"]; ok {
@@ -156,10 +168,7 @@ func (s *Server) handleMget(w http.ResponseWriter, r *http.Request, pathIndex st
 				storedRaw = t
 			}
 		}
-		if storedRaw != "" {
-			omit = true
-		}
-		if !omit {
+		if idx.SourceEnabled() && !omit && (storedRaw == "" || perSourceExplicit || urlSourceExplicit) {
 			doc["_source"] = search.FilterSource(src, inc, exc)
 		}
 		if fields := storedFieldsFor(idx, src, storedSpec(storedRaw, idx)); fields != nil {

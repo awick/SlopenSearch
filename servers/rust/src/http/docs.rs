@@ -1846,6 +1846,16 @@ pub fn handle_mget(store: &mut Store, req: &Req, name: &str) -> Response {
     mget_at(store, req, name)
 }
 
+fn mget_id(value: &Value) -> Option<&str> {
+    match value {
+        Value::String(id) => Some(id),
+        Value::Number(id) => Some(id.as_str()),
+        Value::Bool(true) => Some("true"),
+        Value::Bool(false) => Some("false"),
+        _ => None,
+    }
+}
+
 fn mget_at(store: &mut Store, req: &Req, name: &str) -> Response {
     let body = match req.json_body() {
         Ok(b) => b,
@@ -1861,6 +1871,13 @@ fn mget_at(store: &mut Store, req: &Req, name: &str) -> Response {
             ));
         };
         for id in arr {
+            let Some(id) = mget_id(id) else {
+                return err_response(ApiError::new(
+                    "illegal_argument_exception",
+                    "ids array element should only contain ids",
+                    400,
+                ));
+            };
             docs_spec.push(json!({"_id": id}));
         }
     } else if let Some(docs) = body.get("docs") {
@@ -1905,7 +1922,7 @@ fn mget_at(store: &mut Store, req: &Req, name: &str) -> Response {
                 400,
             ));
         }
-        if d.get("_id").is_none() {
+        if d.get("_id").is_none_or(Value::is_null) {
             return err_response(ApiError::new(
                 "action_request_validation_exception",
                 &format!("Validation Failed: 1: id is missing for doc {};", i),
@@ -1924,12 +1941,17 @@ fn mget_at(store: &mut Store, req: &Req, name: &str) -> Response {
             }
         }
     }
+    let url_source = get_source_spec(req);
+    let url_source_explicit = ["_source", "_source_includes", "_source_excludes"]
+        .into_iter()
+        .any(|key| req.param(key).is_some());
+    let url_routing = req.param("routing");
     let mut out = Vec::new();
     for d in &docs_spec {
         let spec = d.as_object().unwrap();
         let idx_name = spec.get("_index").and_then(|v| v.as_str()).unwrap_or("");
-        let id = spec.get("_id").and_then(|v| v.as_str()).unwrap_or("");
-        let routing = spec.get("routing").and_then(|v| v.as_str()).unwrap_or("");
+        let id = spec.get("_id").and_then(mget_id).unwrap_or("");
+        let routing = spec.get("routing").and_then(Value::as_str).or(url_routing);
         let idx = match crate::http::shared::resolve_read_target(store, idx_name) {
             Ok(i) => i,
             Err(e) => {
@@ -1944,14 +1966,16 @@ fn mget_at(store: &mut Store, req: &Req, name: &str) -> Response {
             }
         };
         let real_idx = idx.name.as_str();
-        if routing_required(idx) && routing.is_empty() {
+        if routing_required(idx) && routing.is_none() {
             out.push(json!({"_index": idx_name, "_id": id,
                 "error": {"type": "routing_missing_exception",
                     "reason": format!("routing is required for [{}]/[{}]", idx_name, id),
                     "index": idx_name}}));
             continue;
         }
-        if idx.num_shards() > 1 && idx.docs.contains_key(id) && idx.shard_for(id, &routing) != idx.doc_shard(id) {
+        if idx.num_shards() > 1 && idx.docs.contains_key(id)
+            && idx.shard_for_explicit_routing(id, routing.unwrap_or(id)) != idx.doc_shard(id)
+        {
             out.push(json!({"_index": idx_name, "_id": id, "found": false}));
             continue;
         }
@@ -1981,21 +2005,15 @@ fn mget_at(store: &mut Store, req: &Req, name: &str) -> Response {
                 _ => String::new(),
             })
             .unwrap_or_else(|| req.param("stored_fields").unwrap_or("").to_string());
-        let per_source = spec.get("_source");
-        let mut include_source = true;
-        if let Some(ps) = per_source {
-            if ps == &json!(false) {
-                include_source = false;
-            }
-        } else if !stored_spec.is_empty() {
-            include_source = false;
-        }
-        if include_source {
-            let filtered = match per_source {
+        if source_enabled(idx) {
+            let filtered = match spec.get("_source") {
                 Some(Value::Bool(true)) => Some(doc.clone()),
                 Some(Value::Bool(false)) => None,
                 Some(v) => Some(crate::search::source::filter_source(doc, v)),
-                None => get_source_spec(req).map(|sp| crate::search::source::filter_source(doc, &sp)),
+                None if stored_spec.is_empty() || url_source_explicit => {
+                    url_source.as_ref().map(|sp| crate::search::source::filter_source(doc, sp))
+                }
+                None => None,
             };
             if let Some(v) = filtered {
                 m.insert("_source".to_string(), v);
@@ -2007,13 +2025,8 @@ fn mget_at(store: &mut Store, req: &Req, name: &str) -> Response {
                 m.insert("fields".to_string(), Value::Object(fields));
             }
         }
-        let show_routing = if !routing.is_empty() {
-            routing.to_string()
-        } else {
-            idx.routing.get(id).cloned().unwrap_or_default()
-        };
-        if !show_routing.is_empty() {
-            m.insert("_routing".to_string(), json!(show_routing));
+        if let Some(stored_routing) = idx.routing.get(id).filter(|value| !value.is_empty()) {
+            m.insert("_routing".to_string(), json!(stored_routing));
         }
         out.push(Value::Object(m));
     }
