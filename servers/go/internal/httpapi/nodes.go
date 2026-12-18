@@ -245,6 +245,18 @@ func emptyNodesResponse() map[string]any {
 }
 
 func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request, rest []string) {
+	if len(rest) > 0 && rest[len(rest)-1] == "reload_secure_settings" && len(rest) <= 2 {
+		if r.Method != http.MethodPost {
+			methodNotAllowed(w, r, "POST")
+			return
+		}
+		writeJSON(w, 200, map[string]any{
+			"_nodes":       map[string]any{"total": 1, "successful": 1, "failed": 0},
+			"cluster_name": model.ClusterName,
+			"nodes":        map[string]any{model.NodeID: map[string]any{"name": model.NodeName}},
+		})
+		return
+	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		methodNotAllowed(w, r, "GET")
 		return

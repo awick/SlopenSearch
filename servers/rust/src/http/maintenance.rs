@@ -205,13 +205,20 @@ pub fn handle_stats_api(store: &mut Store, req: &Req, spec: &str, metrics: &str)
             if m.is_empty() {
                 continue;
             }
-            if !STATS_METRIC_NAMES.contains(&m) {
+            if m == "merges" {
+                return err_response(ApiError::bad(&format!(
+                    "request [{}] contains unrecognized metric: [merges] -> did you mean [merge]?",
+                    req.path
+                )));
+            }
+            let target_key = if m == "merge" { "merges" } else { m };
+            if !STATS_METRIC_NAMES.contains(&target_key) {
                 return err_response(ApiError::bad(&format!(
                     "request [{}] contains unrecognized metric: [{}]",
                     req.path, m
                 )));
             }
-            req_list.push(m.to_string());
+            req_list.push(target_key.to_string());
         }
         if !req_list.is_empty() {
             requested = Some(req_list);

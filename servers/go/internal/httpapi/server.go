@@ -649,6 +649,13 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 	case "_shard_stores":
 		s.handleShardStoresAPI(w, r, "*")
 		return
+	case "_dangling":
+		writeJSON(w, 200, map[string]any{
+			"_nodes":           map[string]any{"total": 1, "successful": 1, "failed": 0},
+			"cluster_name":     model.ClusterName,
+			"dangling_indices": []any{},
+		})
+		return
 	}
 	if segs[0] == "_all" && len(segs) == 1 {
 		switch r.Method {

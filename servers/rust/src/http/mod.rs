@@ -766,6 +766,16 @@ fn dispatch(store: &mut Store, req: &Req) -> Response {
         "_segments" => return maintenance::handle_segments_api(store, req, "*"),
         "_recovery" => return maintenance::handle_recovery_api(store, req, "*"),
         "_shard_stores" => return maintenance::handle_shard_stores_api(store, req, "*"),
+        "_dangling" => {
+            return json_response(
+                200,
+                json!({
+                    "_nodes": {"total": 1, "successful": 1, "failed": 0},
+                    "cluster_name": crate::model::CLUSTER_NAME,
+                    "dangling_indices": [],
+                }),
+            );
+        }
         "_all" if segs.len() == 1 => {
             return match req.method.as_str() {
                 "GET" | "HEAD" => admin::get_index_meta(store, req, "_all"),

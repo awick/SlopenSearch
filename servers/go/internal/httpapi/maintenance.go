@@ -178,9 +178,18 @@ func (s *Server) handleStatsAPI(w http.ResponseWriter, r *http.Request, spec, me
 			if m == "" {
 				continue
 			}
+			if m == "merges" {
+				writeError(w, &apierr.Error{Type: "illegal_argument_exception", Status: 400,
+					Reason: "request [" + r.URL.Path + "] contains unrecognized metric: [merges] -> did you mean [merge]?"})
+				return
+			}
+			targetKey := m
+			if m == "merge" {
+				targetKey = "merges"
+			}
 			known := false
 			for _, k := range statsMetricNames {
-				if k == m {
+				if k == targetKey {
 					known = true
 					break
 				}
@@ -190,7 +199,7 @@ func (s *Server) handleStatsAPI(w http.ResponseWriter, r *http.Request, spec, me
 					Reason: "request [" + r.URL.Path + "] contains unrecognized metric: [" + m + "]"})
 				return
 			}
-			requested[m] = true
+			requested[targetKey] = true
 		}
 	}
 	level := r.URL.Query().Get("level")

@@ -3033,3 +3033,34 @@ def test_shard_stores_errors(client, pfx):
     r = client.get(f"/{pfx}-missing/_shard_stores")
     assert r.status_code == 404
     assert _err(r) == "index_not_found_exception"
+
+
+def test_stats_merge_metric_name(client, pfx):
+    _mk(client, pfx)
+    r = client.get(f"/{pfx}/_stats/merge")
+    assert r.status_code == 200, r.text
+    prim = r.json()["indices"][pfx]["primaries"]
+    assert list(prim) == ["merges"]
+
+    r = client.get(f"/{pfx}/_stats/merges")
+    assert r.status_code == 400
+    assert _err(r) == "illegal_argument_exception"
+    assert "unrecognized metric: [merges]" in _reason(r)
+
+
+def test_dangling_indices_endpoint(client):
+    r = client.get("/_dangling")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert "_nodes" in body and "cluster_name" in body
+    assert isinstance(body["dangling_indices"], list)
+
+
+def test_nodes_reload_secure_settings(client):
+    r = client.post("/_nodes/reload_secure_settings")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["_nodes"]["total"] >= 1
+    assert body["_nodes"]["failed"] == 0
+    assert "cluster_name" in body
+    assert len(body["nodes"]) >= 1
