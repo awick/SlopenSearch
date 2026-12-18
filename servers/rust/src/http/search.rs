@@ -387,38 +387,38 @@ pub fn run_search(
         .iter()
         .rfind(|(key, _)| matches!(key.as_str(), "aggs" | "aggregations"))
         .and_then(|(_, value)| value.as_object());
-    // an aggregation on a field that is text without fielddata in some of the
-    // indices fails only those indices' shards, as in OpenSearch; when it fails
-    // in all of them the aggregation reports the error itself
+    // Aggregations use only shards whose index supplies the required field data.
     let mut agg_failures: Vec<(String, String, i64)> = Vec::new();
     let agg_kept_names: Vec<String>;
     let names: &[String] = match agg_section {
-        Some(aggs) if names.len() > 1 => {
+        Some(aggs) => {
             let mut kept = Vec::new();
             for n in names {
                 let idx = &store.indices[n];
-                match crate::aggs::text_field_without_fielddata(aggs, idx) {
-                    Some(field) => agg_failures.push((n.clone(), field, idx.num_shards())),
+                match crate::aggs::fielddata_failure_reason(aggs, idx, names.len() > 1) {
+                    Some(reason) => agg_failures.push((n.clone(), reason, idx.num_shards())),
                     None => kept.push(n.clone()),
                 }
             }
-            if kept.is_empty() {
-                agg_failures.clear();
-                names
-            } else {
+            if let Some((_, reason, _)) = agg_failures.first() {
+                if kept.is_empty()
+                    || req.param("allow_partial_search_results") == Some("false")
+                    || bodym.get("allow_partial_search_results").and_then(Value::as_bool) == Some(false)
+                {
+                    let cause = ApiError::new("illegal_argument_exception", reason, 400);
+                    let mut error = ApiError::new("search_phase_execution_exception", "all shards failed", 400);
+                    error.root_cause = Some(Box::new(cause.clone()));
+                    error.caused_by = Some(Box::new(cause));
+                    return Err(error);
+                }
                 agg_kept_names = kept;
                 &agg_kept_names
+            } else {
+                names
             }
         }
         _ => names,
     };
-    if let Some((_, field, _)) = agg_failures.first() {
-        if req.param("allow_partial_search_results") == Some("false")
-            || bodym.get("allow_partial_search_results").and_then(Value::as_bool) == Some(false)
-        {
-            return Err(sort_shard_error("illegal_argument_exception", &text_fielddata_reason(field)));
-        }
-    }
     let simple_aggs = names.len() == 1
         && agg_section.is_some_and(|aggs| crate::aggs::simple_agg_tree(aggs, &store.indices[&names[0]]));
     let sampler = agg_section.is_some_and(|aggs| crate::aggs::contains_sampler(&Value::Object(aggs.clone())));
@@ -1698,14 +1698,14 @@ pub fn run_search(
     } else {
         let mut failures: Vec<Value> = agg_failures
             .iter()
-            .map(|(n, field, _)| {
+            .map(|(n, reason, _)| {
                 json!({
                     "shard": 0,
                     "index": n,
                     "node": snap.local.id,
                     "reason": {
                         "type": "illegal_argument_exception",
-                        "reason": text_fielddata_reason(field)
+                        "reason": reason
                     }
                 })
             })
@@ -4362,11 +4362,4 @@ pub fn handle_rank_eval(store: &mut Store, req: &Req, name: &str) -> Response {
         Ok(v) => json_response(200, v),
         Err(e) => err_response(e),
     }
-}
-
-fn text_fielddata_reason(field: &str) -> String {
-    format!(
-        "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{}] in order to load field data by uninverting the inverted index. Note that this can use significant memory.",
-        field
-    )
 }

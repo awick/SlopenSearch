@@ -2984,3 +2984,40 @@ def test_terms_on_text_field_fails_only_that_index(client, index_factory):
     assert r.status_code == 400, r.text
     assert r.json()["error"]["type"] == "search_phase_execution_exception"
     assert r.json()["error"]["root_cause"] == [{"type": "illegal_argument_exception", "reason": TEXT_FIELDDATA_REASON}]
+
+
+@pytest.mark.parametrize(
+    "kind,expected",
+    [
+        ("terms", {"doc_count_error_upper_bound": 0, "sum_other_doc_count": 0, "buckets": [{"key": 1, "doc_count": 1}]}),
+        ("sum", {"value": 1.0}),
+    ],
+)
+def test_aggs_fail_only_indices_without_doc_values(client, index_factory, kind, expected):
+    good = index_factory(mappings={"properties": {"n": {"type": "long"}}}, settings=SETTINGS)
+    bad = index_factory(mappings={"properties": {"n": {"type": "long", "doc_values": False}}}, settings=SETTINGS)
+    for index, value in ((good, 1), (bad, 2)):
+        r = client.put(f"/{index}/_doc/1", json={"n": value}, params={"refresh": "true"})
+        assert r.status_code == 201, r.text
+
+    search = {"size": 0, "aggs": {"a": {kind: {"field": "n"}}}}
+    cause = {
+        "type": "illegal_argument_exception",
+        "reason": "Can't load fielddata on [n] because fielddata is unsupported on fields of type [long]. Use doc values instead.",
+    }
+    r = _search(client, f"{good},{bad}", search)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    failures = body["_shards"].pop("failures")
+    assert body["_shards"] == {"total": 2, "successful": 1, "skipped": 0, "failed": 1}
+    assert [(f["shard"], f["index"], f["reason"]) for f in failures] == [(0, bad, cause)]
+    assert body["hits"]["total"] == {"value": 1, "relation": "eq"}
+    assert body["aggregations"] == {"a": expected}
+
+    for index, params in ((bad, {}), (f"{good},{bad}", {"allow_partial_search_results": "false"})):
+        r = _search(client, index, search, params=params)
+        assert r.status_code == 400, r.text
+        error = r.json()["error"]
+        assert error["type"] == "search_phase_execution_exception"
+        assert error["root_cause"] == [cause]
+        assert {key: error["caused_by"][key] for key in cause} == cause

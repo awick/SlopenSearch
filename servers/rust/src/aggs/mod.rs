@@ -9165,17 +9165,16 @@ pub fn simple_agg_tree(aggs: &Map<String, Value>, idx: &Index) -> bool {
     })
 }
 
-/// The first field an aggregation in `aggs` (sub-aggregations included) reads
-/// that is a text field without fielddata in `idx`. OpenSearch fails such a
-/// search on that index's shards only.
-pub fn text_field_without_fielddata(aggs: &Map<String, Value>, idx: &Index) -> Option<String> {
+/// Why an aggregation cannot load field data from this index. The multi-index
+/// path also checks text fields alongside doc values.
+pub fn fielddata_failure_reason(aggs: &Map<String, Value>, idx: &Index, include_text: bool) -> Option<String> {
     for agg in aggs.values().filter_map(Value::as_object) {
         for (kind, body) in agg {
             let Some(b) = body.as_object() else { continue };
             match kind.as_str() {
                 "aggs" | "aggregations" => {
-                    if let Some(f) = text_field_without_fielddata(b, idx) {
-                        return Some(f);
+                    if let Some(reason) = fielddata_failure_reason(b, idx, include_text) {
+                        return Some(reason);
                     }
                     continue;
                 }
@@ -9185,12 +9184,19 @@ pub fn text_field_without_fielddata(aggs: &Map<String, Value>, idx: &Index) -> O
             }
             let Some(field) = b.get("field").and_then(Value::as_str) else { continue };
             let Some(def) = crate::mapping::mapping_field_def(idx, field) else { continue };
-            let text = matches!(
-                def.get("type").and_then(Value::as_str),
-                Some("text" | "match_only_text" | "search_as_you_type" | "completion" | "annotated_text")
-            );
-            if text && def.get("fielddata").and_then(Value::as_bool) != Some(true) {
-                return Some(field.to_string());
+            let ftype = def.get("type").and_then(Value::as_str).unwrap_or("");
+            let text = matches!(ftype, "text" | "match_only_text" | "search_as_you_type" | "completion" | "annotated_text");
+            if include_text && text && def.get("fielddata").and_then(Value::as_bool) != Some(true) {
+                return Some(format!(
+                    "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{}] in order to load field data by uninverting the inverted index. Note that this can use significant memory.",
+                    field
+                ));
+            }
+            if !text && def.get("doc_values").and_then(Value::as_bool) == Some(false) {
+                return Some(format!(
+                    "Can't load fielddata on [{}] because fielddata is unsupported on fields of type [{}]. Use doc values instead.",
+                    field, ftype
+                ));
             }
         }
     }

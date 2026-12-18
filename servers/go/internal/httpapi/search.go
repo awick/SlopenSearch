@@ -799,11 +799,11 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 				reason := fmt.Sprintf("Search rejected due to missing shards [%s]. Consider using `allow_partial_search_results` setting to bypass this error.", strings.Join(missingLabels, ", "))
 				writeJSON(w, 503, map[string]any{
 					"error": map[string]any{
-						"root_cause": []any{},
-						"type":       "search_phase_execution_exception",
-						"reason":     "all shards failed",
-						"phase":      "query",
-						"grouped":    true,
+						"root_cause":    []any{},
+						"type":          "search_phase_execution_exception",
+						"reason":        "all shards failed",
+						"phase":         "query",
+						"grouped":       true,
 						"failed_shards": []any{},
 						"caused_by": map[string]any{
 							"type":   "search_exception",
@@ -852,33 +852,42 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 			}
 		}
 	}
-	// an aggregation on a field that is text without fielddata in some of the
-	// indices fails only those indices' shards, as in OpenSearch; when it fails
-	// in all of them the aggregation reports the error below
+	// Aggregations use only shards whose index supplies the required field data.
 	aggFailedShards := 0
 	var aggShardFailures []any
-	aggFailReason := ""
-	if hasAggs && len(indices) > 1 {
+	if hasAggs && len(indices) > 0 {
 		kept := make([]*model.Index, 0, len(indices))
 		var failed []any
 		failedShardCount := 0
-		reason := ""
+		firstReason := ""
 		for _, idx := range indices {
-			field := aggs.TextFieldWithoutFielddata(aggSpec, idx)
-			if field == "" {
+			reason := aggs.FielddataFailureReason(aggSpec, idx, len(indices) > 1)
+			if reason == "" {
 				kept = append(kept, idx)
 				continue
 			}
-			reason = "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [" + field + "] in order to load field data by uninverting the inverted index. Note that this can use significant memory."
+			if firstReason == "" {
+				firstReason = reason
+			}
 			failedShardCount += idx.NumShards()
 			failed = append(failed, ojson.Object{
 				{"shard", 0}, {"index", idx.Name}, {"node", model.NodeID},
 				{"reason", ojson.Object{{"type", "illegal_argument_exception"}, {"reason", reason}}},
 			})
 		}
-		if len(failed) > 0 && len(kept) > 0 {
+		if len(failed) > 0 {
+			allowPartial := body["allow_partial_search_results"] != false
+			if urlQuery.Has("allow_partial_search_results") {
+				allowPartial = urlQuery.Get("allow_partial_search_results") != "false"
+			}
+			if len(kept) == 0 || !allowPartial {
+				cause := &apierr.Error{Type: "illegal_argument_exception", Reason: firstReason}
+				writeError(w, &apierr.Error{Type: "search_phase_execution_exception", Status: 400,
+					Reason: "all shards failed", Phase: "query", RootCause: cause, CausedBy: cause})
+				return
+			}
 			indices = kept
-			aggFailedShards, aggShardFailures, aggFailReason = failedShardCount, failed, reason
+			aggFailedShards, aggShardFailures = failedShardCount, failed
 		}
 	}
 	typedAggs := urlQuery.Get("typed_keys") != "" && urlQuery.Get("typed_keys") != "false"
@@ -1398,7 +1407,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 	}
 	shards += aggFailedShards
 	failedShards := aggFailedShards
-	partialReason := aggFailReason
+	partialReason := ""
 	shardFailures := aggShardFailures
 	if sortedByField {
 		for _, sp := range searchSortSpecs {

@@ -2517,18 +2517,17 @@ func docIndex(d map[string]any, idx *model.Index) *model.Index {
 	return idx
 }
 
-// TextFieldWithoutFielddata returns the first field an aggregation in spec
-// (sub-aggregations included) reads that is a text field without fielddata in
-// idx, or "". OpenSearch fails such a search on that index's shards only.
-func TextFieldWithoutFielddata(spec map[string]any, idx *model.Index) string {
+// FielddataFailureReason reports why the aggregation cannot load field data
+// from idx. The multi-index path also checks text fields alongside doc values.
+func FielddataFailureReason(spec map[string]any, idx *model.Index, includeText bool) string {
 	for _, raw := range spec {
 		agg, _ := raw.(map[string]any)
 		for kind, body := range agg {
 			b, _ := body.(map[string]any)
 			switch kind {
 			case "aggs", "aggregations":
-				if f := TextFieldWithoutFielddata(b, idx); f != "" {
-					return f
+				if reason := FielddataFailureReason(b, idx, includeText); reason != "" {
+					return reason
 				}
 				continue
 			case "meta", "significant_text":
@@ -2544,8 +2543,12 @@ func TextFieldWithoutFielddata(spec map[string]any, idx *model.Index) string {
 				continue
 			}
 			ft, _ := def["type"].(string)
-			if fd, _ := def["fielddata"].(bool); search.TextLikeTypes[ft] && !fd {
-				return field
+			text := search.TextLikeTypes[ft]
+			if fd, _ := def["fielddata"].(bool); includeText && text && !fd {
+				return "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [" + field + "] in order to load field data by uninverting the inverted index. Note that this can use significant memory."
+			}
+			if !text && def["doc_values"] == false {
+				return fmt.Sprintf("Can't load fielddata on [%s] because fielddata is unsupported on fields of type [%s]. Use doc values instead.", field, ft)
 			}
 		}
 	}
