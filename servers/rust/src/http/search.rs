@@ -437,12 +437,14 @@ pub fn run_search(
     let topk_body = names.len() == 1
         && bodym.keys().all(|k| matches!(k.as_str(), "query" | "from" | "size" | "_source" | "track_total_hits" | "timeout"))
         && hit_page_params;
+    let track_scores = bodym.get("track_scores").and_then(Value::as_bool).unwrap_or(false);
     // a search sorted by fields (and `_doc`) where only the page is read:
     // select the page from sort columns (see search::sort_topk)
     let sort_topk_specs = if bodym.contains_key("sort")
+        && (!track_scores || req.param("scroll").is_none())
         && bodym.keys().all(|k| matches!(k.as_str(),
             "query" | "from" | "size" | "_source" | "track_total_hits" | "timeout" | "sort" | "search_after"
-            | "stored_fields" | "docvalue_fields" | "fields" | "version" | "seq_no_primary_term"
+            | "stored_fields" | "docvalue_fields" | "fields" | "version" | "seq_no_primary_term" | "track_scores"
         ))
         && req.query.iter().all(|(k, _)| {
             matches!(k.as_str(),
@@ -463,6 +465,7 @@ pub fn run_search(
     };
     let mut total_matches: Option<usize> = None;
     let mut unretained_sort_hits = 0;
+    let mut sorted_matches_max_score = None::<f64>;
     for n in names {
         let idx = &store.indices[n];
         if let Some(e) = shared::read_block_error(idx) {
@@ -519,7 +522,9 @@ pub fn run_search(
                 continue;
             }
         }
-        let cands = crate::search::index::candidates(idx, qm, !extra.is_empty());
+        let needs_scores = track_scores || sort_topk_specs.is_none() || named_queries || req.param("scroll").is_some()
+            || crate::search::index::verify();
+        let cands = crate::search::index::search_candidates(idx, qm, !extra.is_empty(), needs_scores);
         crate::search::index::trace("candidates");
         let verify = cands.is_some() && crate::search::index::verify();
         let mut seen: HashSet<&str> = HashSet::new();
@@ -543,7 +548,7 @@ pub fn run_search(
         if sort_topk {
             let c = cands.as_ref().unwrap();
             let results = c.results.as_ref().unwrap();
-            let cand: Vec<(usize, u32)> = c
+            let cand: Vec<crate::search::sort_topk::SortCandidate> = c
                 .positions
                 .iter()
                 .zip(&c.docs)
@@ -552,7 +557,9 @@ pub fn run_search(
                     ok && (docs_match || idx.docs.contains_key(&idx.order[i]))
                         && (idx.pending.is_empty() || !idx.pending.contains(&idx.order[i]))
                 })
-                .map(|((&i, &d), _)| (i, d))
+                .map(|((&position, &doc), &(_, score))| crate::search::sort_topk::SortCandidate {
+                    position, doc, score: score as f32,
+                })
                 .collect();
             let want = (from.max(0) + size.max(0)) as usize;
             let after = bodym.get("search_after").and_then(|v| v.as_array()).map(|a| a.as_slice());
@@ -562,7 +569,11 @@ pub fn run_search(
                 0
             };
             let specs = sort_topk_specs.as_deref().unwrap_or_default();
-            if let Some(sel) = crate::search::sort_topk::select(store, n, idx, c.version, &cand, specs, after, skip, want) {
+            if let Some(sel) = crate::search::sort_topk::select(store, n, idx, c.version, &cand, specs, after, skip, want, track_scores) {
+                if sel.max_score.is_finite() {
+                    let score = crate::mapping::knn::f32r(sel.max_score as f64);
+                    sorted_matches_max_score = Some(sorted_matches_max_score.map_or(score, |m| m.max(score)));
+                }
                 let before = matched.len();
                 for i in sel.positions {
                     let Ok(k) = c.positions.binary_search(&i) else { continue };
@@ -1153,11 +1164,6 @@ pub fn run_search(
     }
     let sorted_by_field = !specs.is_empty()
         && specs.iter().any(|sp| sp.kind != 1);
-    let track_scores = bodym
-        .get("track_scores")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-
     let mut from_u = from.max(0) as usize;
     if from_u > matched.len() {
         from_u = matched.len();
@@ -1372,11 +1378,13 @@ pub fn run_search(
         }
     } else if names.is_empty() {
         Some(0.0)
-    } else if !omit_scores && !matched.is_empty() && (track_scores || specs.is_empty()) {
+    } else if !omit_scores && (track_scores || specs.is_empty())
+        && (!matched.is_empty() || sorted_matches_max_score.is_some())
+    {
         Some(
             matched.iter()
                 .map(|h| h.score)
-                .fold(f64::NEG_INFINITY, f64::max),
+                .fold(sorted_matches_max_score.unwrap_or(f64::NEG_INFINITY), f64::max),
         )
     } else {
         None

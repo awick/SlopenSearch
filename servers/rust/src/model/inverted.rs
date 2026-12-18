@@ -15,7 +15,7 @@
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 
 /// Documents whose doc values changed since the inverted index caught up.
@@ -160,6 +160,8 @@ pub struct FieldIndex {
     /// Numeric fields: (value, doc number), sorted by value up to `nums_sorted`.
     pub nums: Vec<(f64, u32)>,
     pub nums_sorted: usize,
+    /// Single numeric values by doc number. NaN represents an absent or multi-valued document.
+    pub(crate) single_numbers: OnceLock<Vec<f64>>,
     /// A numeric field had a value that is not a number (the column is incomplete).
     pub non_numeric: bool,
     /// What the analysis of the field depends on (see `search::index`): the
@@ -245,7 +247,9 @@ impl FieldIndex {
                 }
             }
         }
+        let added_at = self.nums.len();
         self.nums.extend_from_slice(&other.nums);
+        self.update_single_numbers(added_at);
         self.non_numeric |= other.non_numeric;
         if !other.fwd.is_empty() {
             let fwd = std::sync::Arc::make_mut(&mut self.fwd);
@@ -266,7 +270,6 @@ impl FieldIndex {
         let numbers = values.iter().filter_map(|value| {
             let number = match value {
                 Value::Number(number) => number.as_f64(),
-                Value::Null => return None,
                 _ => None,
             };
             invalid |= number.is_none();
@@ -282,6 +285,7 @@ impl FieldIndex {
         if self.lens.len() <= d {
             self.lens.resize(d + 1, 0);
         }
+        let added_at = self.nums.len();
         let mut n = 0u32;
         for number in numbers {
             if number.is_finite() {
@@ -295,6 +299,30 @@ impl FieldIndex {
             self.lens[d] = n;
             self.docs_with += 1;
             self.sum_len += n as u64;
+            self.update_single_numbers(added_at);
+        }
+    }
+
+    pub fn single_numbers(&self) -> &[f64] {
+        self.single_numbers.get_or_init(|| {
+            let mut values = Vec::new();
+            Self::store_single_numbers(&mut values, &self.lens, &self.nums);
+            values
+        })
+    }
+
+    fn update_single_numbers(&mut self, added_at: usize) {
+        if let Some(values) = self.single_numbers.get_mut() {
+            Self::store_single_numbers(values, &self.lens, &self.nums[added_at..]);
+        }
+    }
+
+    fn store_single_numbers(values: &mut Vec<f64>, lens: &[u32], numbers: &[(f64, u32)]) {
+        values.resize(lens.len(), f64::NAN);
+        for &(value, doc) in numbers {
+            if lens[doc as usize] == 1 {
+                values[doc as usize] = value;
+            }
         }
     }
 
@@ -364,6 +392,9 @@ impl FieldIndex {
 
     fn kill(&mut self, doc: u32) {
         let d = doc as usize;
+        if let Some(value) = self.single_numbers.get_mut().and_then(|values| values.get_mut(d)) {
+            *value = f64::NAN;
+        }
         if let Some(point) = self.geo_fwd.get_mut(d) {
             *point = None;
         }
@@ -412,7 +443,7 @@ pub struct InvertedIndex {
     pub missing: HashSet<String>,
     pub missing_known: bool,
     /// Doc number per position of the index order (see `search::index`).
-    pub order_map: Mutex<Option<OrderMap>>,
+    pub order_map: Mutex<Option<Arc<OrderMap>>>,
     /// The eagerly indexed fields, for the mapping/settings generations.
     pub eager: Option<((u64, u64), Vec<String>)>,
     /// Process-wide unique stamp of the current content (see [`InvertedIndex::touch`]).
@@ -472,8 +503,11 @@ impl InvertedIndex {
 pub struct OrderMap {
     pub version: u64,
     pub last: Option<u32>,
-    pub docs: std::sync::Arc<Vec<u32>>,
+    pub docs: Vec<u32>,
     pub dups: bool,
+    /// Index-order position per doc number, built when a query looks it up.
+    /// Doc numbers absent from the order have position `u32::MAX`.
+    pub positions: OnceLock<Vec<u32>>,
 }
 
 /// The inverted index of an `Index`, behind its own lock so searches holding

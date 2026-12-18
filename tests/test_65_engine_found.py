@@ -103,6 +103,28 @@ def test_max_score_is_over_every_hit(client, index_factory, extra):
     assert r.json()["hits"]["max_score"] is None
 
 
+@pytest.mark.parametrize("sort,after", [(["n"], [1]), (["n", "_doc"], [1, 0])])
+def test_field_sort_max_score_after_cursor(client, index_factory, sort, after):
+    name = index_factory(mappings={"properties": {"n": {"type": "long"}, "t": {"type": "text"}}})
+    _bulk(client, name, [
+        (1, {"n": 1, "t": "apple apple"}),
+        (2, {"n": 2, "t": "apple " + "filler " * 30}),
+        (3, {"n": 3, "t": "apple apple apple"}),
+    ])
+    query = {"match": {"t": "apple"}}
+    r = client.post(f"/{name}/_search", json={"query": query})
+    assert r.status_code == 200, r.text
+    scores = {hit["_id"]: hit["_score"] for hit in r.json()["hits"]["hits"]}
+    body = {"query": query, "sort": sort, "track_scores": True, "size": 1}
+    _, block = _sorted(client, name, {**body, "search_after": after})
+    assert [hit["_id"] for hit in block["hits"]] == ["2"]
+    assert scores["3"] > scores["1"] > scores["2"]
+    assert block["max_score"] == scores["3"]
+    assert block["total"] == {"value": 3, "relation": "eq"}
+    _, block = _sorted(client, name, {**body, "search_after": [4, *after[1:]]})
+    assert block["hits"] == []
+
+
 def test_hit_key_order(client, numbered):
     r = client.post(f"/{numbered}/_search", json={
         "query": {"match": {"t": {"query": "word1", "_name": "nm"}}}, "sort": ["n"], "size": 1,
@@ -197,6 +219,29 @@ def test_field_sort_page(client, places, body, expected):
     assert hits == expected
     assert h["total"] == {"value": 4 if "term" in body.get("query", {}) else 12, "relation": "eq"}
     assert h["max_score"] is None
+
+
+def test_field_sort_respects_match_threshold_and_track_scores(client, index_factory):
+    name = index_factory(mappings={"properties": {"n": {"type": "long"}, "t": {"type": "text"}}})
+    _bulk(client, name, [
+        (1, {"n": 1, "t": "red"}),
+        (2, {"n": 2, "t": "red blue"}),
+        (3, {"n": 3, "t": "green blue"}),
+        (4, {"n": 4, "t": "green"}),
+    ])
+    body = {
+        "query": {"match": {"t": {"query": "red blue green", "minimum_should_match": 2}}},
+        "sort": ["n"],
+        "size": 1,
+        "search_after": [2],
+    }
+    hits, block = _sorted(client, name, body)
+    assert hits == [("3", [3])]
+    assert block["total"] == {"value": 2, "relation": "eq"}
+    assert block["hits"][0]["_score"] is None
+    hits, block = _sorted(client, name, {**body, "track_scores": True})
+    assert hits == [("3", [3])]
+    assert block["hits"][0]["_score"] > 0
 
 
 def test_field_sort_page_across_indices_with_fetched_fields(client, index_factory):

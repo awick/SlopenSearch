@@ -21,7 +21,7 @@ use serde_json::{Map, Value};
 use crate::jsonv::{to_f64, value_to_string};
 use crate::mapping::fields::value_scalar_string;
 use crate::mapping::{mapping_field_def, resolve_alias_field};
-use crate::model::inverted::{FieldIndex, InvertedIndex};
+use crate::model::inverted::{FieldIndex, InvertedIndex, OrderMap};
 use crate::model::Index;
 use crate::search::analyzed::{FieldAnalyzer, Side};
 use crate::search::eval::{match_idf, minimum_should_match, minimum_should_match_checked, MatchScorer, QueryCtx};
@@ -611,7 +611,7 @@ enum Plan {
     Ids(Vec<String>),
     /// Documents with a numeric value in [lo, hi].
     Range(String, f64, f64),
-    /// Exact bounds for an integer range query.
+    /// Exact bounds for a numeric or date range query.
     ExactRange(String, f64, f64),
     /// Choose the more selective of two spatial axis ranges. The evaluator
     /// applies both bounds to each point in the candidate document.
@@ -758,19 +758,21 @@ fn plan_range(ctx: &QueryCtx, field: &str, cond: &Map<String, Value>) -> Option<
     if !keys_subset(cond, &["gte", "gt", "lte", "lt", "from", "to", "include_lower", "include_upper", "boost", "_name", "format", "time_zone", "relation"]) {
         return None;
     }
-    let mut def = mapping_field_def(idx, field)?.clone();
-    if let Some(f) = cond.get("format").and_then(|v| v.as_str()) {
-        def.insert("format".to_string(), Value::String(f.to_string()));
-    }
-    let ftype = def.get("type").and_then(|t| t.as_str()).unwrap_or("").to_string();
-    if matches!(ftype.as_str(), "byte" | "short" | "integer") {
-        if let Some((lo, hi)) = ctx.range_prep(field, cond).exact_integer_bounds() {
+    let field_def = mapping_field_def(idx, field)?;
+    let ftype = field_def.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    let is_float = matches!(ftype, "float" | "double" | "half_float");
+    let is_date = ftype == "date";
+    if !is_float {
+        if !is_date && !matches!(ftype, "integer" | "long" | "short" | "byte") {
+            return None;
+        }
+        if let Some((lo, hi)) = ctx.range_prep(field, cond).exact_numeric_bounds() {
             return Some(Plan::ExactRange(field_key(Kind::Numeric, field), lo, hi));
         }
     }
-    let is_date = ftype == "date";
-    if !is_date && !matches!(ftype.as_str(), "integer" | "long" | "short" | "byte" | "float" | "double" | "half_float") {
-        return None;
+    let mut def = field_def.clone();
+    if let Some(f) = cond.get("format").and_then(|v| v.as_str()) {
+        def.insert("format".to_string(), Value::String(f.to_string()));
     }
     let tz = cond.get("time_zone").and_then(|r| r.as_str()).unwrap_or("").to_string();
     let bound = |v: &Value| -> Option<(f64, f64)> {
@@ -785,7 +787,7 @@ fn plan_range(ctx: &QueryCtx, field: &str, cond: &Map<String, Value>) -> Option<
                 Value::String(s) => s.trim().parse::<f64>().ok()?,
                 _ => return None,
             };
-            if !f.is_finite() {
+            if !f.is_finite() || (ftype == "float" && !(f as f32).is_finite()) {
                 return None;
             }
             let slack = (f.abs() * 0.01).max(1.0);
@@ -801,6 +803,11 @@ fn plan_range(ctx: &QueryCtx, field: &str, cond: &Map<String, Value>) -> Option<
         Some(v) => bound(v)?.1,
         None => f64::INFINITY,
     };
+    if is_float {
+        if let Some((lo, hi)) = ctx.range_prep(field, cond).exact_numeric_bounds() {
+            return Some(Plan::ExactRange(field_key(Kind::Numeric, field), lo, hi));
+        }
+    }
     Some(Plan::Range(field_key(Kind::Numeric, field), lo, hi))
 }
 
@@ -1204,21 +1211,27 @@ fn union(a: Vec<u32>, b: &[u32]) -> Vec<u32> {
     out
 }
 
-fn intersect(a: &[u32], b: &[u32]) -> Vec<u32> {
-    let mut out = Vec::with_capacity(a.len().min(b.len()));
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() && j < b.len() {
-        if a[i] < b[j] {
-            i += 1;
-        } else if a[i] > b[j] {
-            j += 1;
-        } else {
-            out.push(a[i]);
-            i += 1;
-            j += 1;
-        }
+/// Keep the intersection in the shorter sorted list's existing allocation.
+fn intersect<T>(short: &mut Vec<u32>, mut long: &[T], doc_num: impl Fn(&T) -> u32) {
+    if short.len() <= long.len() / 16 {
+        // A short list can skip long stretches of postings by seeking forward.
+        short.retain(|&doc| {
+            let skip = long.partition_point(|entry| doc_num(entry) < doc);
+            long = &long[skip..];
+            long.first().is_some_and(|entry| doc_num(entry) == doc)
+        });
+        return;
     }
-    out
+    short.retain(|&doc| {
+        while let Some((entry, rest)) = long.split_first() {
+            let next = doc_num(entry);
+            if next >= doc {
+                return next == doc;
+            }
+            long = rest;
+        }
+        false
+    });
 }
 
 fn live_docs(inv: &InvertedIndex, p: &[(u32, u32)]) -> Vec<u32> {
@@ -1231,10 +1244,117 @@ fn numeric_range(nums: &[(f64, u32)], lo: f64, hi: f64) -> &[(f64, u32)] {
     &nums[start..end.max(start)]
 }
 
-fn range_docs<'a>(inv: &InvertedIndex, entries: impl Iterator<Item = &'a (f64, u32)>) -> Vec<u32> {
-    let mut out: Vec<_> = entries.map(|&(_, doc)| doc).filter(|d| inv.live(*d)).collect();
-    out.sort_unstable();
-    out.dedup();
+fn visit_set_bits(bits: &[u64], mut visit: impl FnMut(usize)) {
+    for (word, mut bits) in bits.iter().copied().enumerate() {
+        while bits != 0 {
+            let pos = word * 64 + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            visit(pos);
+        }
+    }
+}
+
+fn range_docs(inv: &InvertedIndex, entries: &[(f64, u32)]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(entries.len().min(inv.live_count()));
+    let word_count = inv.ids.len().div_ceil(64);
+    if entries.len() <= word_count {
+        out.extend(entries.iter().map(|&(_, doc)| doc).filter(|&doc| inv.live(doc)));
+        out.sort_unstable();
+        out.dedup();
+        return out;
+    }
+
+    // A wide range can touch the same document many times. Enumerate set bits
+    // in document order to deduplicate the matches and feed sorted set operations.
+    let mut matches = vec![0u64; word_count];
+    for &(_, doc) in entries {
+        matches[doc as usize / 64] |= 1 << (doc % 64);
+    }
+    visit_set_bits(&matches, |doc| {
+        let doc = doc as u32;
+        if inv.live(doc) {
+            out.push(doc);
+        }
+    });
+    out
+}
+
+enum Conjunct<'a> {
+    Docs(Vec<u32>),
+    Postings(&'a [(u32, u32)]),
+    Range { column: &'a FieldIndex, lo: f64, hi: f64, entries: &'a [(f64, u32)] },
+}
+
+impl Conjunct<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Docs(docs) => docs.len(),
+            Self::Postings(postings) => postings.len(),
+            Self::Range { entries, .. } => entries.len(),
+        }
+    }
+}
+
+/// Start from the shortest input. A range can clear the marks of the surviving
+/// candidates in value order without materializing and sorting its matches.
+fn run_and(inv: &InvertedIndex, plans: &[Plan]) -> Vec<u32> {
+    let mut inputs = Vec::with_capacity(plans.len());
+    for plan in plans {
+        let input = match plan {
+            Plan::AllDocs => continue,
+            Plan::Any(key, terms) if terms.len() == 1 => {
+                let Some(postings) = inv.fields[key].postings.get(&terms[0]) else { return Vec::new() };
+                Conjunct::Postings(postings)
+            }
+            Plan::Range(key, lo, hi) | Plan::ExactRange(key, lo, hi) => {
+                let column = &inv.fields[key];
+                Conjunct::Range { column, lo: *lo, hi: *hi, entries: numeric_range(&column.nums, *lo, *hi) }
+            }
+            _ => Conjunct::Docs(run(inv, plan)),
+        };
+        if input.len() == 0 {
+            return Vec::new();
+        }
+        inputs.push(input);
+    }
+    inputs.sort_unstable_by_key(Conjunct::len);
+    let mut inputs = inputs.into_iter();
+    let mut out = match inputs.next() {
+        Some(Conjunct::Docs(docs)) => docs,
+        Some(Conjunct::Postings(postings)) => live_docs(inv, postings),
+        Some(Conjunct::Range { entries, .. }) => range_docs(inv, entries),
+        None if plans.is_empty() => return Vec::new(),
+        None => return run(inv, &Plan::AllDocs),
+    };
+    let mut misses = Vec::new();
+    for input in inputs {
+        if out.is_empty() {
+            break;
+        }
+        match input {
+            Conjunct::Docs(docs) => intersect(&mut out, &docs, |&doc| doc),
+            Conjunct::Postings(postings) => intersect(&mut out, postings, |&(doc, _)| doc),
+            Conjunct::Range { column, lo, hi, entries } => {
+                if entries.len() / 4 >= out.len()
+                    && (column.single_numbers.get().is_some() || entries.len() >= column.nums.len() / 16)
+                    && out.iter().all(|&doc| column.len_of(doc) <= 1)
+                {
+                    let values = column.single_numbers();
+                    out.retain(|&doc| values.get(doc as usize).is_some_and(|&value| lo <= value && value <= hi));
+                    continue;
+                }
+                misses.resize(inv.ids.len().div_ceil(64), 0u64);
+                misses.fill(0);
+                for &doc in &out {
+                    misses[doc as usize / 64] |= 1 << (doc % 64);
+                }
+                for &(_, doc) in entries {
+                    misses[doc as usize / 64] &= !(1 << (doc % 64));
+                }
+                out.retain(|&doc| misses[doc as usize / 64] & (1 << (doc % 64)) == 0);
+            }
+        }
+    }
     out
 }
 
@@ -1315,11 +1435,11 @@ fn run(inv: &InvertedIndex, p: &Plan) -> Vec<u32> {
                     None => return Vec::new(),
                 }
             }
-            lists.sort_by_key(|l| l.len());
-            let mut out = live_docs(inv, lists[0]);
-            for l in &lists[1..] {
-                let ds: Vec<u32> = l.iter().map(|e| e.0).collect();
-                out = intersect(&out, &ds);
+            lists.sort_unstable_by_key(|l| l.len());
+            let Some((first, rest)) = lists.split_first() else { return Vec::new() };
+            let mut out = live_docs(inv, first);
+            for postings in rest {
+                intersect(&mut out, postings, |&(doc, _)| doc);
             }
             out
         }
@@ -1340,7 +1460,7 @@ fn run(inv: &InvertedIndex, p: &Plan) -> Vec<u32> {
             (0..f.lens.len() as u32).filter(|d| f.lens[*d as usize] > 0 && inv.live(*d)).collect()
         }
         Plan::Range(k, lo, hi) | Plan::ExactRange(k, lo, hi) => {
-            range_docs(inv, numeric_range(&inv.fields[k].nums, *lo, *hi).iter())
+            range_docs(inv, numeric_range(&inv.fields[k].nums, *lo, *hi))
         }
         Plan::GeoBox(lat, lon, bounds) => {
             let mut out = Vec::new();
@@ -1354,16 +1474,7 @@ fn run(inv: &InvertedIndex, p: &Plan) -> Vec<u32> {
             out.dedup();
             out
         }
-        Plan::And(ps) => {
-            let mut sets: Vec<Vec<u32>> = ps.iter().map(|p| run(inv, p)).collect();
-            sets.sort_by_key(|s| s.len());
-            let mut it = sets.into_iter();
-            let mut out = it.next().unwrap_or_default();
-            for s in it {
-                out = intersect(&out, &s);
-            }
-            out
-        }
+        Plan::And(ps) => run_and(inv, ps),
         Plan::Or(ps) => {
             let mut out = Vec::new();
             for p in ps {
@@ -1400,13 +1511,13 @@ const NO_DOC: u32 = u32::MAX;
 
 /// Doc number per position of the index order (NO_DOC: not indexed), cached
 /// per index content.
-fn order_docs(idx: &Index, inv: &InvertedIndex) -> (std::sync::Arc<Vec<u32>>, bool) {
+fn order_docs(idx: &Index, inv: &InvertedIndex) -> Arc<OrderMap> {
     let last = idx.order.last().and_then(|id| inv.doc_of(id));
     {
         let c = inv.order_map.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(m) = c.as_ref() {
             if m.version == inv.version && m.docs.len() == idx.order.len() && m.last == last {
-                return (m.docs.clone(), m.dups);
+                return Arc::clone(m);
             }
         }
     }
@@ -1423,10 +1534,105 @@ fn order_docs(idx: &Index, inv: &InvertedIndex) -> (std::sync::Arc<Vec<u32>>, bo
             None => NO_DOC,
         })
         .collect();
-    let docs = std::sync::Arc::new(docs);
-    *inv.order_map.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some(crate::model::inverted::OrderMap { version: inv.version, last, docs: docs.clone(), dups });
-    (docs, dups)
+    let order = Arc::new(OrderMap { version: inv.version, last, docs, dups, positions: Default::default() });
+    *inv.order_map.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&order));
+    order
+}
+
+/// Project candidates into index order without scanning the full order map.
+fn candidate_docs_by_position(
+    inv: &InvertedIndex, order: &OrderMap, docs: impl ExactSizeIterator<Item = u32>,
+) -> Option<(Vec<usize>, Vec<u32>)> {
+    let count = docs.len();
+    if count == 0 {
+        return Some((Vec::new(), Vec::new()));
+    }
+    if order.dups || order.docs.len() > u32::MAX as usize || count > order.docs.len() / 4 {
+        return None;
+    }
+    let positions = order.positions.get_or_init(|| {
+        let mut positions = vec![u32::MAX; inv.ids.len()];
+        for (pos, &doc) in order.docs.iter().enumerate() {
+            if doc != NO_DOC {
+                positions[doc as usize] = pos as u32;
+            }
+        }
+        positions
+    });
+    let selected = docs.map(|doc| positions[doc as usize]).filter(|&pos| pos != u32::MAX);
+    let word_count = order.docs.len().div_ceil(64);
+    if count <= word_count / 2 {
+        let mut sorted = Vec::with_capacity(count);
+        sorted.extend(selected);
+        sorted.sort_unstable();
+        return Some(sorted.into_iter().map(|pos| (pos as usize, order.docs[pos as usize])).unzip());
+    }
+
+    // For larger sets, enumerate a packed bitmap already in tie order.
+    let mut bits = vec![0u64; word_count];
+    for pos in selected {
+        bits[pos as usize / 64] |= 1 << (pos % 64);
+    }
+    let mut ordered_positions = Vec::with_capacity(count);
+    let mut ordered_docs = Vec::with_capacity(count);
+    visit_set_bits(&bits, |pos| {
+        ordered_positions.push(pos);
+        ordered_docs.push(order.docs[pos]);
+    });
+    Some((ordered_positions, ordered_docs))
+}
+
+fn candidate_docs(inv: &InvertedIndex, plan: &Plan, order: &OrderMap) -> (Vec<usize>, Vec<u32>) {
+    let bits = match plan {
+        Plan::AllDocs => None,
+        Plan::Any(key, terms) => {
+            let postings = &inv.fields[key].postings;
+            if let [term] = terms.as_ref() {
+                let entries = postings.get(term).map_or(&[][..], Vec::as_slice);
+                if let Some(candidates) = candidate_docs_by_position(inv, order, entries.iter().map(|&(doc, _)| doc)) {
+                    return candidates;
+                }
+            }
+            // Visit postings directly for membership, without sorting or
+            // deduplicating their document numbers.
+            let mut bits = vec![false; inv.ids.len()];
+            let entries = terms.iter().filter_map(|term| postings.get(term)).flatten();
+            for &(doc, _) in entries {
+                if inv.live(doc) {
+                    bits[doc as usize] = true;
+                }
+            }
+            Some(bits)
+        }
+        Plan::Range(key, lo, hi) | Plan::ExactRange(key, lo, hi) => {
+            let mut bits = vec![false; inv.ids.len()];
+            for &(_, doc) in numeric_range(&inv.fields[key].nums, *lo, *hi) {
+                if inv.live(doc) {
+                    bits[doc as usize] = true;
+                }
+            }
+            Some(bits)
+        }
+        Plan::GeoBox(lat, lon, bounds) => {
+            let mut bits = vec![false; inv.ids.len()];
+            visit_geo_box_docs(inv, lat, lon, *bounds, |doc| bits[doc as usize] = true);
+            Some(bits)
+        }
+        _ => {
+            let docs = run(inv, plan);
+            if let Some(candidates) = candidate_docs_by_position(inv, order, docs.iter().copied()) {
+                return candidates;
+            }
+            let mut bits = vec![false; inv.ids.len()];
+            for doc in docs {
+                bits[doc as usize] = true;
+            }
+            Some(bits)
+        }
+    };
+    order.docs.iter().copied().enumerate()
+        .filter(|&(_, doc)| doc != NO_DOC && bits.as_ref().is_none_or(|b| b[doc as usize]))
+        .unzip()
 }
 
 /// A top-level `match` the postings answer exactly (see [`match_results`]).
@@ -1436,6 +1642,16 @@ struct DirectMatch {
     qtokens: Arc<[String]>,
     required: usize,
     boost: f64,
+}
+
+impl DirectMatch {
+    fn membership_is_exact(&self, plan: &Plan) -> bool {
+        match plan {
+            Plan::Any(..) => self.required == 1,
+            Plan::All(..) => self.required == self.qtokens.len(),
+            _ => false,
+        }
+    }
 }
 
 /// The direct form of a top-level `match` query: the evaluator would score
@@ -1494,37 +1710,99 @@ fn prepare_match<'a>(inv: &'a InvertedIndex, dm: &DirectMatch) -> PreparedMatch<
     PreparedMatch { field: f, lists, idfs, scorer }
 }
 
-/// [`DirectMatch`] results of the documents `docs`.
-fn match_results(inv: &InvertedIndex, dm: &DirectMatch, docs: impl Iterator<Item = u32>) -> Vec<(bool, f64)> {
-    let prepared = prepare_match(inv, dm);
-    // postings are sorted by doc and the documents come mostly ascending:
-    // continue where each list was left
-    let mut at = vec![0usize; prepared.lists.len()];
-    docs.map(|doc| {
-        let frequencies = prepared.lists.iter().zip(&mut at).map(|(list, cursor)| {
-            match list {
-                Some(p) => {
-                    let mut i = *cursor;
-                    if i >= p.len() || p[i].0 > doc {
-                        i = p.partition_point(|e| e.0 < doc);
-                    } else {
-                        while i < p.len() && p[i].0 < doc {
-                            i += 1;
+impl PreparedMatch<'_> {
+    fn score_doc(&self, doc: u32) -> (bool, f64) {
+        let frequencies = self.lists.iter().map(|list| tf_of(*list, doc) as usize);
+        self.scorer.score(self.field.len_of(doc) as usize, frequencies, |i| self.idfs[i])
+    }
+
+    fn scores<'a>(&'a self, docs: impl Iterator<Item = u32> + 'a) -> impl Iterator<Item = (bool, f64)> + 'a {
+        // Reuse the position in each posting list when document numbers
+        // advance, and seek again when index order moves backwards.
+        let mut at = vec![0usize; self.lists.len()];
+        docs.map(move |doc| {
+            let frequencies = self.lists.iter().zip(&mut at).map(|(list, cursor)| {
+                match list {
+                    Some(p) => {
+                        let mut i = *cursor;
+                        if i >= p.len() || p[i].0 > doc {
+                            i = p.partition_point(|e| e.0 < doc);
+                        } else {
+                            while i < p.len() && p[i].0 < doc {
+                                i += 1;
+                            }
+                        }
+                        *cursor = i;
+                        if i < p.len() && p[i].0 == doc {
+                            p[i].1 as usize
+                        } else {
+                            0
                         }
                     }
-                    *cursor = i;
-                    if i < p.len() && p[i].0 == doc {
-                        p[i].1 as usize
-                    } else {
-                        0
-                    }
+                    None => 0,
                 }
-                None => 0,
-            }
-        });
-        prepared.scorer.score(prepared.field.len_of(doc) as usize, frequencies, |i| prepared.idfs[i])
-    })
-    .collect()
+            });
+            self.scorer.score(self.field.len_of(doc) as usize, frequencies, |i| self.idfs[i])
+        })
+    }
+}
+
+/// [`DirectMatch`] results of the documents `docs`.
+fn match_results(inv: &InvertedIndex, dm: &DirectMatch, docs: impl Iterator<Item = u32>) -> Vec<(bool, f64)> {
+    prepare_match(inv, dm).scores(docs).collect()
+}
+
+fn frequent_match_candidates(idx: &Index, inv: &InvertedIndex, dm: &DirectMatch) -> Option<Candidates> {
+    match dm.qtokens.as_ref() {
+        [term] => dense_match_candidates(idx, inv, dm, [term]),
+        [first, second] => dense_match_candidates(idx, inv, dm, [first, second]),
+        _ => None,
+    }
+}
+
+/// Collect a small number of dense posting lists into one frequency row per
+/// document. In index order, the same lookup selects and scores each candidate.
+#[inline(never)]
+fn dense_match_candidates<const N: usize>(
+    idx: &Index, inv: &InvertedIndex, dm: &DirectMatch, terms: [&String; N],
+) -> Option<Candidates> {
+    let field = &inv.fields[&dm.key];
+    let lists = terms.map(|term| field.postings.get(term));
+    // The table costs a word per term and document, including dead numbers.
+    if lists.iter().any(|p| p.is_none_or(|list| list.len() <= inv.ids.len() / 8)) {
+        return None;
+    }
+    let required = dm.required.min(N);
+    let order = order_docs(idx, inv);
+    let mut capacity = if required > 1 { order.docs.len() } else { 0 };
+    let mut frequencies = vec![[0u32; N]; inv.ids.len()];
+    let mut idfs = [0.0; N];
+    for (i, (term, postings)) in terms.into_iter().zip(lists).enumerate() {
+        let postings = postings?;
+        for &(doc, freq) in postings {
+            frequencies[doc as usize][i] = freq;
+        }
+        let df = cached_df(inv, &dm.key, term, postings);
+        idfs[i] = match_idf(field.docs_with, df);
+        capacity = if required > 1 { capacity.min(df) } else { capacity.saturating_add(df) };
+    }
+    let capacity = capacity.min(order.docs.len());
+    let scorer = MatchScorer::new(&dm.def, "text", dm.required, dm.boost, field.docs_with, field.sum_len as usize);
+    let mut positions = Vec::with_capacity(capacity);
+    let mut docs = Vec::with_capacity(capacity);
+    let mut results = Vec::with_capacity(capacity);
+    for (pos, &doc) in order.docs.iter().enumerate() {
+        if doc == NO_DOC {
+            continue;
+        }
+        let freqs = frequencies[doc as usize];
+        if freqs.iter().filter(|&&freq| freq != 0).count() >= required {
+            positions.push(pos);
+            docs.push(doc);
+            results.push(scorer.score(field.len_of(doc) as usize, freqs.into_iter().map(|freq| freq as usize), |i| idfs[i]));
+        }
+    }
+    Some(Candidates { positions, results: Some(results), dup_ids: order.dups, docs, version: inv.version })
 }
 
 /// A top-level `range` on a numeric or date field: decided per candidate
@@ -1797,7 +2075,7 @@ fn direct_query(ctx: &QueryCtx, q: &Map<String, Value>) -> Option<Direct> {
 enum Prepared<'a> {
     Match(PreparedMatch<'a>),
     MultiMatch {
-        clauses: Vec<Prepared<'a>>,
+        clauses: Vec<PreparedMatch<'a>>,
         most_fields: bool,
         tie_breaker: f64,
         boost: f64,
@@ -1821,12 +2099,20 @@ enum PreparedScore<'a> {
     Script { query: crate::search::script_ctx::ScriptScore<'a>, key: u64 },
 }
 
-fn prepare<'a>(ctx: &QueryCtx, inv: &'a InvertedIndex, d: &'a Direct, preps: &mut Vec<std::rc::Rc<crate::search::eval::RangePrep>>) -> Option<Prepared<'a>> {
+fn prepare<'a>(
+    ctx: &QueryCtx, inv: &'a InvertedIndex, d: &'a Direct, candidate_matched: bool,
+    preps: &mut Vec<std::rc::Rc<crate::search::eval::RangePrep>>,
+) -> Option<Prepared<'a>> {
+    if candidate_matched {
+        if let Some(boost) = d.candidate_score() {
+            return Some(Prepared::All { boost });
+        }
+    }
     Some(match d {
         Direct::Match(dm) => Prepared::Match(prepare_match(inv, dm)),
         Direct::MultiMatch { clauses, most_fields, tie_breaker, boost } => {
             Prepared::MultiMatch {
-                clauses: clauses.iter().map(|dm| Prepared::Match(prepare_match(inv, dm))).collect(),
+                clauses: clauses.iter().map(|dm| prepare_match(inv, dm)).collect(),
                 most_fields: *most_fields,
                 tie_breaker: *tie_breaker,
                 boost: *boost,
@@ -1849,7 +2135,7 @@ fn prepare<'a>(ctx: &QueryCtx, inv: &'a InvertedIndex, d: &'a Direct, preps: &mu
             field: parse_key(key).1, column: &inv.fields[key], boost: *boost,
         },
         Direct::ConstantScore { filter, boost } => Prepared::ConstantScore {
-            filter: Box::new(prepare(ctx, inv, filter, preps)?),
+            filter: Box::new(prepare(ctx, inv, filter, candidate_matched, preps)?),
             boost: *boost,
         },
         Direct::Terms { key, terms, boost } => {
@@ -1866,7 +2152,7 @@ fn prepare<'a>(ctx: &QueryCtx, inv: &'a InvertedIndex, d: &'a Direct, preps: &mu
         }
         Direct::All { boost } => Prepared::All { boost: *boost },
         Direct::Scored { kind, body, inner, plan } => {
-            let inner = Box::new(prepare(ctx, inv, inner, preps)?);
+            let inner = Box::new(prepare(ctx, inv, inner, candidate_matched, preps)?);
             let score = if let Some(plan) = plan {
                 PreparedScore::Function(plan.prepare(|field| match field {
                     ScoreField::Number(field) => inv.fields.get(&field_key(Kind::ScoreNumber, field))
@@ -1885,11 +2171,14 @@ fn prepare<'a>(ctx: &QueryCtx, inv: &'a InvertedIndex, d: &'a Direct, preps: &mu
             Prepared::Scored { score, inner }
         }
         Direct::Bool(b) => {
-            let mut all = |v: &'a [Direct]| -> Option<Vec<Prepared<'a>>> { v.iter().map(|d| prepare(ctx, inv, d, preps)).collect() };
-            let must = all(&b.must)?;
-            let filter = all(&b.filter)?;
-            let should = all(&b.should)?;
-            let must_not = all(&b.must_not)?;
+            let mut all = |v: &'a [Direct], matched| -> Option<Vec<Prepared<'a>>> {
+                v.iter().map(|d| prepare(ctx, inv, d, matched, preps)).collect()
+            };
+            // The intersection proves membership in each mandatory plan.
+            let must = all(&b.must, candidate_matched)?;
+            let filter = all(&b.filter, candidate_matched)?;
+            let should = all(&b.should, false)?;
+            let must_not = all(&b.must_not, false)?;
             Prepared::Bool { b, must, filter, should, must_not }
         }
     })
@@ -1905,35 +2194,46 @@ fn tf_of(list: Option<&Vec<(u32, u32)>>, doc: u32) -> u32 {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct MultiMatchScore {
+    matched: bool,
+    best: f64,
+    sum: f64,
+}
+
+impl MultiMatchScore {
+    fn add(&mut self, (matched, score): (bool, f64)) {
+        if matched {
+            self.matched = true;
+            self.sum += score;
+            if score > self.best {
+                self.best = score;
+            }
+        }
+    }
+
+    fn finish(self, most_fields: bool, tie_breaker: f64, boost: f64) -> (bool, f64) {
+        if !self.matched {
+            (false, 0.0)
+        } else if most_fields {
+            (true, self.sum * boost)
+        } else {
+            let other = self.sum - self.best;
+            (true, (self.best + tie_breaker * other) * boost)
+        }
+    }
+}
+
 /// The evaluator's result for document `doc` (None: undecidable here).
 fn direct_result(idx: &Index, inv: &InvertedIndex, ctx: &QueryCtx, preps: &[&crate::search::eval::RangePrep], p: &Prepared, doc: u32) -> Option<(bool, f64)> {
     Some(match p {
-        Prepared::Match(prepared) => {
-            let frequencies = prepared.lists.iter().map(|list| tf_of(*list, doc) as usize);
-            prepared.scorer.score(prepared.field.len_of(doc) as usize, frequencies, |i| prepared.idfs[i])
-        }
+        Prepared::Match(prepared) => prepared.score_doc(doc),
         Prepared::MultiMatch { clauses, most_fields, tie_breaker, boost } => {
-            let mut matched = false;
-            let mut best = 0.0f64;
-            let mut sum = 0.0f64;
-            for c in clauses {
-                let (m, s) = direct_result(idx, inv, ctx, preps, c, doc)?;
-                if m {
-                    matched = true;
-                    sum += s;
-                    if s > best {
-                        best = s;
-                    }
-                }
+            let mut score = MultiMatchScore::default();
+            for clause in clauses {
+                score.add(clause.score_doc(doc));
             }
-            if !matched {
-                (false, 0.0)
-            } else if *most_fields {
-                (true, sum * *boost)
-            } else {
-                let other = sum - best;
-                (true, (best + *tie_breaker * other) * *boost)
-            }
+            score.finish(*most_fields, *tie_breaker, *boost)
         }
         Prepared::Range { field, prep } => {
             let raw = inv.ids.get(doc as usize)?.as_ref().and_then(|id| idx.doc_values.get(id)).and_then(|dv| dv.get(*field));
@@ -2058,7 +2358,10 @@ fn direct_results(idx: &Index, inv: &InvertedIndex, d: &Direct, docs: &[u32]) ->
     let ctx = QueryCtx::new(idx, "", &NULL);
     // range bounds (and `now`) prepared once per request
     let mut owned = Vec::new();
-    let p = prepare(&ctx, inv, d, &mut owned)?;
+    let p = prepare(&ctx, inv, d, true, &mut owned)?;
+    if let Prepared::MultiMatch { clauses, most_fields, tie_breaker, boost } = &p {
+        return Some(multi_match_results(clauses, docs, *most_fields, *tie_breaker, *boost));
+    }
     let preps: Vec<&crate::search::eval::RangePrep> = owned.iter().map(|r| &**r).collect();
     if docs.len() < 8192 {
         return docs.iter().map(|&doc| direct_result(idx, inv, &ctx, &preps, &p, doc)).collect();
@@ -2077,6 +2380,33 @@ fn direct_results(idx: &Index, inv: &InvertedIndex, d: &Direct, docs: &[u32]) ->
             Some(())
         })?;
     Some(results)
+}
+
+/// Score one field at a time so its posting cursors advance across candidates.
+/// Accumulate each document's field scores in query order.
+fn multi_match_results(
+    clauses: &[PreparedMatch<'_>], docs: &[u32], most_fields: bool, tie_breaker: f64, boost: f64,
+) -> Vec<(bool, f64)> {
+    let score_chunk = |docs: &[u32]| {
+        let mut scores = vec![MultiMatchScore::default(); docs.len()];
+        for clause in clauses {
+            for (score, field_score) in scores.iter_mut().zip(clause.scores(docs.iter().copied())) {
+                score.add(field_score);
+            }
+        }
+        scores.into_iter().map(move |score| score.finish(most_fields, tie_breaker, boost))
+    };
+    if docs.len() < 8192 {
+        return score_chunk(docs).collect();
+    }
+    use rayon::prelude::*;
+    let mut results = vec![(false, 0.0); docs.len()];
+    results.par_chunks_mut(4096).zip(docs.par_chunks(4096)).for_each(|(results, docs)| {
+        for (result, score) in results.iter_mut().zip(score_chunk(docs)) {
+            *result = score;
+        }
+    });
+    results
 }
 
 /// For a constant-score query matching the entire index, returns its score
@@ -2102,14 +2432,22 @@ pub fn match_all_page_score(idx: &Index, query: &Map<String, Value>) -> Option<f
         if !inv.missing.is_empty() || inv.live_count() != idx.docs.len() {
             return None;
         }
-        let (order, duplicate_ids) = order_docs(idx, inv);
-        (!duplicate_ids && !order.contains(&NO_DOC)).then_some(score as f64)
+        let order = order_docs(idx, inv);
+        (!order.dups && !order.docs.contains(&NO_DOC)).then_some(score as f64)
     })
 }
 
 /// The documents `query` can match, or None when every document has to be
 /// evaluated (unsupported query, or documents without doc values).
 pub fn candidates(idx: &Index, query: &Map<String, Value>, extra_values: bool) -> Option<Candidates> {
+    search_candidates(idx, query, extra_values, true)
+}
+
+/// For field-sorted searches that omit scores, exact posting plans need only
+/// establish which documents match.
+pub(crate) fn search_candidates(
+    idx: &Index, query: &Map<String, Value>, extra_values: bool, needs_scores: bool,
+) -> Option<Candidates> {
     if disabled() || extra_values || idx.uuid.is_empty() {
         return None;
     }
@@ -2117,7 +2455,7 @@ pub fn candidates(idx: &Index, query: &Map<String, Value>, extra_values: bool) -
         // no query: every document, score 1 (`QueryCtx::eval`)
         let mut all = Map::new();
         all.insert("match_all".to_string(), Value::Object(Map::new()));
-        return candidates(idx, &all, extra_values);
+        return search_candidates(idx, &all, extra_values, needs_scores);
     }
     let ctx = QueryCtx::new(idx, "", &NULL);
     // the query is borrowed for the whole call: node addresses are stable
@@ -2129,6 +2467,13 @@ pub fn candidates(idx: &Index, query: &Map<String, Value>, extra_values: bool) -
     });
     PLANS.with(|m| *m.borrow_mut() = None);
     let (p, direct, general) = planned?;
+    let membership_only = !needs_scores && (direct.as_ref().is_some_and(|dm| dm.membership_is_exact(&p))
+        || match (&general, &p) {
+            (Some(Direct::MultiMatch { clauses, .. }), Plan::Or(parts)) => {
+                clauses.iter().zip(parts).all(|(dm, plan)| dm.membership_is_exact(plan))
+            }
+            _ => false,
+        });
     let mut keys = Vec::new();
     p.keys(&mut keys);
     if let Some(g) = &general {
@@ -2138,42 +2483,17 @@ pub fn candidates(idx: &Index, query: &Map<String, Value>, extra_values: bool) -
         if keys.iter().any(|k| inv.fields[k].non_numeric) {
             return None;
         }
-        let bits = if matches!(p, Plan::AllDocs) {
-            None
-        } else {
-            let mut bits = vec![false; inv.ids.len()];
-            if let Plan::Any(key, terms) = &p {
-                // We only need membership here. Visit the postings directly
-                // instead of sorting and deduplicating their document numbers.
-                let postings = &inv.fields[key].postings;
-                let entries = terms.iter().filter_map(|term| postings.get(term)).flatten();
-                for &(doc, _) in entries {
-                    if inv.live(doc) {
-                        bits[doc as usize] = true;
-                    }
-                }
-            } else if let Plan::Range(key, lo, hi) | Plan::ExactRange(key, lo, hi) = &p {
-                for &(_, doc) in numeric_range(&inv.fields[key].nums, *lo, *hi) {
-                    if inv.live(doc) {
-                        bits[doc as usize] = true;
-                    }
-                }
-            } else if let Plan::GeoBox(lat, lon, bounds) = &p {
-                visit_geo_box_docs(inv, lat, lon, *bounds, |doc| bits[doc as usize] = true);
-            } else {
-                for doc in run(inv, &p) {
-                    bits[doc as usize] = true;
-                }
+        if !membership_only {
+            if let Some(candidates) = direct.as_ref().and_then(|dm| frequent_match_candidates(idx, inv, dm)) {
+                return Some(candidates);
             }
-            Some(bits)
-        };
-        let (order, dup_ids) = order_docs(idx, inv);
-        let (positions, docs): (Vec<usize>, Vec<u32>) = order
-            .iter()
-            .copied()
-            .enumerate()
-            .filter(|&(_, doc)| doc != NO_DOC && bits.as_ref().is_none_or(|b| b[doc as usize]))
-            .unzip();
+        }
+        let order = order_docs(idx, inv);
+        let (positions, docs) = candidate_docs(inv, &p, &order);
+        if membership_only {
+            let results = Some(vec![(true, 0.0); docs.len()]);
+            return Some(Candidates { positions, results, dup_ids: order.dups, docs, version: inv.version });
+        }
         let mut results = direct.as_ref().map(|dm| match_results(inv, dm, docs.iter().copied()));
         if let Some(g) = &general {
             results = direct_results(idx, inv, g, &docs);
@@ -2187,7 +2507,7 @@ pub fn candidates(idx: &Index, query: &Map<String, Value>, extra_values: bool) -
                 results = Some(vec![(true, boost); docs.len()]);
             }
         }
-        Some(Candidates { positions, results, dup_ids, docs, version: inv.version })
+        Some(Candidates { positions, results, dup_ids: order.dups, docs, version: inv.version })
     })
 }
 
@@ -2221,9 +2541,9 @@ pub fn doc_numbers_at(idx: &Index, positions: impl Iterator<Item = usize>) -> Op
         return None;
     }
     with_index(idx, &[], |inv| {
-        let (order, _) = order_docs(idx, inv);
+        let order = order_docs(idx, inv);
         let nums: Option<Vec<u32>> = positions
-            .map(|i| order.get(i).copied().filter(|d| *d != NO_DOC))
+            .map(|i| order.docs.get(i).copied().filter(|d| *d != NO_DOC))
             .collect();
         nums.map(|n| (inv.version, n))
     })
