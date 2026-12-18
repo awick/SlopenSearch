@@ -1022,7 +1022,12 @@ fn plan_node(ctx: &QueryCtx, q: &Map<String, Value>) -> Option<Plan> {
                     let def = mapping_field_def(idx, field)?;
                     let parsed = crate::search::eval::parse_term_value(&ftype, def, &nval).ok()?;
                     let v = parsed.first()?.as_f64()?;
-                    Some(Plan::ExactRange(field_key(Kind::Numeric, field), v, v))
+                    let key = field_key(Kind::Numeric, field);
+                    if v == 0.0 && ftype != "scaled_float" {
+                        // The range returns both signs. The evaluator checks the sign.
+                        return Some(Plan::Range(key, v, v));
+                    }
+                    Some(Plan::ExactRange(key, v, v))
                 }
                 _ => None,
             }

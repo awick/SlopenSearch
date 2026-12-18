@@ -414,6 +414,17 @@ func numericEqual(a, b any) bool {
 	return aok && bok && af == bf
 }
 
+func numericTermEqual(ftype string, value, term any) bool {
+	switch ftype {
+	case "float", "double", "half_float":
+		v, vok := jsonv.ToFloat(value)
+		t, tok := jsonv.ToFloat(term)
+		return vok && tok && math.Float64bits(v) == math.Float64bits(t)
+	default:
+		return numericEqual(value, term)
+	}
+}
+
 func numericLess(a, b any) int {
 	if ua, ok := a.(uint64); ok {
 		var ub uint64
@@ -1074,7 +1085,7 @@ func (c *QueryCtx) evalTerm(field string, raw any, boost float64) (bool, float64
 		}
 		for _, v := range vals {
 			for _, p := range parsed {
-				if numericEqual(v, p) {
+				if numericTermEqual(ftype, v, p) {
 					return true, boost, nil
 				}
 				if fuzz > 0 {
@@ -1239,7 +1250,7 @@ func (c *QueryCtx) evalTerms(field string, raw map[string]any, boost float64) (b
 					}
 					continue
 				}
-				if numericEqual(v, parsed[0]) {
+				if numericTermEqual(ftype, v, parsed[0]) {
 					ok2 = true
 					break
 				}

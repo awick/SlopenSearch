@@ -213,7 +213,7 @@ type DirectFilter struct {
 }
 
 // PrepareDirectFilter builds a DirectFilter when query is either:
-//   - a bare numeric/date `range` query on a column-backed field, or
+//   - a bare numeric `term` or numeric/date `range` on a column-backed field, or
 //   - a `bool` query containing ONLY `filter` clauses (each a keyword term/terms
 //     or a column-backed numeric/date range).
 func PrepareDirectFilter(idx *model.Index, query map[string]any) (*DirectFilter, bool) {
@@ -259,39 +259,45 @@ func PrepareDirectFilter(idx *model.Index, query map[string]any) (*DirectFilter,
 				boost = b
 			}
 		}
-		if v, ok := jsonv.ToFloat(val); ok && !math.IsNaN(v) && !math.IsInf(v, 0) {
-			if _, nested := nestedAncestorPath(idx, field); !nested {
-				if def, mapped := mapping.FieldDef(idx, field); mapped && !(def["index"] == false && def["doc_values"] == false) {
-					ftype, _ := def["type"].(string)
-					floating, numeric := ordinalNumericType(ftype)
-					if numeric && ftype != "date" && ftype != "date_nanos" {
-						if !floating && v != math.Trunc(v) {
-							return nil, false
-						}
-						if col := idx.SortNumericColumn(field, floating); col != nil && col.AllSingle() {
-							pred := &DirectRangePred{
-								Field:     field,
-								Col:       col,
-								Floating:  floating,
-								HasLower:  true,
-								LowerIncl: true,
-								LowerInt:  int64(v),
-								LowerFlt:  v,
-								HasUpper:  true,
-								UpperIncl: true,
-								UpperInt:  int64(v),
-								UpperFlt:  v,
-								Boost:     boost,
-							}
-							return &DirectFilter{
-								Ranges: []*DirectRangePred{pred},
-								Score:  boost,
-							}, true
-						}
-					}
-				}
-			}
+		if _, nested := nestedAncestorPath(idx, field); nested {
+			return nil, false
 		}
+		def, mapped := mapping.FieldDef(idx, field)
+		if !mapped || (def["index"] == false && def["doc_values"] == false) {
+			return nil, false
+		}
+		ftype, _ := def["type"].(string)
+		floating, numeric := ordinalNumericType(ftype)
+		if !numeric || ftype == "date" || ftype == "date_nanos" || (!floating && hasFractionalNumericValue(val)) {
+			return nil, false
+		}
+		parsed, err := parseTermValue(ftype, def, val)
+		if err != nil {
+			return nil, false
+		}
+		pred := &DirectRangePred{
+			Field: field, Floating: floating, Boost: boost,
+			HasLower: true, LowerIncl: true, HasUpper: true, UpperIncl: true,
+		}
+		if floating {
+			v, ok := jsonv.ToFloat(parsed[0])
+			// A range comparison treats both signs of zero as equal.
+			if !ok || math.IsNaN(v) || math.IsInf(v, 0) || (v == 0 && ftype != "scaled_float") {
+				return nil, false
+			}
+			pred.LowerFlt, pred.UpperFlt = v, v
+		} else {
+			v, ok := jsonv.ToInt64(parsed[0])
+			if !ok {
+				return nil, false
+			}
+			pred.LowerInt, pred.UpperInt = v, v
+		}
+		pred.Col = idx.SortNumericColumn(field, floating)
+		if pred.Col == nil || !pred.Col.AllSingle() {
+			return nil, false
+		}
+		return &DirectFilter{Ranges: []*DirectRangePred{pred}, Score: boost}, true
 	}
 	// bool.filter only
 	bm, isBool := query["bool"].(map[string]any)

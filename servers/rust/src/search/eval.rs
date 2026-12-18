@@ -302,6 +302,16 @@ pub fn numeric_equal(a: &Value, b: &Value) -> bool {
     }
 }
 
+fn numeric_term_equal(ftype: &str, value: &Value, term: &Value) -> bool {
+    if matches!(ftype, "float" | "double" | "half_float") {
+        return match (to_f64(value), to_f64(term)) {
+            (Some(v), Some(t)) => v.to_bits() == t.to_bits(),
+            _ => false,
+        };
+    }
+    numeric_equal(value, term)
+}
+
 fn cmp_ord(a: &Value, b: &Value) -> Option<i32> {
     if let (Value::Number(na), Value::Number(nb)) = (a, b) {
         if na.as_i64().is_some() && nb.as_i64().is_some() {
@@ -1500,7 +1510,7 @@ impl<'a> QueryCtx<'a> {
                     .map_err(|_| typed_value_error(self.idx, &ftype, &val))?;
                 for v in &vals {
                     for p in &parsed {
-                        if numeric_equal(v, p) {
+                        if numeric_term_equal(&ftype, v, p) {
                             return Ok((true, boost));
                         }
                         if fuzz > 0 {
@@ -1657,7 +1667,7 @@ impl<'a> QueryCtx<'a> {
                                 continue;
                             }
                         }
-                        if numeric_equal(v, &parsed[0]) {
+                        if numeric_term_equal(&ftype, v, &parsed[0]) {
                             matched = true;
                             break;
                         }

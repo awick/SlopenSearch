@@ -281,6 +281,21 @@ def test_float_precision_queries(client, index_factory, ftype, term_hits, point_
     assert len(_ids(client, idx, {"range": {"f": {"gte": 0.1, "lte": 0.1}}})) == point_range_hits
 
 
+@pytest.mark.parametrize("ftype", ["float", "double", "half_float", "scaled_float"])
+def test_floating_term_queries_distinguish_signed_zero(client, index_factory, ftype):
+    field = {"type": ftype}
+    if ftype == "scaled_float":
+        field["scaling_factor"] = 100
+    idx = _mk(index_factory, {"properties": {"f": field}})
+    assert _put(client, idx, {"f": -0.0}, "negative").status_code == 201
+    assert _put(client, idx, {"f": 0.0}, "positive").status_code == 201
+
+    for value, doc_id in [(-0.0, "negative"), ("-0.0", "negative"), (0.0, "positive")]:
+        expected = ["negative", "positive"] if ftype == "scaled_float" else [doc_id]
+        assert _ids(client, idx, {"term": {"f": value}}) == expected
+        assert _ids(client, idx, {"terms": {"f": [value]}}) == expected
+
+
 @pytest.mark.parametrize(
     "op,half_hits,double_hits",
     [("gt", [], []), ("gte", [], ["1"]), ("lt", ["1"], []), ("lte", ["1"], ["1"])],
@@ -519,6 +534,17 @@ def test_long_precision_beyond_double(client, index_factory):
     assert _ids(client, idx, {"term": {"f": 9007199254740993}}) == ["1"]
     assert _ids(client, idx, {"term": {"f": 9007199254740992}}) == []
     assert _dv(client, idx, "f") == {"1": [9007199254740993]}
+
+
+def test_long_term_at_precision_boundaries(client, index_factory):
+    idx = _mk(index_factory, {"properties": {"f": {"type": "long"}}})
+    values = [-2**63, -2**53 - 1, -2**53, 2**53, 2**53 + 1, 2**63 - 1]
+    for pos, value in enumerate(values):
+        assert _put(client, idx, {"f": value}, str(pos)).status_code == 201
+
+    for pos, value in enumerate(values):
+        for query_value in (value, str(value)):
+            assert _ids(client, idx, {"term": {"f": query_value}}) == [str(pos)]
 
 
 # =========================================================================== keyword
