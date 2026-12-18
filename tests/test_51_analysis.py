@@ -1957,6 +1957,17 @@ def test_multi_match_honors_explicit_analyzer(client, index_factory, kind):
     assert _ids(client, name, {"multi_match": {**query, "analyzer": "whitespace"}}) == ["1"]
 
 
+@pytest.mark.parametrize("kind,text", [("phrase", "Foo Bar"), ("phrase_prefix", "Foo B"), ("bool_prefix", "Foo B")])
+def test_multi_match_phrase_and_prefix_honor_explicit_analyzer(client, index_factory, kind, text):
+    field = {"type": "text", "analyzer": "whitespace", "search_analyzer": "keyword", "search_quote_analyzer": "keyword"}
+    name = index_factory(mappings={"properties": {"a": field, "b": field}})
+    response = client.put(f"/{name}/_doc/1", json={"a": "Foo Bar", "b": "Baz Qux"}, params={"refresh": "true"})
+    assert response.status_code == 201, response.text
+    query = {"query": text, "fields": ["a", "b"], "type": kind}
+    assert _ids(client, name, {"multi_match": query}) == []
+    assert _ids(client, name, {"multi_match": {**query, "analyzer": "whitespace"}}) == ["1"]
+
+
 def test_lowercase_normalizer_builtin_on_keyword(client, index_factory):
     name = index_factory(mappings={"properties": {"k": {"type": "keyword", "normalizer": "lowercase"}}})
     client.put(f"/{name}/_doc/1", json={"k": "MiXeD Case"}, params={"refresh": "true"})
