@@ -42,6 +42,18 @@ Verified on 2026-12-17 against OpenSearch 3.9.0 reference recordings:
 Both servers persist state to disk by default (`SLOP_DATA_DIR`, default `./data`) with crash-safe
 WAL + snapshots and survive `SIGKILL`; pass `SLOP_IN_MEMORY=true` for ephemeral in-memory runs.
 
+### Recent compatibility improvements
+
+Andy Wick (`@awick`) contributed these fixes to both servers.
+
+- Legacy index templates keep their mappings isolated from changes to individual indices. They
+  preserve list-valued settings, and `GET /_template` returns nested settings. [PR #6](https://github.com/ksimonm/SlopenSearch/pull/6)
+- Mappings accept string booleans and handle root `enabled`, dotted field names and `copy_to`
+  targets, and dynamic templates without an explicit type. [PR #7](https://github.com/ksimonm/SlopenSearch/pull/7)
+- Cross-index aggregations use each document's own index and mapping. Histogram buckets count each
+  document once, IP ties sort by address, and text fields without fielddata fail only the affected
+  shards when partial results are allowed. [PR #8](https://github.com/ksimonm/SlopenSearch/pull/8)
+
 ## Performance
 
 ### GeoNames 120k vs OpenSearch 3.9.0
@@ -115,6 +127,26 @@ durable WAL, 10/10 totals & aggs parity, `recall@10 = 1.000` for both servers):
 Full benchmark methodology, reproduction commands and historical runs live in
 [bench/README.md](bench/README.md) and [`bench/history.jsonl`](bench/history.jsonl).
 Architecture notes: [docs/engine-design.md](docs/engine-design.md).
+
+### Rust indexed queries and sorted pagination
+
+On 2026-12-18, a single HTTP client alternated requests between Rust release builds `ce3f84a`
+and `2ce5dfe` on an Intel Core i7-11850H with four pinned CPUs per server. Both builds indexed
+the same 50,000 synthetic documents. Each query requested 10 hits and exact totals with source
+retrieval and request caching disabled. Both builds returned identical `hits` objects across all
+72 query variants.
+
+| Workload | Baseline p50 (ms) | Optimized p50 (ms) | Latency reduction |
+|---|---:|---:|---:|
+| `match` on a frequent term | 1.319 | 1.039 | 21.2% |
+| `multi_match` across title and body | 0.626 | 0.509 | 18.8% |
+| Tag `term` and date `range` filters | 0.852 | 0.546 | 36.0% |
+| Standalone date `range` | 6.093 | 0.763 | 87.5% |
+| Ascending `seq` sort with `from: 5000` and `track_scores: true` | 19.176 | 1.456 | 92.4% |
+| Ascending `seq` sort with `search_after: [7000]` and `track_scores: true` | 45.186 | 1.305 | 97.1% |
+
+The optimized build passed all 17 Rust unit tests. Both builds passed 7,226 single-node REST
+tests and reproduced the same five failures in numeric `term` queries and required bulk routing.
 
 ## Quick start
 
