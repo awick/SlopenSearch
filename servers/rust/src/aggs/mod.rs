@@ -179,10 +179,12 @@ fn doc_field_values_at(idx: &Index, doc: &Value, known_id: Option<&str>, field: 
                 return false;
             };
             let mut d = doc.clone();
-            if orig.get("_id").is_none() {
-                if let Some(m) = d.as_object_mut() {
+            if let Some(m) = d.as_object_mut() {
+                if orig.get("_id").is_none() {
                     m.remove("_id");
                 }
+                // the hit's index, added across several indices; never in a source
+                m.remove("_index");
             }
             &d == orig
         };
@@ -401,6 +403,7 @@ fn doc_matches(idx: &Index, doc: &Value, query: &Map<String, Value>) -> bool {
     };
     let mut m2 = m.clone();
     m2.remove("_id");
+    m2.remove("_index");
     match crate::mapping::fields::doc_values_for(idx, "", &m2) {
         Ok((vals, _)) => {
             let mut vm = Map::new();
@@ -538,9 +541,10 @@ fn ord_key_of(field_type: &str, raw: &Value) -> OrdKey {
             Some(ms) => OrdKey::Num(ms as f64),
             None => OrdKey::Num(0.0),
         },
+        // OpenSearch orders addresses as 16 bytes, IPv4 mapped to ::ffff:a.b.c.d
         "ip" => match raw.as_str().and_then(ip_numeric) {
             Some((v, true)) => OrdKey::IpHigh(v),
-            Some((v, false)) => OrdKey::IpLow(v),
+            Some((v, false)) => OrdKey::IpHigh((0xffff_u128 << 32) | v),
             None => OrdKey::IpLow(0),
         },
         _ => OrdKey::Str(value_to_string(raw).unwrap_or_default()),
@@ -2809,6 +2813,7 @@ fn top_hits_source(doc: &Value, spec: Option<&Value>) -> Value {
     let full = {
         let mut m = doc.as_object().cloned().unwrap_or_default();
         m.remove("_id");
+        m.remove("_index");
         m
     };
     let mut includes: Vec<String> = vec![];
@@ -2998,7 +3003,9 @@ fn top_hits_agg(
     let mut hits = vec![];
     for c in &page {
         let mut entry = Map::new();
-        entry.insert("_index".to_string(), json!(idx.name));
+        // across several indices each document carries its own index
+        let index_name = c.doc.get("_index").and_then(Value::as_str).unwrap_or(&idx.name);
+        entry.insert("_index".to_string(), json!(index_name));
         if !stored_non_empty {
             entry.insert("_id".to_string(), json!(c.id));
         }
@@ -3099,6 +3106,7 @@ fn doc_script_vm(idx: &Index, doc: &Value) -> Map<String, Value> {
         Some(dm) => {
             let mut d = dm.clone();
             d.remove("_id");
+            d.remove("_index");
             d
         }
         None => return Map::new(),
@@ -6730,7 +6738,15 @@ fn histogram_agg(
     let sub = sub_aggs(def);
     let field = map_str(t, "field");
     let ft = field_kind(idx, &field, prefix);
-    if is_mapped_field(idx, &field, prefix) && !is_numeric_type(&ft) && ft != "date" && ft != "date_nanos"
+    let range_field = matches!(
+        ft.as_str(),
+        "date_range" | "integer_range" | "long_range" | "float_range" | "double_range"
+    );
+    if is_mapped_field(idx, &field, prefix)
+        && !is_numeric_type(&ft)
+        && ft != "date"
+        && ft != "date_nanos"
+        && !range_field
     {
         return Err(ApiError::new(
             "illegal_argument_exception",
@@ -6770,13 +6786,47 @@ fn histogram_agg(
     let doc_numbers = sub.as_ref().and_then(|_| docs_numbers(docs));
     let version = doc_numbers.as_ref().map(|(version, _)| *version);
     let mut counts: HashMap<i64, BucketMatches<'_>> = HashMap::new();
-    for_each_numeric_doc(idx, t, docs, &field, prefix, |i, d, vals| {
-        let number = doc_numbers.as_ref().map(|(_, nums)| nums[i]);
-        for &x in vals {
-            let ki = ((x - off) / interval + 1e-9).floor() as i64;
-            counts.entry(ki).or_default().push(d, number, sub.is_some());
+    let bucket_of = |x: f64| ((x - off) / interval + 1e-9).floor() as i64;
+    // a document counts once in each bucket any of its values (or ranges) touch
+    let mut doc_keys: Vec<i64> = Vec::new();
+    if range_field {
+        let field_format = crate::mapping::mapping_field_def(idx, &resolve_field(&field, prefix))
+            .and_then(|d| d.get("format").and_then(|f| f.as_str()).map(str::to_string))
+            .unwrap_or_default();
+        for (i, &d) in docs.iter().enumerate() {
+            doc_keys.clear();
+            for v in doc_field_values(idx, d, &field, prefix) {
+                let Some(r) = v.as_object() else { continue };
+                let lo = histogram_range_bound(r, "gte", "gt", true, &ft, &field_format);
+                let hi = histogram_range_bound(r, "lte", "lt", false, &ft, &field_format);
+                if let (Some(lo), Some(hi)) = (lo, hi) {
+                    if hi >= lo {
+                        for ki in bucket_of(lo)..=bucket_of(hi) {
+                            if !doc_keys.contains(&ki) {
+                                doc_keys.push(ki);
+                            }
+                        }
+                    }
+                }
+            }
+            let number = doc_numbers.as_ref().map(|(_, nums)| nums[i]);
+            for &ki in &doc_keys {
+                counts.entry(ki).or_default().push(d, number, sub.is_some());
+            }
         }
-    })?;
+    } else {
+        for_each_numeric_doc(idx, t, docs, &field, prefix, |i, d, vals| {
+            let number = doc_numbers.as_ref().map(|(_, nums)| nums[i]);
+            doc_keys.clear();
+            for &x in vals {
+                let ki = bucket_of(x);
+                if !doc_keys.contains(&ki) {
+                    doc_keys.push(ki);
+                    counts.entry(ki).or_default().push(d, number, sub.is_some());
+                }
+            }
+        })?;
+    }
     let mut start = counts.keys().min().copied();
     let mut end = counts.keys().max().copied();
     if let Some(eb) = t.get("extended_bounds").and_then(|v| v.as_object()) {
@@ -6825,6 +6875,9 @@ fn histogram_agg(
         let n = bucket.count;
         if n > 0 || min_doc_count == 0 {
             let mut bm = Map::new();
+            if matches!(ft.as_str(), "date" | "date_nanos" | "date_range") {
+                bm.insert("key_as_string".to_string(), Value::String(format_epoch_ms(key as i64)));
+            }
             bm.insert("key".to_string(), json_num(key));
             bm.insert("doc_count".to_string(), json!(n));
             if let Some(sub) = &sub {
@@ -6877,6 +6930,37 @@ fn histogram_agg(
         return Ok(json!({"buckets": obj}));
     }
     Ok(json!({"buckets": out}))
+}
+
+/// A range field value's lower (`up`) or upper bound as an inclusive number.
+/// Like OpenSearch, an exclusive gt/lt bound moves one step inward: one unit
+/// for integer and date ranges, one ulp for float ranges.
+fn histogram_range_bound(
+    r: &Map<String, Value>,
+    incl: &str,
+    excl: &str,
+    up: bool,
+    ft: &str,
+    format: &str,
+) -> Option<f64> {
+    let read = |v: &Value| -> Option<f64> {
+        if ft == "date_range" {
+            bound_ms(v, format).map(|ms| ms as f64)
+        } else {
+            to_f64(v)
+        }
+    };
+    if let Some(v) = r.get(incl).filter(|v| !v.is_null()) {
+        return read(v);
+    }
+    let f = read(r.get(excl).filter(|v| !v.is_null())?)?;
+    let float = matches!(ft, "float_range" | "double_range");
+    Some(match (float, up) {
+        (true, true) => f.next_up(),
+        (true, false) => f.next_down(),
+        (false, true) => f + 1.0,
+        (false, false) => f - 1.0,
+    })
 }
 
 fn bound_ms(v: &Value, format: &str) -> Option<i64> {
@@ -9079,4 +9163,48 @@ pub fn simple_agg_tree(aggs: &Map<String, Value>, idx: &Index) -> bool {
             Some(_) => true,
         }
     })
+}
+
+/// The first field an aggregation in `aggs` (sub-aggregations included) reads
+/// that is a text field without fielddata in `idx`. OpenSearch fails such a
+/// search on that index's shards only.
+pub fn text_field_without_fielddata(aggs: &Map<String, Value>, idx: &Index) -> Option<String> {
+    for agg in aggs.values().filter_map(Value::as_object) {
+        for (kind, body) in agg {
+            let Some(b) = body.as_object() else { continue };
+            match kind.as_str() {
+                "aggs" | "aggregations" => {
+                    if let Some(f) = text_field_without_fielddata(b, idx) {
+                        return Some(f);
+                    }
+                    continue;
+                }
+                // significant_text reads the text itself
+                "meta" | "significant_text" => continue,
+                _ => {}
+            }
+            let Some(field) = b.get("field").and_then(Value::as_str) else { continue };
+            let Some(def) = crate::mapping::mapping_field_def(idx, field) else { continue };
+            let text = matches!(
+                def.get("type").and_then(Value::as_str),
+                Some("text" | "match_only_text" | "search_as_you_type" | "completion" | "annotated_text")
+            );
+            if text && def.get("fielddata").and_then(Value::as_bool) != Some(true) {
+                return Some(field.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Whether an aggregation tree reads each hit's own index: a `top_hits`, or
+/// anything on the `_index` field.
+pub fn agg_tree_reads_index(v: &Value) -> bool {
+    match v {
+        Value::Object(m) => m
+            .iter()
+            .any(|(k, v)| k == "top_hits" || v.as_str() == Some("_index") || agg_tree_reads_index(v)),
+        Value::Array(a) => a.iter().any(agg_tree_reads_index),
+        _ => false,
+    }
 }

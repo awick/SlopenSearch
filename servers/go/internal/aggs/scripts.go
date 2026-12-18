@@ -13,6 +13,9 @@ import (
 // it is a value script evaluated once per field value (_value).
 func aggScriptRun(cs *search.CompiledScript, idx *model.Index, doc map[string]any, fieldVals []any, useField bool) ([]any, *apierr.Error) {
 	id, _ := doc["__slop_id"].(string)
+	// the document's own index has its doc values; building them again against
+	// another index would add the document's fields to that index's mapping
+	idx = docIndex(doc, idx)
 	qc := search.NewQueryCtxForDoc(idx, id, doc)
 	score, _ := jsonv.ToFloat(doc["__slop_score"])
 	out := []any{}
@@ -127,7 +130,7 @@ func scriptedMetric(name string, spec map[string]any, docs []map[string]any, idx
 	for _, d := range docs {
 		id, _ := d["__slop_id"].(string)
 		score, _ := jsonv.ToFloat(d["__slop_score"])
-		if _, se := mapCS.Run(search.NewQueryCtxForDoc(idx, id, d), search.RunOpts{PlParams: params, Vars: vars, Score: score}); se != nil {
+		if _, se := mapCS.Run(search.NewQueryCtxForDoc(docIndex(d, idx), id, d), search.RunOpts{PlParams: params, Vars: vars, Score: score}); se != nil {
 			return nil, search.ScriptShardError(idx, se)
 		}
 	}

@@ -852,6 +852,35 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 			}
 		}
 	}
+	// an aggregation on a field that is text without fielddata in some of the
+	// indices fails only those indices' shards, as in OpenSearch; when it fails
+	// in all of them the aggregation reports the error below
+	aggFailedShards := 0
+	var aggShardFailures []any
+	aggFailReason := ""
+	if hasAggs && len(indices) > 1 {
+		kept := make([]*model.Index, 0, len(indices))
+		var failed []any
+		failedShardCount := 0
+		reason := ""
+		for _, idx := range indices {
+			field := aggs.TextFieldWithoutFielddata(aggSpec, idx)
+			if field == "" {
+				kept = append(kept, idx)
+				continue
+			}
+			reason = "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [" + field + "] in order to load field data by uninverting the inverted index. Note that this can use significant memory."
+			failedShardCount += idx.NumShards()
+			failed = append(failed, ojson.Object{
+				{"shard", 0}, {"index", idx.Name}, {"node", model.NodeID},
+				{"reason", ojson.Object{{"type", "illegal_argument_exception"}, {"reason", reason}}},
+			})
+		}
+		if len(failed) > 0 && len(kept) > 0 {
+			indices = kept
+			aggFailedShards, aggShardFailures, aggFailReason = failedShardCount, failed, reason
+		}
+	}
 	typedAggs := urlQuery.Get("typed_keys") != "" && urlQuery.Get("typed_keys") != "false"
 	var directAggOut map[string]any
 	directTotal := false
@@ -1367,9 +1396,10 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 			return
 		}
 	}
-	failedShards := 0
-	partialReason := ""
-	var shardFailures []any
+	shards += aggFailedShards
+	failedShards := aggFailedShards
+	partialReason := aggFailReason
+	shardFailures := aggShardFailures
 	if sortedByField {
 		for _, sp := range searchSortSpecs {
 			if sp.Field == "_score" || sp.Field == "_doc" || sp.Field == "_id" || sp.Field == "_index" || sp.Field == "_script" || sp.Field == "_geo_distance" || sp.Field == "_shard_doc" {

@@ -284,7 +284,7 @@ func topHitsAgg(spec map[string]any, docs []map[string]any, idx *model.Index) (a
 		sc, _ := jsonv.ToFloat(d["__slop_score"])
 		h := ojson.Object{}
 		if !storedNone {
-			h = append(h, ojson.KV{"_index", idx.Name}, ojson.KV{"_id", id})
+			h = append(h, ojson.KV{"_index", docIndex(d, idx).Name}, ojson.KV{"_id", id})
 		}
 		if hasScores {
 			h = append(h, ojson.KV{"_score", jsonv.Float(sc)})
@@ -295,6 +295,7 @@ func topHitsAgg(spec map[string]any, docs []map[string]any, idx *model.Index) (a
 			src := search.FilterSource(d, sourceIncludes, sourceExcludes)
 			delete(src, "__slop_id")
 			delete(src, "__slop_score")
+			delete(src, "__slop_index")
 			h = append(h, ojson.KV{"_source", jsonv.NormalizeNumbers(src)})
 		}
 		if v, ok := spec["version"].(bool); ok && v {

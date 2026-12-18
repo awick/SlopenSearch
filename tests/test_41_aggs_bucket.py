@@ -2857,3 +2857,130 @@ def test_typed_keys_applies_to_sub_aggs(client, main):
 def test_typed_keys_false_by_default(client, main):
     r = _search(client, main, {"size": 0, "aggs": {"x": {"terms": {"field": "color"}}}}, params={"typed_keys": "false"})
     assert list(r.json()["aggregations"]) == ["x"]
+
+
+# ---------------------------------------------------------------------------
+# Aggregations over several indices, multi-valued and range fields
+# ---------------------------------------------------------------------------
+
+TEXT_FIELDDATA_REASON = (
+    "Text fields are not optimised for operations that require per-document field data like aggregations and "
+    "sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, "
+    "set fielddata=true on [t] in order to load field data by uninverting the inverted index. Note that this can "
+    "use significant memory."
+)
+
+
+def _three_indices(client, index_factory):
+    base = f"aggs-multi-{uuid.uuid4().hex[:8]}"
+    names = []
+    for suffix in ("a", "b", "c"):
+        name = index_factory(name=f"{base}-{suffix}", settings=SETTINGS)
+        r = client.put(f"/{name}/_doc/{suffix}", json={"x": 1}, params={"refresh": "true"})
+        assert r.status_code == 201, r.text
+        names.append(name)
+    return names
+
+
+def test_terms_on_index_across_indices(client, index_factory):
+    names = _three_indices(client, index_factory)
+    r = _search(client, ",".join(names), {"size": 0, "aggs": {"i": {
+        "terms": {"field": "_index"},
+        "aggs": {"t": {"top_hits": {"size": 1, "_source": False}}},
+    }}})
+    assert r.status_code == 200, r.text
+    buckets = r.json()["aggregations"]["i"]["buckets"]
+    assert [(b["key"], b["doc_count"]) for b in buckets] == [(n, 1) for n in names]
+    # top_hits reports each hit's own index too
+    assert [b["t"]["hits"]["hits"] for b in buckets] == [
+        [{"_index": n, "_id": s, "_score": 1.0}] for n, s in zip(names, ("a", "b", "c"))
+    ]
+
+
+def test_histogram_over_date_range_field(client, index_factory):
+    name = index_factory(mappings={"properties": {"r": {"type": "date_range"}}}, settings=SETTINGS)
+    docs = [
+        {"r": {"gte": 1401385380000, "lte": 1401386280000}},
+        # an exclusive bound ends just before 17:50, so that bucket doesn't get it
+        {"r": {"gte": "2014-05-29T17:41:00Z", "lt": "2014-05-29T17:50:00Z"}},
+    ]
+    for doc in docs:
+        r = client.post(f"/{name}/_doc", json=doc, params={"refresh": "true"})
+        assert r.status_code == 201, r.text
+    r = _search(client, name, {"size": 0, "aggs": {"h": {"histogram": {"field": "r", "interval": 300000, "min_doc_count": 1}}}})
+    assert r.status_code == 200, r.text
+    # one bucket for each interval the range touches
+    assert r.json()["aggregations"]["h"]["buckets"] == [
+        {"key_as_string": "2014-05-29T17:40:00.000Z", "key": 1401385200000.0, "doc_count": 2},
+        {"key_as_string": "2014-05-29T17:45:00.000Z", "key": 1401385500000.0, "doc_count": 2},
+        {"key_as_string": "2014-05-29T17:50:00.000Z", "key": 1401385800000.0, "doc_count": 1},
+        {"key_as_string": "2014-05-29T17:55:00.000Z", "key": 1401386100000.0, "doc_count": 1},
+    ]
+
+
+def test_histogram_counts_multi_valued_doc_once_per_bucket(client, index_factory, bulk_index):
+    name = index_factory(mappings={"properties": {"n": {"type": "long"}}}, settings=SETTINGS)
+    bulk_index(name, [{"n": [5, 150, 160]}, {"n": 120}])
+    r = _search(client, name, {"size": 0, "aggs": {
+        "h": {"histogram": {"field": "n", "interval": 100}},
+        "r": {"range": {"field": "n", "ranges": [{"to": 100}, {"from": 100, "to": 155}, {"from": 0}]}},
+    }})
+    assert r.status_code == 200, r.text
+    aggs = r.json()["aggregations"]
+    assert aggs["h"]["buckets"] == [
+        {"key": 0.0, "doc_count": 1},
+        {"key": 100.0, "doc_count": 2},
+    ]
+    # the same for ranges: once in each range any value falls in
+    assert [(b["key"], b["doc_count"]) for b in aggs["r"]["buckets"]] == [
+        ("*-100.0", 1), ("0.0-*", 2), ("100.0-155.0", 2),
+    ]
+
+
+def test_histogram_on_date_field_has_key_as_string(client, index_factory):
+    name = index_factory(mappings={"properties": {"t": {"type": "date"}}}, settings=SETTINGS)
+    r = client.post(f"/{name}/_doc", json={"t": 1401385380000}, params={"refresh": "true"})
+    assert r.status_code == 201, r.text
+    r = _search(client, name, {"size": 0, "aggs": {"h": {"histogram": {"field": "t", "interval": 3600000}}}})
+    assert r.status_code == 200, r.text
+    assert r.json()["aggregations"]["h"]["buckets"] == [
+        {"key_as_string": "2014-05-29T17:00:00.000Z", "key": 1401382800000.0, "doc_count": 1},
+    ]
+
+
+def test_terms_on_ip_ties_ordered_by_address(client, index_factory, bulk_index):
+    name = index_factory(mappings={"properties": {"ip": {"type": "ip"}}}, settings=SETTINGS)
+    bulk_index(name, [{"ip": "224.0.0.13"}, {"ip": "8.8.8.8"}, {"ip": "10.0.0.2"}, {"ip": "::1"}])
+    r = _search(client, name, {"size": 0, "aggs": {"i": {"terms": {"field": "ip"}}}})
+    assert r.status_code == 200, r.text
+    # equal counts are ordered by the 16 byte (IPv4-mapped) address, not as text
+    assert [b["key"] for b in r.json()["aggregations"]["i"]["buckets"]] == [
+        "::1", "8.8.8.8", "10.0.0.2", "224.0.0.13",
+    ]
+
+
+def test_terms_on_text_field_fails_only_that_index(client, index_factory):
+    base = f"aggs-text-{uuid.uuid4().hex[:8]}"
+    text_idx = index_factory(name=f"{base}-a", mappings={"properties": {"t": {"type": "text"}}}, settings=SETTINGS)
+    other_idx = index_factory(name=f"{base}-b", mappings={"properties": {"other": {"type": "keyword"}}}, settings=SETTINGS)
+    for name, doc in ((text_idx, {"t": "hello world"}), (other_idx, {"other": "x"})):
+        r = client.post(f"/{name}/_doc", json=doc, params={"refresh": "true"})
+        assert r.status_code == 201, r.text
+    r = _search(client, f"{text_idx},{other_idx}", {"size": 5, "aggs": {"f": {"terms": {"field": "t"}}}})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    shards = body["_shards"]
+    failures = shards.pop("failures")
+    assert shards == {"total": 2, "successful": 1, "skipped": 0, "failed": 1}
+    assert [(f["shard"], f["index"], f["reason"]) for f in failures] == [
+        (0, text_idx, {"type": "illegal_argument_exception", "reason": TEXT_FIELDDATA_REASON}),
+    ]
+    # the failed index's documents are left out of hits and aggregations
+    assert body["hits"]["total"] == {"value": 1, "relation": "eq"}
+    assert [h["_index"] for h in body["hits"]["hits"]] == [other_idx]
+    assert body["aggregations"] == {"f": {"doc_count_error_upper_bound": 0, "sum_other_doc_count": 0, "buckets": []}}
+    # when every index fails, the search fails
+    r = _search(client, text_idx, {"size": 0, "aggs": {"f": {"terms": {"field": "t"}}}})
+    assert r.status_code == 400, r.text
+    assert r.json()["error"]["type"] == "search_phase_execution_exception"
+    assert r.json()["error"]["root_cause"] == [{"type": "illegal_argument_exception", "reason": TEXT_FIELDDATA_REASON}]

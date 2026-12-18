@@ -3,10 +3,13 @@
 package aggs
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"math"
+	"net/netip"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -187,6 +190,12 @@ func aggDocs(hits []Hit, idx *model.Index, field string) []map[string]any {
 				injectAliasValues(h.Idx.Mappings, "", d)
 				injectAggDocValues(h, d, fields)
 			}
+		}
+		if _, has := d["__slop_index"]; !has && h.Idx != nil {
+			// the index the document came from; a search over several indices
+			// passes the aggregations only the first one, and sub-aggregations
+			// keep what the outer one set
+			d["__slop_index"] = h.Idx
 		}
 		if h.ID != "" {
 			d["__slop_id"] = h.ID
@@ -1031,7 +1040,12 @@ func termsAgg(name string, spec map[string]any, docs []map[string]any, idx *mode
 		var raw any
 		var ok bool
 		if field == "_index" && idx != nil {
-			raw, ok = idx.Name, true
+			// across several indices each doc carries its own index
+			if n, has := d["_index"].(string); has && n != "" {
+				raw, ok = n, true
+			} else {
+				raw, ok = docIndex(d, idx).Name, true
+			}
 		} else {
 			raw, ok = aggFieldValue(d, field, pathPrefix)
 		}
@@ -1240,6 +1254,15 @@ func termsAgg(name string, spec map[string]any, docs []map[string]any, idx *mode
 				if bs, ok := bv.(string); ok {
 					// string terms sort lexicographically, even when numeric-looking
 					cmp = strings.Compare(as, bs)
+					// ip terms sort by address (16 byte, IPv4-mapped), as OpenSearch does
+					if ft == "ip" {
+						if aa, err1 := netip.ParseAddr(as); err1 == nil {
+							if ba, err2 := netip.ParseAddr(bs); err2 == nil {
+								a16, b16 := aa.As16(), ba.As16()
+								cmp = bytes.Compare(a16[:], b16[:])
+							}
+						}
+					}
 				}
 			}
 			if cmp != 0 {
@@ -2003,6 +2026,9 @@ func histogramAgg(name, field string, spec map[string]any, docs []map[string]any
 	minDocCount := jsonv.Int(spec, "min_doc_count", 0)
 	counts := map[float64]int{}
 	group := map[float64][]map[string]any{}
+	bucketOf := func(f float64) float64 { return math.Floor((f-offset)/interval)*interval + offset }
+	var docKeys []float64
+	floatRange := ft == "float_range" || ft == "double_range"
 	for _, d := range docs {
 		v, ok := aggFieldValue(d, field, pathPrefix)
 		if !ok {
@@ -2011,13 +2037,12 @@ func histogramAgg(name, field string, spec map[string]any, docs []map[string]any
 			}
 			v = missing
 		}
-		f, ok := jsonv.ToFloat(v)
-		if !ok {
-			continue
+		// a doc lands once in each bucket any of its values (or ranges) touch
+		docKeys = histogramDocKeys(v, bucketOf, interval, floatRange, docKeys[:0])
+		for _, key := range docKeys {
+			counts[key]++
+			group[key] = append(group[key], d)
 		}
-		key := math.Floor((f-offset)/interval)*interval + offset
-		counts[key]++
-		group[key] = append(group[key], d)
 	}
 	keys := []float64{}
 	for k := range counts {
@@ -2083,6 +2108,9 @@ func histogramAgg(name, field string, spec map[string]any, docs []map[string]any
 	bmaps := []map[string]any{}
 	for _, k := range keys {
 		b := map[string]any{"key": jsonv.Float(k), "doc_count": counts[k]}
+		if ft == "date" || ft == "date_nanos" || ft == "date_range" {
+			b["key_as_string"] = formatDateHistKey(int64(k), "", time.UTC, true)
+		}
 		if sub != nil {
 			subRes, err := evalAggsMode(sub, docsToHits(group[k], idx), idx, pathPrefix, typed, false)
 			if err != nil {
@@ -2422,4 +2450,104 @@ func docsToHits(docs []map[string]any, idx *model.Index) []Hit {
 		out = append(out, Hit{Idx: idx, ID: id, Doc: d, Score: score, Terms: terms})
 	}
 	return out
+}
+
+// histogramDocKeys appends to keys, once each, the histogram buckets a field
+// value touches: one per number, every bucket a range value spans.
+func histogramDocKeys(v any, bucketOf func(float64) float64, interval float64, floatRange bool, keys []float64) []float64 {
+	switch t := v.(type) {
+	case []any:
+		for _, e := range t {
+			keys = histogramDocKeys(e, bucketOf, interval, floatRange, keys)
+		}
+	case map[string]any:
+		lo, okLo := histRangeBound(t, "gte", "gt", true, floatRange)
+		hi, okHi := histRangeBound(t, "lte", "lt", false, floatRange)
+		if okLo && okHi && hi >= lo {
+			for k := bucketOf(lo); k <= bucketOf(hi); k += interval {
+				keys = appendKeyOnce(keys, k)
+			}
+		}
+	default:
+		if f, ok := jsonv.ToFloat(v); ok {
+			keys = appendKeyOnce(keys, bucketOf(f))
+		}
+	}
+	return keys
+}
+
+func appendKeyOnce(keys []float64, k float64) []float64 {
+	if slices.Contains(keys, k) {
+		return keys
+	}
+	return append(keys, k)
+}
+
+// histRangeBound reads a range field value's lower (up) or upper bound as an
+// inclusive value. Like OpenSearch, an exclusive gt/lt bound moves one step
+// inward: one unit for integer and date ranges, one ulp for float ranges.
+func histRangeBound(r map[string]any, incl, excl string, up, floatRange bool) (float64, bool) {
+	if v, ok := r[incl]; ok && v != nil {
+		return jsonv.ToFloat(v)
+	}
+	v, ok := r[excl]
+	if !ok || v == nil {
+		return 0, false
+	}
+	f, ok := jsonv.ToFloat(v)
+	if !ok {
+		return 0, false
+	}
+	switch {
+	case floatRange && up:
+		return math.Nextafter(f, math.Inf(1)), true
+	case floatRange:
+		return math.Nextafter(f, math.Inf(-1)), true
+	case up:
+		return f + 1, true
+	}
+	return f - 1, true
+}
+
+// docIndex is the index a prepared aggregation document came from, or idx.
+func docIndex(d map[string]any, idx *model.Index) *model.Index {
+	if di, ok := d["__slop_index"].(*model.Index); ok && di != nil {
+		return di
+	}
+	return idx
+}
+
+// TextFieldWithoutFielddata returns the first field an aggregation in spec
+// (sub-aggregations included) reads that is a text field without fielddata in
+// idx, or "". OpenSearch fails such a search on that index's shards only.
+func TextFieldWithoutFielddata(spec map[string]any, idx *model.Index) string {
+	for _, raw := range spec {
+		agg, _ := raw.(map[string]any)
+		for kind, body := range agg {
+			b, _ := body.(map[string]any)
+			switch kind {
+			case "aggs", "aggregations":
+				if f := TextFieldWithoutFielddata(b, idx); f != "" {
+					return f
+				}
+				continue
+			case "meta", "significant_text":
+				// significant_text reads the text itself
+				continue
+			}
+			field, _ := b["field"].(string)
+			if field == "" {
+				continue
+			}
+			def, ok := mapping.FieldDef(idx, field)
+			if !ok {
+				continue
+			}
+			ft, _ := def["type"].(string)
+			if fd, _ := def["fielddata"].(bool); search.TextLikeTypes[ft] && !fd {
+				return field
+			}
+		}
+	}
+	return ""
 }
