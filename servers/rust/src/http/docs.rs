@@ -3494,6 +3494,7 @@ pub(crate) fn try_fast_bulk(
         if idx.closed
             || !idx.data_stream.is_empty()
             || crate::http::shared::write_block_error(idx).is_some()
+            || (routing_required(idx) && parsed.iter().any(|(_, _, routing, _)| routing.is_empty()))
         {
             return None;
         }

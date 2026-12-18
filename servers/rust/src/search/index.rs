@@ -1000,7 +1000,8 @@ fn plan_node(ctx: &QueryCtx, q: &Map<String, Value>) -> Option<Plan> {
                 val = m.get("value")?;
             }
             let nval = crate::mapping::fields::normalize_query_value(idx, field, val);
-            match ftype_of(idx, field).as_str() {
+            let ftype = ftype_of(idx, field);
+            match ftype.as_str() {
                 "keyword" => match value_scalar_string(&nval) {
                     Some(t) => Some(Plan::Any(field_key(Kind::Exact, field), Arc::from([t]))),
                     None => Some(Plan::Empty),
@@ -1009,18 +1010,18 @@ fn plan_node(ctx: &QueryCtx, q: &Map<String, Value>) -> Option<Plan> {
                     let t = value_scalar_string(&nval)?;
                     Some(Plan::Any(field_key(Kind::Text, field), Arc::from([t])))
                 }
-                "integer" | "long" | "short" | "byte" | "float" | "double" | "half_float"
-                | "scaled_float" => {
+                "integer" | "long" | "short" | "byte" => {
                     let v = to_f64(&nval)?;
-                    if !v.is_finite() {
+                    if !v.is_finite() || (ftype == "long" && v.abs() >= (1u64 << 53) as f64) {
+                        // At 2^53, a different stored long can round to the same f64.
                         return None;
                     }
-                    // For long/double, f64 loses precision above 2^53; fall back for huge ints.
-                    if let Some(i) = nval.as_i64() {
-                        if i.abs() > (1i64 << 53) {
-                            return None;
-                        }
-                    }
+                    Some(Plan::ExactRange(field_key(Kind::Numeric, field), v, v))
+                }
+                "float" | "double" | "half_float" | "scaled_float" => {
+                    let def = mapping_field_def(idx, field)?;
+                    let parsed = crate::search::eval::parse_term_value(&ftype, def, &nval).ok()?;
+                    let v = parsed.first()?.as_f64()?;
                     Some(Plan::ExactRange(field_key(Kind::Numeric, field), v, v))
                 }
                 _ => None,
