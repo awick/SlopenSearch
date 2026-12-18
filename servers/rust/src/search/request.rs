@@ -201,6 +201,42 @@ fn has_terms_lookup(value: &Value) -> bool {
     }
 }
 
+/// Resolves the terms lookups in a query that isn't a search body's: count,
+/// explain, the by-query APIs and reindex.
+pub(crate) fn resolve_terms_lookups_value(store: &Store, query: &mut Value) -> Result<(), ApiError> {
+    if has_terms_lookup(query) {
+        resolve_terms_lookups_in_place(store, query)?;
+    }
+    Ok(())
+}
+
+/// The index a terms lookup reads: an index, or an alias of exactly one index.
+/// The alias's filter and routing don't apply, and an alias of several indices
+/// is refused even when one is its write index.
+fn lookup_index<'a>(store: &'a Store, name: &str) -> Result<Option<&'a Index>, ApiError> {
+    if let Some(idx) = store.indices.get(name) {
+        return Ok(Some(idx));
+    }
+    let mut found: Vec<&Index> = store.indices.values().filter(|i| i.aliases.contains_key(name)).collect();
+    match found.len() {
+        0 => Ok(None),
+        1 => Ok(found.pop()),
+        _ => {
+            let mut names: Vec<&str> = found.iter().map(|i| i.name.as_str()).collect();
+            names.sort_unstable();
+            Err(ApiError::new(
+                "illegal_argument_exception",
+                &format!(
+                    "alias [{}] has more than one index associated with it [{}], can't execute a single index op",
+                    name,
+                    names.join(", ")
+                ),
+                400,
+            ))
+        }
+    }
+}
+
 pub(crate) fn resolve_terms_lookups(store: &Store, query: &mut Cow<'_, Value>) -> Result<(), ApiError> {
     if has_terms_lookup(query) {
         resolve_terms_lookups_in_place(store, query.to_mut())?;
@@ -242,7 +278,7 @@ fn resolve_terms_lookups_in_place(store: &Store, v: &mut Value) -> Result<(), Ap
                         .and_then(|x| x.as_str())
                         .unwrap_or("")
                         .to_string();
-                    let idx = match store.indices.get(&index) {
+                    let idx = match lookup_index(store, &index)? {
                         Some(i) => i,
                         None => {
                             return Err(ApiError::new(

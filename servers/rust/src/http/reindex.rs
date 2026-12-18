@@ -187,7 +187,12 @@ pub fn handle_reindex(store: &mut Store, req: &Req) -> Response {
         .unwrap_or("")
         .to_string();
     let script_raw = body.get("script").cloned();
-    let query = src_raw.get("query").cloned();
+    let mut query = src_raw.get("query").cloned();
+    if let Some(q) = query.as_mut() {
+        if let Err(e) = crate::search::request::resolve_terms_lookups_value(store, q) {
+            return err_response(e);
+        }
+    }
     let mut source_include: Option<Vec<String>> = None;
     if let Some(Value::Array(si)) = src_raw.get("_source") {
         let mut out = vec![];

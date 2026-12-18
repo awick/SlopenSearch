@@ -1217,6 +1217,56 @@ def test_update_scripted_upsert_noop_does_not_create(client, idx):
     assert _get(client, idx, "1").status_code == 404
 
 
+@pytest.mark.parametrize("stored", [0, 7, 1.5, True])
+def test_update_script_keeps_a_number_or_boolean_in_a_keyword_field(client, index_factory, stored):
+    idx = index_factory(settings=SINGLE, mappings={"properties": {"k": {"type": "keyword"}}})
+    _put(client, idx, "1", {"k": stored}, refresh="true")
+    r = client.post(f"/{idx}/_update/1", json={"script": {"source": "ctx._source.d = params.d", "params": {"d": "x"}}})
+    assert r.status_code == 200, r.text
+    assert r.json()["result"] == "updated"
+    assert _src(client, idx, "1").json() == {"k": stored, "d": "x"}
+    _refresh(client, idx)
+    assert _count(client, idx, {"term": {"k": str(stored).lower()}}) == 1
+
+
+@pytest.mark.parametrize("value,term", [("5", "5"), ("10000000000L", "10000000000"), ("(byte)3", "3"),
+                                        ("2.5", "2.5"), ("0.1f", "0.1"), ("true", "true")])
+def test_update_script_sets_a_keyword_field_to_a_number_or_boolean(client, index_factory, value, term):
+    idx = index_factory(settings=SINGLE, mappings={"properties": {"k": {"type": "keyword"}}})
+    _put(client, idx, "1", {"k": "a"}, refresh="true")
+    r = client.post(f"/{idx}/_update/1", json={"script": {"source": f"ctx._source.k = {value}"}})
+    assert r.status_code == 200, r.text
+    _refresh(client, idx)
+    assert _count(client, idx, {"term": {"k": term}}) == 1
+
+
+@pytest.mark.parametrize("field", ["k", "n"])
+def test_update_script_leaving_source_unchanged_still_updates(client, index_factory, field):
+    idx = index_factory(settings=SINGLE, mappings={"properties": {"k": {"type": "keyword"}}})
+    _put(client, idx, "1", {"k": "a", "n": 1}, refresh="true")
+    script = f"ctx._source.{field} = ctx._source.{field}"
+    r = client.post(f"/{idx}/_update/1", json={"script": script})
+    assert r.status_code == 200, r.text
+    assert r.json()["result"] == "updated"
+    assert r.json()["_version"] == 2
+    r = _bulk(client, [{"update": {"_id": "1"}}, {"script": script},
+                       {"update": {"_id": "1"}}, {"doc": {"k": "a", "n": 1}}], index=idx)
+    assert r.status_code == 200, r.text
+    assert [i["update"]["result"] for i in r.json()["items"]] == ["updated", "noop"]
+
+
+def test_update_by_query_script_keeps_a_number_in_a_keyword_field(client, index_factory):
+    idx = index_factory(settings=SINGLE, mappings={"properties": {"k": {"type": "keyword"}}})
+    _put(client, idx, "1", {"k": 0}, refresh="true")
+    r = client.post(f"/{idx}/_update_by_query", params={"refresh": "true"},
+                    json={"script": {"source": "ctx._source.d = 'x'"}})
+    assert r.status_code == 200, r.text
+    assert r.json()["updated"] == 1
+    assert r.json()["failures"] == []
+    r = client.post(f"/{idx}/_search", json={"query": {"term": {"k": "0"}}})
+    assert [h["_source"] for h in r.json()["hits"]["hits"]] == [{"k": 0, "d": "x"}]
+
+
 def test_update_script_params(client, idx):
     _put(client, idx, "1", {"n": 2})
     r = client.post(
