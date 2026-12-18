@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"slopensearch/internal/apierr"
+	"slopensearch/internal/jsonv"
 	"slopensearch/internal/mapping"
 	"slopensearch/internal/settings"
 	"slopensearch/internal/wildcard"
@@ -22,10 +23,30 @@ func templateSettingsCanonical(raw any) map[string]any {
 		flat := map[string]any{}
 		flattenSettings(m, flat)
 		for k, v := range flat {
-			out[k] = settings.ValueString(v)
+			out[k] = templateSettingValue(v)
 		}
 	}
 	return out
+}
+
+// mergeTemplateMappings merges a stored template's mappings into dst. It copies
+// them first: MergeDeep keeps references to src's maps, and later merges or
+// dynamic mapping updates on dst would otherwise write into the stored template.
+func mergeTemplateMappings(dst, m map[string]any) {
+	mapping.MergeDeep(dst, jsonv.DeepCopy(m).(map[string]any))
+}
+
+// templateSettingValue stringifies a setting but keeps lists as lists of
+// strings ("filter": ["lowercase"]), as OpenSearch does.
+func templateSettingValue(v any) any {
+	if l, ok := v.([]any); ok {
+		out := make([]any, 0, len(l))
+		for _, e := range l {
+			out = append(out, settings.ValueString(e))
+		}
+		return out
+	}
+	return settings.ValueString(v)
 }
 
 // templateSettingsView renders settings for GET responses: {"index": {...}}.
@@ -34,12 +55,7 @@ func templateSettingsView(raw any) map[string]any {
 	if !ok || len(m) == 0 {
 		return map[string]any{}
 	}
-	canon := templateSettingsCanonical(m)
-	inner := map[string]any{}
-	for k, v := range canon {
-		inner[strings.TrimPrefix(k, "index.")] = settings.ValueString(v)
-	}
-	return map[string]any{"index": inner}
+	return settingsToNested(templateSettingsCanonical(m))
 }
 
 func normalizePatterns(v any) []any {
@@ -566,7 +582,7 @@ func (s *Server) composeForIndex(name string) *composedTemplate {
 						}
 					}
 					if m, ok := ctpl["mappings"].(map[string]any); ok {
-						mapping.MergeDeep(out.mappings, m)
+						mergeTemplateMappings(out.mappings, m)
 					}
 					if a, ok := ctpl["aliases"].(map[string]any); ok {
 						for k, v := range a {
@@ -583,7 +599,7 @@ func (s *Server) composeForIndex(name string) *composedTemplate {
 				}
 			}
 			if m, ok := tpl0["mappings"].(map[string]any); ok {
-				mapping.MergeDeep(out.mappings, m)
+				mergeTemplateMappings(out.mappings, m)
 			}
 			if a, ok := tpl0["aliases"].(map[string]any); ok {
 				for k, v := range a {
@@ -643,7 +659,7 @@ func (s *Server) composeForIndex(name string) *composedTemplate {
 			}
 		}
 		if m, ok := tpl["mappings"].(map[string]any); ok {
-			mapping.MergeDeep(out.mappings, m)
+			mergeTemplateMappings(out.mappings, m)
 		}
 		if a, ok := tpl["aliases"].(map[string]any); ok {
 			for k, v := range a {
@@ -714,7 +730,7 @@ func (s *Server) simulateTemplate(w http.ResponseWriter, r *http.Request, name s
 				}
 			}
 			if m, ok := tpl["mappings"].(map[string]any); ok {
-				mapping.MergeDeep(composed.mappings, m)
+				mergeTemplateMappings(composed.mappings, m)
 			}
 			if a, ok := tpl["aliases"].(map[string]any); ok {
 				for k, v := range a {
@@ -746,7 +762,7 @@ func (s *Server) simulateTemplate(w http.ResponseWriter, r *http.Request, name s
 						}
 					}
 					if m, ok := ctpl["mappings"].(map[string]any); ok {
-						mapping.MergeDeep(composed.mappings, m)
+						mergeTemplateMappings(composed.mappings, m)
 					}
 					if a, ok := ctpl["aliases"].(map[string]any); ok {
 						for k, v := range a {
@@ -763,7 +779,7 @@ func (s *Server) simulateTemplate(w http.ResponseWriter, r *http.Request, name s
 				}
 			}
 			if m, ok := tpl0["mappings"].(map[string]any); ok {
-				mapping.MergeDeep(composed.mappings, m)
+				mergeTemplateMappings(composed.mappings, m)
 			}
 			if a, ok := tpl0["aliases"].(map[string]any); ok {
 				for k, v := range a {
