@@ -110,9 +110,45 @@ func (a *indexAccess) checkIndexNames(names []string, action string) *apierr.Err
 	return nil
 }
 
+// lookupAllowed checks access against the concrete index(es) an index or alias
+// resolves to, falling back to the literal name when nothing matches yet.
+func (s *Server) lookupAllowed(access *indexAccess, action, name string) bool {
+	if _, ok := s.Indices[name]; ok {
+		return access.allowed(action, name)
+	}
+	found := false
+	for _, idx := range s.Indices {
+		if _, ok := idx.Aliases[name]; ok {
+			found = true
+			if !access.allowed(action, idx.Name) {
+				return false
+			}
+		}
+	}
+	if found {
+		return true
+	}
+	return access.allowed(action, name)
+}
+
+// checkLookups validates cross-index reads in the effective query, resolving
+// aliases to concrete indices. The caller holds s.mu (read or write).
+func (s *Server) checkLookups(access *indexAccess, value any) *apierr.Error {
+	if access == nil {
+		return nil
+	}
+	return access.checkLookupsWith(value, func(action, name string) bool {
+		return s.lookupAllowed(access, action, name)
+	})
+}
+
 // checkLookups validates cross-index reads in the effective query, including
 // queries introduced by a search pipeline, alias filter, wrapper, or percolator.
 func (a *indexAccess) checkLookups(value any) *apierr.Error {
+	return a.checkLookupsWith(value, a.allowed)
+}
+
+func (a *indexAccess) checkLookupsWith(value any, allowed func(action, name string) bool) *apierr.Error {
 	switch v := value.(type) {
 	case map[string]any:
 		if wrapper, ok := v["wrapper"].(map[string]any); ok {
@@ -123,51 +159,51 @@ func (a *indexAccess) checkLookups(value any) *apierr.Error {
 				}
 				var inner map[string]any
 				if json.Unmarshal(decoded, &inner) == nil && inner != nil {
-					if err := a.checkLookups(inner); err != nil {
+					if err := a.checkLookupsWith(inner, allowed); err != nil {
 						return err
 					}
 				}
 			}
 		}
 		if perc, ok := v["percolate"].(map[string]any); ok {
-			if name, _ := perc["index"].(string); name != "" && !a.allowed(documentReadAction, name) {
+			if name, _ := perc["index"].(string); name != "" && !allowed(documentReadAction, name) {
 				return a.denied(documentReadAction)
 			}
 		}
 		if terms, ok := v["terms"].(map[string]any); ok {
 			for _, val := range terms {
 				if lookup, ok := val.(map[string]any); ok {
-					if name, _ := lookup["index"].(string); name != "" && !a.allowed(documentReadAction, name) {
+					if name, _ := lookup["index"].(string); name != "" && !allowed(documentReadAction, name) {
 						return a.denied(documentReadAction)
 					}
 				}
 			}
 		}
 		if shape, ok := v["indexed_shape"].(map[string]any); ok {
-			if name, _ := shape["index"].(string); name != "" && !a.allowed(documentReadAction, name) {
+			if name, _ := shape["index"].(string); name != "" && !allowed(documentReadAction, name) {
 				return a.denied(documentReadAction)
 			}
 		}
 		if mlt, ok := v["more_like_this"].(map[string]any); ok {
 			for _, kind := range []string{"like", "unlike"} {
-				if err := a.checkDocumentRefs(mlt[kind], documentReadAction); err != nil {
+				if err := a.checkDocumentRefsWith(mlt[kind], documentReadAction, allowed); err != nil {
 					return err
 				}
 			}
 		}
 		if pinned, ok := v["pinned"].(map[string]any); ok {
-			if err := a.checkDocumentRefs(pinned["docs"], searchReadAction); err != nil {
+			if err := a.checkDocumentRefsWith(pinned["docs"], searchReadAction, allowed); err != nil {
 				return err
 			}
 		}
 		for _, child := range v {
-			if err := a.checkLookups(child); err != nil {
+			if err := a.checkLookupsWith(child, allowed); err != nil {
 				return err
 			}
 		}
 	case []any:
 		for _, child := range v {
-			if err := a.checkLookups(child); err != nil {
+			if err := a.checkLookupsWith(child, allowed); err != nil {
 				return err
 			}
 		}
@@ -175,16 +211,16 @@ func (a *indexAccess) checkLookups(value any) *apierr.Error {
 	return nil
 }
 
-func (a *indexAccess) checkDocumentRefs(value any, action string) *apierr.Error {
+func (a *indexAccess) checkDocumentRefsWith(value any, action string, allowed func(action, name string) bool) *apierr.Error {
 	if refs, ok := value.([]any); ok {
 		for _, ref := range refs {
-			if err := a.checkDocumentRefs(ref, action); err != nil {
+			if err := a.checkDocumentRefsWith(ref, action, allowed); err != nil {
 				return err
 			}
 		}
 	}
 	if ref, ok := value.(map[string]any); ok {
-		if index, _ := ref["_index"].(string); index != "" && !a.allowed(action, index) {
+		if index, _ := ref["_index"].(string); index != "" && !allowed(action, index) {
 			return a.denied(action)
 		}
 	}

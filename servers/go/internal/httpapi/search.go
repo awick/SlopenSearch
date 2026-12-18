@@ -352,7 +352,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 			return
 		}
 		for _, idx := range indices {
-			if err := access.checkLookups(searchAliasFilter(idx, name)); err != nil {
+			if err := s.checkLookups(access, searchAliasFilter(idx, name)); err != nil {
 				writeError(w, err)
 				return
 			}
@@ -376,7 +376,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		}
 	}
 	if access != nil {
-		if err := access.checkLookups(body); err != nil {
+		if err := s.checkLookups(access, body); err != nil {
 			writeError(w, err)
 			return
 		}
@@ -695,7 +695,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 	}
 	var plan search.QueryPlan
 	if access != nil {
-		plan.CheckQuery = access.checkLookups
+		plan.CheckQuery = func(v any) *apierr.Error { return s.checkLookups(access, v) }
 	}
 	shards := 0
 	sf := newShardFilter(r, indices)

@@ -1064,7 +1064,7 @@ func (s *Engine) procScript(cfg map[string]any, env *ingestEnv) *apierr.Error {
 		if ingestMetaKeys[k] {
 			env.meta[k] = painless.ToJSON(e.Value)
 		} else {
-			env.source[k] = painless.ToJSON(e.Value)
+			env.source[k] = painless.ToDocJSON(e.Value)
 		}
 	}
 	return nil

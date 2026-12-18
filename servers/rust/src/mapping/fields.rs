@@ -33,7 +33,7 @@ pub struct IndexCtx<'doc> {
     analyzers: HashSet<String>,
     copy_targets: HashSet<String>,
     // copy_to targets not found while indexing: (full path, dynamic setting, copied value)
-    missing_copy_targets: Vec<(String, String, Value)>,
+    missing_copy_targets: Vec<(String, String, &'doc Value)>,
     knn_index: bool,
 }
 
@@ -1293,7 +1293,7 @@ pub(crate) fn float32_from_half(h: u16) -> f32 {
 // Field indexing
 // ---------------------------------------------------------------------------
 
-impl IndexCtx<'_> {
+impl<'doc> IndexCtx<'doc> {
     fn index_raw_field(
         &mut self,
         path: &str,
@@ -1690,7 +1690,7 @@ impl IndexCtx<'_> {
         &mut self,
         path: &str,
         def: &mut Map<String, Value>,
-        raw: &Value,
+        raw: &'doc Value,
     ) -> Result<(), ApiError> {
         let saved = self.dyn_setting.clone();
         if let Some(dv) = def.get("dynamic") {
@@ -1710,7 +1710,7 @@ impl IndexCtx<'_> {
         &mut self,
         path: &str,
         def: &mut Map<String, Value>,
-        raw: &Value,
+        raw: &'doc Value,
     ) -> Result<(), ApiError> {
         let enabled = def.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
         if !enabled {
@@ -1754,7 +1754,7 @@ impl IndexCtx<'_> {
         &mut self,
         path: &str,
         props: &mut Map<String, Value>,
-        src: &Map<String, Value>,
+        src: &'doc Map<String, Value>,
     ) -> Result<(), ApiError> {
         for (raw_k, v) in src {
             let stripped = raw_k.trim_end_matches('.');
@@ -1853,8 +1853,10 @@ impl IndexCtx<'_> {
             for t in copy_targets {
                 // copy_to targets are full paths from the root; missing ones are
                 // created once the whole document is indexed
-                self.missing_copy_targets
-                    .push((t.clone(), self.dyn_setting.clone(), v.clone()));
+                if !(path.is_empty() && dotted_prop(props, &t).is_some()) {
+                    self.missing_copy_targets
+                        .push((t.clone(), self.dyn_setting.clone(), v));
+                }
                 if !fresh.is_empty() {
                     self.copy_to(&t, &fresh);
                 }
@@ -3244,7 +3246,7 @@ impl IndexCtx<'_> {
             // mapped like a dynamic field holding the copied value
             let parts: Vec<&str> = t.split('.').collect();
             let def = self
-                .dynamic_def_for(&t, parts[parts.len() - 1], &raw)?
+                .dynamic_def_for(&t, parts[parts.len() - 1], raw)?
                 .0
                 .unwrap_or_else(|| json!({"type": "text"}).as_object().unwrap().clone());
             insert_dynamic_prop(props, &parts, Value::Object(def))

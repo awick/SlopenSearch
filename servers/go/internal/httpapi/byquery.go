@@ -122,11 +122,11 @@ func (s *Server) runByQuery(w http.ResponseWriter, r *http.Request, name string,
 	}
 	var checkQuery func(any) *apierr.Error
 	if access != nil {
-		if err := access.checkLookups(qmap); err != nil {
+		if err := s.checkLookups(access, qmap); err != nil {
 			writeError(w, err)
 			return
 		}
-		checkQuery = access.checkLookups
+		checkQuery = func(v any) *apierr.Error { return s.checkLookups(access, v) }
 	}
 	maxDocs := int64(-1)
 	if v, ok := body["max_docs"]; ok {
@@ -208,6 +208,7 @@ func (s *Server) runByQuery(w http.ResponseWriter, r *http.Request, name string,
 				idx.DeleteDoc(id)
 				s.markWalDoc(idx, id)
 				delete(idx.Pending, id)
+				delete(idx.RawDocs, id)
 				mapping.RemoveDocValues(idx, id)
 				idx.DeleteTotal++
 				idx.Versions[id] = base + 1
@@ -253,6 +254,7 @@ func (s *Server) runByQuery(w http.ResponseWriter, r *http.Request, name string,
 				idx.DeleteDoc(id)
 				s.markWalDoc(idx, id)
 				delete(idx.Pending, id)
+				delete(idx.RawDocs, id)
 				mapping.RemoveDocValues(idx, id)
 				idx.DeleteTotal++
 				idx.Versions[id] = base + 1
@@ -297,6 +299,7 @@ func (s *Server) runByQuery(w http.ResponseWriter, r *http.Request, name string,
 			}
 			seq := idx.AllocSeqNo()
 			idx.SetDoc(id, newDoc)
+			delete(idx.RawDocs, id)
 			s.markWalDoc(idx, id)
 			idx.SetVersion(id, idx.CurrentVersion(id)+1, true)
 			idx.SeqNos[id] = seq

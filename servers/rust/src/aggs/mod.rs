@@ -9178,27 +9178,62 @@ pub fn fielddata_failure_reason(aggs: &Map<String, Value>, idx: &Index, include_
                     }
                     continue;
                 }
-                // significant_text reads the text itself
-                "meta" | "significant_text" => continue,
+                // significant_text reads the text itself; missing checks existence
+                "meta" | "significant_text" | "missing" => continue,
+                "multi_terms" => {
+                    if let Some(terms) = b.get("terms").and_then(Value::as_array) {
+                        for item in terms {
+                            if let Some(field) = item.get("field").and_then(Value::as_str) {
+                                if let Some(reason) = field_fielddata_failure(field, idx, include_text) {
+                                    return Some(reason);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                "composite" => {
+                    if let Some(sources) = b.get("sources").and_then(Value::as_array) {
+                        for src in sources.iter().filter_map(Value::as_object) {
+                            for sdef in src.values().filter_map(Value::as_object) {
+                                for inner in sdef.values().filter_map(Value::as_object) {
+                                    if let Some(field) = inner.get("field").and_then(Value::as_str) {
+                                        if let Some(reason) = field_fielddata_failure(field, idx, include_text) {
+                                            return Some(reason);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
                 _ => {}
             }
             let Some(field) = b.get("field").and_then(Value::as_str) else { continue };
-            let Some(def) = crate::mapping::mapping_field_def(idx, field) else { continue };
-            let ftype = def.get("type").and_then(Value::as_str).unwrap_or("");
-            let text = matches!(ftype, "text" | "match_only_text" | "search_as_you_type" | "completion" | "annotated_text");
-            if include_text && text && def.get("fielddata").and_then(Value::as_bool) != Some(true) {
-                return Some(format!(
-                    "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{}] in order to load field data by uninverting the inverted index. Note that this can use significant memory.",
-                    field
-                ));
-            }
-            if !text && def.get("doc_values").and_then(Value::as_bool) == Some(false) {
-                return Some(format!(
-                    "Can't load fielddata on [{}] because fielddata is unsupported on fields of type [{}]. Use doc values instead.",
-                    field, ftype
-                ));
+            if let Some(reason) = field_fielddata_failure(field, idx, include_text) {
+                return Some(reason);
             }
         }
+    }
+    None
+}
+
+fn field_fielddata_failure(field: &str, idx: &Index, include_text: bool) -> Option<String> {
+    let def = crate::mapping::mapping_field_def(idx, field)?;
+    let ftype = def.get("type").and_then(Value::as_str).unwrap_or("");
+    let text = matches!(ftype, "text" | "match_only_text" | "search_as_you_type" | "completion" | "annotated_text");
+    if include_text && text && def.get("fielddata").and_then(Value::as_bool) != Some(true) {
+        return Some(format!(
+            "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{}] in order to load field data by uninverting the inverted index. Note that this can use significant memory.",
+            field
+        ));
+    }
+    if !text && def.get("doc_values").and_then(Value::as_bool) == Some(false) {
+        return Some(format!(
+            "Can't load fielddata on [{}] because fielddata is unsupported on fields of type [{}]. Use doc values instead.",
+            field, ftype
+        ));
     }
     None
 }

@@ -18,7 +18,7 @@ func NormalizeMapping(v any) {
 	switch t := v.(type) {
 	case map[string]any:
 		for k, val := range t {
-			if k == "_meta" {
+			if k == "_meta" || k == "script" {
 				continue
 			}
 			if s, ok := val.(string); ok {

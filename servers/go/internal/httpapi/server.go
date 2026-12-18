@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -1146,6 +1147,30 @@ func queryBool(r *http.Request, key string) bool {
 	return v[0] == "" || v[0] == "true"
 }
 
+// resolveSingleReadTarget resolves a name for a single-index document read
+// (GET /_doc, GET /_source). An alias over multiple indices is refused with
+// 400 illegal_argument_exception even when one is marked as is_write_index.
+func (s *Server) resolveSingleReadTarget(name string) (*model.Index, *apierr.Error) {
+	if idx, ok := s.Indices[name]; ok {
+		return idx, nil
+	}
+	var found []string
+	for _, idx := range s.Indices {
+		if _, ok := idx.Aliases[name]; ok {
+			found = append(found, idx.Name)
+		}
+	}
+	switch len(found) {
+	case 1:
+		return s.Indices[found[0]], nil
+	case 0:
+		return s.resolveReadTarget(name)
+	}
+	sort.Strings(found)
+	return nil, apierr.BadRequest("alias [" + name + "] has more than one index associated with it [" +
+		strings.Join(found, ", ") + "], can't execute a single index op")
+}
+
 // resolveReadTarget resolves a name to a concrete index for read operations,
 // following aliases when necessary.
 func (s *Server) resolveReadTarget(name string) (*model.Index, *apierr.Error) {
@@ -1264,6 +1289,12 @@ func (s *Server) handleCount(w http.ResponseWriter, r *http.Request, name string
 	matchAll := false
 	if query == nil {
 		query = map[string]any{"match_all": map[string]any{}}
+	}
+	if access := scopedIndexAccess(r); access != nil {
+		if err := s.checkLookups(access, query); err != nil {
+			writeError(w, err)
+			return
+		}
 	}
 	if _, ok := query["match_all"]; ok {
 		matchAll = true

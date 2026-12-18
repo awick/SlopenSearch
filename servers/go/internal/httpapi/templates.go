@@ -798,13 +798,9 @@ func (s *Server) simulateTemplate(w http.ResponseWriter, r *http.Request, name s
 		b := composed.overlapping[j].(map[string]any)["name"].(string)
 		return a < b
 	})
-	inner := map[string]any{}
-	for k, v := range composed.settings {
-		inner[strings.TrimPrefix(k, "index.")] = settings.ValueString(v)
-	}
 	tplView := map[string]any{"aliases": composed.aliases}
 	if len(composed.settings) > 0 {
-		tplView["settings"] = map[string]any{"index": inner}
+		tplView["settings"] = settingsToNested(composed.settings)
 	}
 	if len(composed.mappings) > 0 {
 		tplView["mappings"] = composed.mappings
@@ -825,13 +821,9 @@ func (s *Server) simulateForIndex(w http.ResponseWriter, r *http.Request, indexN
 		b := composed.overlapping[j].(map[string]any)["name"].(string)
 		return a < b
 	})
-	inner := map[string]any{}
-	for k, v := range composed.settings {
-		inner[strings.TrimPrefix(k, "index.")] = settings.ValueString(v)
-	}
 	tplView := map[string]any{"aliases": composed.aliases}
 	if len(composed.settings) > 0 {
-		tplView["settings"] = map[string]any{"index": inner}
+		tplView["settings"] = settingsToNested(composed.settings)
 	}
 	if len(composed.mappings) > 0 {
 		tplView["mappings"] = composed.mappings

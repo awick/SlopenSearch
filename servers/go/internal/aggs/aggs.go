@@ -2026,7 +2026,6 @@ func histogramAgg(name, field string, spec map[string]any, docs []map[string]any
 	minDocCount := jsonv.Int(spec, "min_doc_count", 0)
 	counts := map[float64]int{}
 	group := map[float64][]map[string]any{}
-	bucketOf := func(f float64) float64 { return math.Floor((f-offset)/interval)*interval + offset }
 	var docKeys []float64
 	floatRange := ft == "float_range" || ft == "double_range"
 	for _, d := range docs {
@@ -2038,7 +2037,7 @@ func histogramAgg(name, field string, spec map[string]any, docs []map[string]any
 			v = missing
 		}
 		// a doc lands once in each bucket any of its values (or ranges) touch
-		docKeys = histogramDocKeys(v, bucketOf, interval, floatRange, docKeys[:0])
+		docKeys = histogramDocKeys(v, interval, offset, floatRange, docKeys[:0])
 		for _, key := range docKeys {
 			counts[key]++
 			group[key] = append(group[key], d)
@@ -2454,23 +2453,25 @@ func docsToHits(docs []map[string]any, idx *model.Index) []Hit {
 
 // histogramDocKeys appends to keys, once each, the histogram buckets a field
 // value touches: one per number, every bucket a range value spans.
-func histogramDocKeys(v any, bucketOf func(float64) float64, interval float64, floatRange bool, keys []float64) []float64 {
+func histogramDocKeys(v any, interval, offset float64, floatRange bool, keys []float64) []float64 {
 	switch t := v.(type) {
 	case []any:
 		for _, e := range t {
-			keys = histogramDocKeys(e, bucketOf, interval, floatRange, keys)
+			keys = histogramDocKeys(e, interval, offset, floatRange, keys)
 		}
 	case map[string]any:
 		lo, okLo := histRangeBound(t, "gte", "gt", true, floatRange)
 		hi, okHi := histRangeBound(t, "lte", "lt", false, floatRange)
 		if okLo && okHi && hi >= lo {
-			for k := bucketOf(lo); k <= bucketOf(hi); k += interval {
-				keys = appendKeyOnce(keys, k)
+			start := int64(math.Floor((lo - offset) / interval))
+			end := int64(math.Floor((hi - offset) / interval))
+			for i := start; i <= end; i++ {
+				keys = appendKeyOnce(keys, float64(i)*interval+offset)
 			}
 		}
 	default:
 		if f, ok := jsonv.ToFloat(v); ok {
-			keys = appendKeyOnce(keys, bucketOf(f))
+			keys = appendKeyOnce(keys, math.Floor((f-offset)/interval)*interval+offset)
 		}
 	}
 	return keys
@@ -2530,27 +2531,68 @@ func FielddataFailureReason(spec map[string]any, idx *model.Index, includeText b
 					return reason
 				}
 				continue
-			case "meta", "significant_text":
-				// significant_text reads the text itself
+			case "meta", "significant_text", "missing":
+				// significant_text reads the text itself; missing checks existence
+				continue
+			case "multi_terms":
+				if terms, ok := b["terms"].([]any); ok {
+					for _, item := range terms {
+						if m, ok := item.(map[string]any); ok {
+							if field, _ := m["field"].(string); field != "" {
+								if reason := fieldFielddataFailure(field, idx, includeText); reason != "" {
+									return reason
+								}
+							}
+						}
+					}
+				}
+				continue
+			case "composite":
+				if sources, ok := b["sources"].([]any); ok {
+					for _, src := range sources {
+						if sm, ok := src.(map[string]any); ok {
+							for _, sdef := range sm {
+								if dm, ok := sdef.(map[string]any); ok {
+									for _, inner := range dm {
+										if im, ok := inner.(map[string]any); ok {
+											if field, _ := im["field"].(string); field != "" {
+												if reason := fieldFielddataFailure(field, idx, includeText); reason != "" {
+													return reason
+												}
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
 				continue
 			}
 			field, _ := b["field"].(string)
 			if field == "" {
 				continue
 			}
-			def, ok := mapping.FieldDef(idx, field)
-			if !ok {
-				continue
-			}
-			ft, _ := def["type"].(string)
-			text := search.TextLikeTypes[ft]
-			if fd, _ := def["fielddata"].(bool); includeText && text && !fd {
-				return "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [" + field + "] in order to load field data by uninverting the inverted index. Note that this can use significant memory."
-			}
-			if !text && def["doc_values"] == false {
-				return fmt.Sprintf("Can't load fielddata on [%s] because fielddata is unsupported on fields of type [%s]. Use doc values instead.", field, ft)
+			if reason := fieldFielddataFailure(field, idx, includeText); reason != "" {
+				return reason
 			}
 		}
+	}
+	return ""
+}
+
+func fieldFielddataFailure(field string, idx *model.Index, includeText bool) string {
+	def, ok := mapping.FieldDef(idx, field)
+	if !ok {
+		return ""
+	}
+	ft, _ := def["type"].(string)
+	text := search.TextLikeTypes[ft]
+	if fd, _ := def["fielddata"].(bool); includeText && text && !fd {
+		return "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [" + field + "] in order to load field data by uninverting the inverted index. Note that this can use significant memory."
+	}
+	if !text && def["doc_values"] == false {
+		return fmt.Sprintf("Can't load fielddata on [%s] because fielddata is unsupported on fields of type [%s]. Use doc values instead.", field, ft)
 	}
 	return ""
 }

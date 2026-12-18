@@ -165,6 +165,14 @@ func (s *Server) handleReindex(w http.ResponseWriter, r *http.Request) {
 		writeError(w, apiErr)
 		return
 	}
+	if query != nil {
+		if access := scopedIndexAccess(r); access != nil {
+			if err := s.checkLookups(access, query); err != nil {
+				writeError(w, err)
+				return
+			}
+		}
+	}
 	type item struct {
 		idx *model.Index
 		id  string

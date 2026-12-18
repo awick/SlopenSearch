@@ -5,7 +5,7 @@ use crate::errors::{err_response, json_response, ApiError};
 use crate::http::security::{self, DELETE, INDEX, UPDATE};
 use crate::search::fetch::{eval_doc, precompute_doc_values};
 use crate::http::shared::{
-    parse_resolve_params, resolve_read_target, resolve_write_target, ResolveOpts2,
+    parse_resolve_params, resolve_write_target, ResolveOpts2,
 };
 use crate::model::{Index, Store};
 use crate::http::Req;
@@ -974,7 +974,7 @@ pub fn handle_get_doc(store: &mut Store, req: &Req, name: &str, id: &str) -> Res
 
 fn get_doc_at(store: &mut Store, req: &Req, name: &str, id: &str) -> Response {
     if let Some(r) = bad_param(req) { return r; }
-    let target = match resolve_read_target(store, name) {
+    let target = match crate::http::shared::resolve_single_read_target(store, name) {
         Ok(t) => t.name.clone(),
         Err(mut e) => {
             if e.typ == "index_not_found_exception" {
@@ -1134,7 +1134,7 @@ pub fn handle_get_source(store: &mut Store, req: &Req, name: &str, id: &str) -> 
 
 fn get_source_at(store: &mut Store, req: &Req, name: &str, id: &str) -> Response {
     if let Some(r) = bad_param(req) { return r; }
-    let target = match resolve_read_target(store, name) {
+    let target = match crate::http::shared::resolve_single_read_target(store, name) {
         Ok(t) => t.name.clone(),
         Err(e) => return err_response(e),
     };
@@ -1642,7 +1642,6 @@ pub fn handle_update_doc(store: &mut Store, req: &Req, name: &str, id: &str) -> 
     let mut new_version = old_version;
     let mut new_seq = idx.seq_nos.get(id).copied().unwrap_or(0);
     let mut out_source: Option<Map<String, Value>> = None;
-    let mut missing_created = false;
 
     if existing_doc.is_none() && body.get("upsert").is_none() && !body.get("doc_as_upsert").and_then(|v| v.as_bool()).unwrap_or(false) {
         return err_response(
@@ -1752,7 +1751,6 @@ pub fn handle_update_doc(store: &mut Store, req: &Req, name: &str, id: &str) -> 
     } else {
         result = "created";
         status = 201;
-        missing_created = true;
         let mut base = if body.get("doc_as_upsert").and_then(|v| v.as_bool()).unwrap_or(false) {
             body.get("doc").and_then(|d| d.as_object()).cloned().unwrap_or_default()
         } else {
@@ -1800,9 +1798,14 @@ pub fn handle_update_doc(store: &mut Store, req: &Req, name: &str, id: &str) -> 
     resp.insert("_id".to_string(), json!(id));
     resp.insert("_version".to_string(), json!(new_version));
     resp.insert("result".to_string(), json!(result));
-    resp.insert("_shards".to_string(), json!({"total": if missing_created { 1 } else { 0 }, "successful": if missing_created { 1 } else { 0 }, "failed": 0}));
-    resp.insert("_seq_no".to_string(), json!(new_seq));
     let upd_shard = store.indices[&target].shard_for(id, req.param("routing").unwrap_or("")).max(0) as usize;
+    let shards = if result == "noop" {
+        json!({"total": 0, "successful": 0, "failed": 0})
+    } else {
+        crate::http::allocation_api::doc_write_shards_alloc(store, &store.indices[&target], upd_shard)
+    };
+    resp.insert("_shards".to_string(), shards);
+    resp.insert("_seq_no".to_string(), json!(new_seq));
     let upd_pt = store.shard_primary_term(&target, upd_shard);
     store.set_doc_primary_term(&target, id, upd_pt);
     resp.insert("_primary_term".to_string(), json!(upd_pt));
@@ -2263,6 +2266,11 @@ fn handle_count_visible(store: &mut Store, req: &Req, name: &str) -> Response {
             if let Some(df) = req.param("df") {
                 mm.insert("fields".to_string(), json!([df]));
             }
+        }
+    }
+    if let Some(access) = &req.index_access {
+        if let Err(e) = access.check_lookups_in(store, &query) {
+            return err_response(e);
         }
     }
     if let Err(e) = crate::search::request::resolve_terms_lookups_value(store, &mut query) {
@@ -4118,6 +4126,11 @@ fn explain_at(store: &mut Store, req: &Req, name: &str, id: &str) -> Response {
         Some(i) => i,
         None => return err_response(crate::http::shared::err_index_not_found_named(name)),
     };
+    if let Some(access) = &req.index_access {
+        if let Err(e) = access.check_lookups_in(store, &query_val) {
+            return err_response(e);
+        }
+    }
     if let Err(e) = crate::search::request::resolve_terms_lookups_value(store, &mut query_val) {
         return err_response(e);
     }
@@ -4404,7 +4417,7 @@ fn byq_max_docs(req: &Req, body: &Map<String, Value>) -> Option<usize> {
 fn byq_matched(store: &Store, target: &str, req: &Req, body: &Map<String, Value>, required: bool) -> Result<Vec<String>, ApiError> {
     let mut query = byq_query(req, body, required)?;
     if let Some(access) = &req.index_access {
-        access.check_lookups(&query)?;
+        access.check_lookups_in(store, &query)?;
     }
     crate::search::request::resolve_terms_lookups_value(store, &mut query)?;
     let qm = query.as_object().cloned().unwrap_or_default();

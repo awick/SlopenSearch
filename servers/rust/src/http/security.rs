@@ -136,7 +136,36 @@ impl IndexAccess {
         Err(self.denied("indices:admin/create"))
     }
 
+    fn lookup_allowed(&self, store: Option<&crate::model::Store>, action: &str, name: &str) -> bool {
+        if let Some(store) = store {
+            if store.indices.contains_key(name) {
+                return self.allowed(action, name);
+            }
+            let mut found = false;
+            for idx in store.indices.values() {
+                if idx.aliases.contains_key(name) {
+                    found = true;
+                    if !self.allowed(action, &idx.name) {
+                        return false;
+                    }
+                }
+            }
+            if found {
+                return true;
+            }
+        }
+        self.allowed(action, name)
+    }
+
+    pub(crate) fn check_lookups_in(&self, store: &crate::model::Store, value: &Value) -> Result<(), ApiError> {
+        self.check_lookups_opt(Some(store), value)
+    }
+
     pub(crate) fn check_lookups(&self, value: &Value) -> Result<(), ApiError> {
+        self.check_lookups_opt(None, value)
+    }
+
+    fn check_lookups_opt(&self, store: Option<&crate::model::Store>, value: &Value) -> Result<(), ApiError> {
         match value {
             Value::Object(object) => {
                 if let Some(raw) = object
@@ -150,7 +179,7 @@ impl IndexAccess {
                         .unwrap_or_else(|_| raw.as_bytes().to_vec());
                     if let Ok(inner) = serde_json::from_slice::<Value>(&decoded) {
                         if inner.is_object() {
-                            self.check_lookups(&inner)?;
+                            self.check_lookups_opt(store, &inner)?;
                         }
                     }
                 }
@@ -161,7 +190,7 @@ impl IndexAccess {
                     .and_then(Value::as_str)
                     .filter(|index| !index.is_empty())
                 {
-                    if !self.allowed(GET, index) {
+                    if !self.lookup_allowed(store, GET, index) {
                         return Err(self.denied(GET));
                     }
                 }
@@ -170,7 +199,7 @@ impl IndexAccess {
                     .chain(object.get("indexed_shape"));
                 for lookup in lookups {
                     if let Some(index) = lookup.get("index").and_then(Value::as_str).filter(|index| !index.is_empty()) {
-                        if !self.allowed(GET, index) {
+                        if !self.lookup_allowed(store, GET, index) {
                             return Err(self.denied(GET));
                         }
                     }
@@ -178,20 +207,20 @@ impl IndexAccess {
                 if let Some(mlt) = object.get("more_like_this") {
                     for kind in ["like", "unlike"] {
                         if let Some(documents) = mlt.get(kind) {
-                            self.check_document_refs(documents, GET)?;
+                            self.check_document_refs(store, documents, GET)?;
                         }
                     }
                 }
                 if let Some(documents) = object.get("pinned").and_then(|pinned| pinned.get("docs")) {
-                    self.check_document_refs(documents, SEARCH)?;
+                    self.check_document_refs(store, documents, SEARCH)?;
                 }
                 for child in object.values() {
-                    self.check_lookups(child)?;
+                    self.check_lookups_opt(store, child)?;
                 }
             }
             Value::Array(values) => {
                 for child in values {
-                    self.check_lookups(child)?;
+                    self.check_lookups_opt(store, child)?;
                 }
             }
             _ => {}
@@ -199,14 +228,14 @@ impl IndexAccess {
         Ok(())
     }
 
-    fn check_document_refs(&self, value: &Value, action: &str) -> Result<(), ApiError> {
+    fn check_document_refs(&self, store: Option<&crate::model::Store>, value: &Value, action: &str) -> Result<(), ApiError> {
         if let Some(refs) = value.as_array() {
             for document in refs {
-                self.check_document_refs(document, action)?;
+                self.check_document_refs(store, document, action)?;
             }
         }
         if let Some(index) = value.get("_index").and_then(Value::as_str).filter(|index| !index.is_empty()) {
-            if !self.allowed(action, index) {
+            if !self.lookup_allowed(store, action, index) {
                 return Err(self.denied(action));
             }
         }

@@ -1024,6 +1024,33 @@ func ToJSON(v any) any {
 	return ToString(v)
 }
 
+// ToDocJSON converts a Painless value to Go values matching a JSON-decoded
+// document: integers and finite float32 values become json.Number so field
+// parsers (e.g. keyword, text) accept them identically to indexed JSON.
+func ToDocJSON(v any) any {
+	return scriptNumbersAsJSON(ToJSON(v))
+}
+
+func scriptNumbersAsJSON(v any) any {
+	switch t := v.(type) {
+	case map[string]any:
+		for k, e := range t {
+			t[k] = scriptNumbersAsJSON(e)
+		}
+	case []any:
+		for i, e := range t {
+			t[i] = scriptNumbersAsJSON(e)
+		}
+	case int64:
+		return json.Number(strconv.FormatInt(t, 10))
+	case JSONFloat32:
+		if f := float64(t); !math.IsNaN(f) && !math.IsInf(f, 0) {
+			return json.Number(javafmt.Float(float32(t)))
+		}
+	}
+	return v
+}
+
 // JSONFloat32 renders a float the way Jackson prints a Java float.
 type JSONFloat32 float32
 

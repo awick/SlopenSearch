@@ -263,7 +263,7 @@ func (s *Server) computeIndexHealthAlloc(idx *model.Index) indexHealth {
 func (s *Server) docWriteShardsAlloc(idx *model.Index, shard int) map[string]any {
 	snap := s.clusterSnapshot()
 	if !snap.MultiNode {
-		return map[string]any{"total": idx.NumShards(), "successful": idx.NumShards(), "failed": 0}
+		return map[string]any{"total": 1 + idx.NumReplicas(), "successful": 1, "failed": 0}
 	}
 	alloc := s.indexAllocation(idx)
 	if shard < 0 || shard >= len(alloc.Shards) {

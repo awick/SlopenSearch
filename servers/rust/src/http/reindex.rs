@@ -189,6 +189,11 @@ pub fn handle_reindex(store: &mut Store, req: &Req) -> Response {
     let script_raw = body.get("script").cloned();
     let mut query = src_raw.get("query").cloned();
     if let Some(q) = query.as_mut() {
+        if let Some(access) = &req.index_access {
+            if let Err(e) = access.check_lookups_in(store, q) {
+                return err_response(e);
+            }
+        }
         if let Err(e) = crate::search::request::resolve_terms_lookups_value(store, q) {
             return err_response(e);
         }

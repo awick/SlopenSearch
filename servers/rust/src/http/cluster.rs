@@ -274,7 +274,7 @@ pub(crate) fn compute_index_health(idx: &Index) -> IndexHealth {
 pub(crate) fn doc_write_shards(idx: &Index) -> Value {
     let snap = crate::cluster::snapshot();
     if !snap.multi_node {
-        return json!({"total": idx.num_shards(), "successful": idx.num_shards(), "failed": 0});
+        return json!({"total": 1 + idx.num_replicas(), "successful": 1, "failed": 0});
     }
     let dn = (snap.data_node_count() as i64).max(1);
     let total = 1 + idx.num_replicas();

@@ -864,17 +864,10 @@ fn simulate_template(store: &Store, name: &str, body: Option<&Map<String, Value>
     composed
         .overlapping
         .sort_by_key(|v| v.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string());
-    let mut inner = Map::new();
-    for (k, v) in &composed.settings {
-        inner.insert(
-            k.strip_prefix("index.").unwrap_or(k).to_string(),
-            Value::String(settings_value_string(v)),
-        );
-    }
     let mut tpl_view = Map::new();
     tpl_view.insert("aliases".to_string(), Value::Object(composed.aliases.clone()));
     if !composed.settings.is_empty() {
-        tpl_view.insert("settings".to_string(), json!({"index": inner}));
+        tpl_view.insert("settings".to_string(), settings_to_nested(&composed.settings));
     }
     if composed
         .mappings
@@ -919,17 +912,10 @@ fn render_simulate(composed: &ComposedTemplate) -> Response {
             .unwrap_or("")
             .to_string()
     });
-    let mut inner = Map::new();
-    for (k, v) in &composed.settings {
-        inner.insert(
-            k.strip_prefix("index.").unwrap_or(k).to_string(),
-            Value::String(settings_value_string(v)),
-        );
-    }
     let mut tpl_view = Map::new();
     tpl_view.insert("aliases".to_string(), Value::Object(composed.aliases.clone()));
     if !composed.settings.is_empty() {
-        tpl_view.insert("settings".to_string(), json!({"index": inner}));
+        tpl_view.insert("settings".to_string(), settings_to_nested(&composed.settings));
     }
     if composed
         .mappings

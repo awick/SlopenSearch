@@ -788,7 +788,7 @@ func (s *Server) handleGetDoc(w http.ResponseWriter, r *http.Request, name, id s
 		writeError(w, err)
 		return
 	}
-	idx, apiErr := s.resolveReadTarget(name)
+	idx, apiErr := s.resolveSingleReadTarget(name)
 	if apiErr != nil {
 		if apiErr.Type == "index_not_found_exception" {
 			apiErr.Fields = map[string]any{"index": name, "resource.type": "index_expression", "resource.id": name, "index_uuid": "_na_"}
@@ -913,7 +913,7 @@ func (s *Server) handleGetSource(w http.ResponseWriter, r *http.Request, name, i
 		writeError(w, err)
 		return
 	}
-	idx, apiErr := s.resolveReadTarget(name)
+	idx, apiErr := s.resolveSingleReadTarget(name)
 	if apiErr != nil {
 		writeError(w, apiErr)
 		return

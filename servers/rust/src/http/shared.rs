@@ -418,6 +418,34 @@ pub fn err_no_write_index(alias: &str) -> ApiError {
     ))
 }
 
+pub fn resolve_single_read_target<'a>(store: &'a Store, name: &str) -> Result<&'a Index, ApiError> {
+    if let Some(idx) = store.indices.get(name) {
+        return Ok(idx);
+    }
+    let mut found: Vec<&str> = store
+        .indices
+        .values()
+        .filter(|i| i.aliases.contains_key(name))
+        .map(|i| i.name.as_str())
+        .collect();
+    match found.len() {
+        0 => resolve_read_target(store, name),
+        1 => Ok(&store.indices[found[0]]),
+        _ => {
+            found.sort_unstable();
+            Err(ApiError::new(
+                "illegal_argument_exception",
+                &format!(
+                    "alias [{}] has more than one index associated with it [{}], can't execute a single index op",
+                    name,
+                    found.join(", ")
+                ),
+                400,
+            ))
+        }
+    }
+}
+
 pub fn resolve_read_target<'a>(store: &'a Store, name: &str) -> Result<&'a Index, ApiError> {
     if let Some(idx) = store.indices.get(name) {
         return Ok(idx);
@@ -2091,7 +2119,7 @@ pub fn normalize_mapping_params(v: &mut Value) {
     match v {
         Value::Object(m) => {
             for (k, val) in m.iter_mut() {
-                if k == "_meta" {
+                if k == "_meta" || k == "script" {
                     continue;
                 }
                 if let Value::String(s) = val {

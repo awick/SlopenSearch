@@ -50,10 +50,10 @@ pub fn run_search(
 ) -> Result<Value, ApiError> {
     if let Some(access) = &req.index_access {
         access.check_indices(names)?;
-        access.check_lookups(body)?;
+        access.check_lookups_in(store, body)?;
         for name in names {
             if let Some(filter) = search_alias_filter(&store.indices[name], url_name) {
-                access.check_lookups(&filter)?;
+                access.check_lookups_in(store, &filter)?;
             }
         }
     }

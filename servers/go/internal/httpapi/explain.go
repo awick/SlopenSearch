@@ -39,6 +39,12 @@ func (s *Server) handleExplain(w http.ResponseWriter, r *http.Request, name, id 
 		writeError(w, apierr.Parsing("[query] malformed"))
 		return
 	}
+	if access := scopedIndexAccess(r); access != nil {
+		if err := s.checkLookups(access, qmap); err != nil {
+			writeError(w, err)
+			return
+		}
+	}
 	qc := search.NewQueryCtxForDoc(idx, id, doc)
 	matched, score, qerr := qc.Eval(qmap)
 	if qerr != nil {

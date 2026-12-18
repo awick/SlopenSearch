@@ -1126,10 +1126,14 @@ func (c *ParseContext) indexObject(path string, def map[string]any, raw any) *ap
 }
 
 func (c *ParseContext) indexObjectMap(path string, props map[string]any, src map[string]any) *apierr.Error {
-	// {"dns.ip": x} indexes as dns -> ip, like OpenSearch, not as a field named "dns.ip"
-	src, derr := ExpandDottedObject(src)
-	if derr != nil {
-		return derr
+	// {"dns.ip": x} indexes as dns -> ip, like OpenSearch, not as a field named "dns.ip".
+	// ExpandDottedObject expands the full document tree, so only run it once at the root.
+	if path == "" {
+		var derr *apierr.Error
+		src, derr = ExpandDottedObject(src)
+		if derr != nil {
+			return derr
+		}
 	}
 	for rawK, v := range src {
 		k := strings.TrimRight(rawK, ".")
@@ -1213,6 +1217,8 @@ func (c *ParseContext) indexObjectMap(path string, props map[string]any, src map
 					if node == nil {
 						node = map[string]any{}
 						cur[part] = node
+					} else if !isObjectMappingDef(node) {
+						return dottedConflict(part)
 					}
 					sub, _ := node["properties"].(map[string]any)
 					if sub == nil {

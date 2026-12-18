@@ -278,7 +278,7 @@ pub(crate) fn index_allocation(store: &Store, idx: &Index) -> IndexAllocation {
 pub(crate) fn doc_write_shards_alloc(store: &Store, idx: &Index, shard: usize) -> Value {
     let snap = crate::cluster::snapshot();
     if !snap.multi_node {
-        return json!({"total": idx.num_shards(), "successful": idx.num_shards(), "failed": 0});
+        return json!({"total": 1 + idx.num_replicas(), "successful": 1, "failed": 0});
     }
     let alloc = index_allocation(store, idx);
     let sh = if shard < alloc.shards.len() { shard } else { 0 };

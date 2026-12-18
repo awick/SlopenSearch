@@ -989,6 +989,9 @@ fn list_docs(
     };
     let mut query = query;
     if let Some(q) = query.as_mut() {
+        if let Some(access) = &job.base.index_access {
+            access.check_lookups_in(store, q)?;
+        }
         crate::search::request::resolve_terms_lookups_value(store, q)?;
     }
     let qm = query.as_ref().and_then(|q| q.as_object());
