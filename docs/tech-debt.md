@@ -46,3 +46,28 @@ Tracked small fixes and cleanups deferred from PRs and reviews.
     - `missing` aggregations on a `text` field do not require `fielddata` in OpenSearch, but currently have a top-level `"field"` key and would be flagged as a shard failure.
     - `multi_terms` (`terms: [{"field": ...}]`) and `composite` (`sources: [{...: {"terms": {"field": ...}}}]`) nest their field references deeper than `b["field"]`, so they are not caught by the per-index pre-check.
   - **Fix:** Exempt `"missing"` alongside `"significant_text"`, and inspect `terms` / `sources` for `multi_terms` and `composite` when checking per-index text fielddata failures.
+
+## Terms lookups & script updates: follow-ups from PR #9
+
+- **Go & Rust — `checkLookups` / `check_lookups` with alias lookups and non-search endpoints:**
+  - **Where:** `servers/go/internal/httpapi/index_access.go` (`checkLookups`), `servers/rust/src/http/security.rs` (`check_lookups`), plus `_count`, `_explain`, `_reindex`, and `tasks_async` handlers.
+  - **Issue:** `checkLookups` / `check_lookups` checks `GET` permission against the literal `lookup["index"]` name rather than the concrete index an alias resolves to, and `_count`, `_explain`, `_reindex`, and async by-query do not call `checkLookups` / `check_lookups` before resolving terms lookups.
+  - **Fix:** Resolve aliases to their underlying concrete index when authorizing cross-index lookups, and call `checkLookups` / `check_lookups` in `_count`, `_explain`, `_reindex`, and async by-query.
+
+- **Go — ingest `script` processor numbers in `keyword` fields:**
+  - **Where:** `servers/go/internal/ingest/processors_extra.go` (script processor, lines ~1065–1067)
+  - **Issue:** Writes `painless.ToJSON(e.Value)` directly into `env.source` without converting `int64` / `painless.JSONFloat32` to `json.Number` (unlike `runUpdateScriptCtx` in PR #9), so an ingest script setting a number on a `keyword` (or `text`) field will fail with `mapper_parsing_exception ... malformed`.
+  - **Fix:** Share `scriptNumbersAsJSON` (e.g. in `painless` or `jsonv`) and apply it when writing script results back into `env.source`.
+
+- **Go & Rust — document `GET` through a multi-index alias:**
+  - **Issue:** Noted in PR #9: a document `GET` through an alias spanning multiple indices returns the first or write index's document on both servers, whereas OpenSearch refuses it with 400 `illegal_argument_exception` (`alias [...] has more than one index associated with it [...], can't execute a single index op`), even when one index has `is_write_index: true`.
+  - **Fix:** Reuse the single-index alias resolution / error check for document `GET` / `_source` endpoints.
+
+- **Go — realtime `GET` right after `_update_by_query` returns stale `_source`:**
+  - **Where:** `servers/go/internal/httpapi/byquery.go`
+  - **Issue:** Noted in PR #9: immediately after `_update_by_query`, a realtime `GET` returns the pre-update `_source` even though `_search` sees the updated document.
+  - **Fix:** Ensure `_update_by_query` updates the realtime document store (and `RawDocs` / `Pending` state) consistently with single-doc `_update`.
+
+- **Go & Rust — `_update` `_shards.total` with replicas:**
+  - **Issue:** Noted in PR #9: `_update` reports `_shards.total` as `1` (Go) or `0` (Rust) where OpenSearch reports `2` for an index with 1 replica.
+  - **Fix:** Compute `_shards.total` in `_update` from the index's shard + replica count (`docWriteShards`).
