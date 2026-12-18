@@ -397,6 +397,122 @@ def test_terms_lookup_missing_index_errors(client, tl):
     assert r.json()["error"]["type"] == "index_not_found_exception"
 
 
+@pytest.fixture
+def lookup_alias(client, lookup):
+    alias = _uname("alias")
+    r = client.post("/_aliases", json={"actions": [{"add": {"index": lookup, "alias": alias}}]})
+    assert r.status_code == 200, r.text
+    yield alias
+    client.post("/_aliases", json={"actions": [{"remove": {"index": lookup, "alias": alias}}]})
+
+
+@pytest.mark.parametrize(
+    "doc_id,path,routing,expected",
+    [
+        ("L1", "vals", None, {"2", "3"}),
+        ("L1", "nest.inner", None, {"4"}),
+        ("L3", "vals", "r1", {"3"}),
+        ("missing-doc", "vals", None, set()),
+    ],
+)
+def test_terms_lookup_through_alias(client, tl, lookup_alias, doc_id, path, routing, expected):
+    spec = {"index": lookup_alias, "id": doc_id, "path": path}
+    if routing:
+        spec["routing"] = routing
+    assert _q(client, tl, {"terms": {"kw": spec}}) == expected
+
+
+def test_terms_lookup_through_filtered_alias_ignores_the_filter(client, tl, lookup):
+    alias = _uname("filtered")
+    r = client.post("/_aliases", json={"actions": [{"add": {
+        "index": lookup, "alias": alias, "filter": {"term": {"vals": "nomatch"}}}}]})
+    assert r.status_code == 200, r.text
+    try:
+        q = {"terms": {"kw": {"index": alias, "id": "L1", "path": "vals"}}}
+        assert _q(client, tl, q) == {"2", "3"}
+    finally:
+        client.post("/_aliases", json={"actions": [{"remove": {"index": lookup, "alias": alias}}]})
+
+
+@pytest.mark.parametrize("write_index", [False, True])
+def test_terms_lookup_through_alias_over_several_indices_errors(client, tl, write_index):
+    alias = _uname("multi")
+    a = _create(client, {"properties": {"vals": {"type": "keyword"}}}, [("L1", {"vals": ["apple"]})])
+    b = _create(client, {"properties": {"vals": {"type": "keyword"}}}, [("L1", {"vals": ["banana"]})])
+    try:
+        r = client.post("/_aliases", json={"actions": [
+            {"add": {"index": a, "alias": alias, "is_write_index": write_index}},
+            {"add": {"index": b, "alias": alias}},
+        ]})
+        assert r.status_code == 200, r.text
+        q = {"terms": {"kw": {"index": alias, "id": "L1", "path": "vals"}}}
+        r = _raw(client, tl, {"query": q})
+        assert r.status_code == 400
+        err = r.json()["error"]
+        assert err["type"] == "illegal_argument_exception"
+        assert err["root_cause"][0]["type"] == "illegal_argument_exception"
+        # OpenSearch lists the indices in hash order
+        reason = err["reason"]
+        prefix = f"alias [{alias}] has more than one index associated with it ["
+        suffix = "], can't execute a single index op"
+        assert reason.startswith(prefix) and reason.endswith(suffix), reason
+        assert sorted(reason[len(prefix):-len(suffix)].split(", ")) == sorted([a, b])
+    finally:
+        _drop(client, a)
+        _drop(client, b)
+
+
+@pytest.fixture
+def lookup_target(client, lookup):
+    name = _create(client, {"properties": {"kw": {"type": "keyword"}}},
+                   [("1", {"kw": "apple"}), ("2", {"kw": "banana"}), ("3", {"kw": "cherry"})])
+    yield name
+    _drop(client, name)
+
+
+@pytest.mark.parametrize("via_alias", [False, True])
+def test_terms_lookup_in_count(client, lookup, lookup_alias, lookup_target, via_alias):
+    index = lookup_alias if via_alias else lookup
+    q = {"terms": {"kw": {"index": index, "id": "L1", "path": "vals"}}}
+    r = client.post(f"/{lookup_target}/_count", json={"query": q})
+    assert r.status_code == 200, r.text
+    assert r.json()["count"] == 2
+
+
+def test_terms_lookup_in_count_missing_index_errors(client, lookup_target):
+    q = {"terms": {"kw": {"index": _uname("nope"), "id": "x", "path": "vals"}}}
+    r = client.post(f"/{lookup_target}/_count", json={"query": q})
+    assert r.status_code == 404
+    assert r.json()["error"]["type"] == "index_not_found_exception"
+
+
+def test_terms_lookup_in_explain(client, lookup_alias, lookup_target):
+    q = {"terms": {"kw": {"index": lookup_alias, "id": "L1", "path": "vals"}}}
+    r = client.post(f"/{lookup_target}/_explain/1", json={"query": q})
+    assert r.status_code == 200, r.text
+    assert r.json()["matched"] is True
+    r = client.post(f"/{lookup_target}/_explain/3", json={"query": q})
+    assert r.status_code == 200, r.text
+    assert r.json()["matched"] is False
+
+
+def test_terms_lookup_in_update_by_query(client, lookup_alias, lookup_target):
+    q = {"terms": {"kw": {"index": lookup_alias, "id": "L1", "path": "vals"}}}
+    r = client.post(f"/{lookup_target}/_update_by_query", params={"refresh": "true"},
+                    json={"query": q, "script": {"source": "ctx._source.hit = true"}})
+    assert r.status_code == 200, r.text
+    assert r.json()["updated"] == 2
+    assert _q(client, lookup_target, {"term": {"hit": True}}) == {"1", "2"}
+
+
+def test_terms_lookup_in_delete_by_query(client, lookup_alias, lookup_target):
+    q = {"terms": {"kw": {"index": lookup_alias, "id": "L1", "path": "vals"}}}
+    r = client.post(f"/{lookup_target}/_delete_by_query", params={"refresh": "true"}, json={"query": q})
+    assert r.status_code == 200, r.text
+    assert r.json()["deleted"] == 2
+    assert _q(client, lookup_target, {"match_all": {}}) == {"3"}
+
+
 # --------------------------------------------------------------------------
 # terms_set
 # --------------------------------------------------------------------------

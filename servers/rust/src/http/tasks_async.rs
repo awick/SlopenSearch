@@ -987,6 +987,10 @@ fn list_docs(
     } else {
         super::byquery_multi::resolve_targets(store, &job.base, &spec)?
     };
+    let mut query = query;
+    if let Some(q) = query.as_mut() {
+        crate::search::request::resolve_terms_lookups_value(store, q)?;
+    }
     let qm = query.as_ref().and_then(|q| q.as_object());
     let mut out = Vec::new();
     for name in &names {

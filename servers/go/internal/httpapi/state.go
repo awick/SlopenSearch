@@ -3,6 +3,7 @@ package httpapi
 import (
 	"math/rand/v2"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -216,6 +217,30 @@ type clusterLookup struct{ s *Server }
 func (c clusterLookup) Index(name string) (*model.Index, bool) {
 	idx, ok := c.s.Indices[name]
 	return idx, ok
+}
+
+func (c clusterLookup) LookupIndex(name string) (*model.Index, *apierr.Error) {
+	if idx, ok := c.s.Indices[name]; ok {
+		return idx, nil
+	}
+	// a lookup through an alias reads its one index; the alias's filter and
+	// routing don't apply, and an alias of several indices is refused even
+	// when one is its write index
+	var found []string
+	for _, idx := range c.s.Indices {
+		if _, ok := idx.Aliases[name]; ok {
+			found = append(found, idx.Name)
+		}
+	}
+	switch len(found) {
+	case 0:
+		return nil, nil
+	case 1:
+		return c.s.Indices[found[0]], nil
+	}
+	sort.Strings(found)
+	return nil, apierr.BadRequest("alias [" + name + "] has more than one index associated with it [" +
+		strings.Join(found, ", ") + "], can't execute a single index op")
 }
 
 func (c clusterLookup) StoredScript(id string) (map[string]any, bool) {

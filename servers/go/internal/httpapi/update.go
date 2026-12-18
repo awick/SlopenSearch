@@ -1,10 +1,14 @@
 package httpapi
 
 import (
+	"encoding/json"
+	"math"
 	"net/http"
 	"reflect"
+	"strconv"
 
 	"slopensearch/internal/apierr"
+	"slopensearch/internal/javafmt"
 	"slopensearch/internal/jsonv"
 	"slopensearch/internal/mapping"
 	"slopensearch/internal/model"
@@ -265,7 +269,9 @@ func (s *Server) handleUpdateDoc(w http.ResponseWriter, r *http.Request, name, i
 			return
 		}
 	}
-	if op == "none" || op == "noop" || (detectNoop && reflect.DeepEqual(old, newDoc)) {
+	// detect_noop applies to a partial doc; a script that leaves _source as it
+	// was still updates the document unless it sets ctx.op
+	if op == "none" || op == "noop" || (detectNoop && !hasScript && reflect.DeepEqual(old, newDoc)) {
 		resp := ojson.Object{
 			{"_index", idx.Name}, {"_id", id}, {"_version", idx.CurrentVersion(id)}, {"result", "noop"},
 			{"_shards", map[string]any{"total": 0, "successful": 0, "failed": 0}},
@@ -446,7 +452,7 @@ func runUpdateScriptCtx(raw any, source map[string]any, index, id string, versio
 		res.op = "noop"
 	}
 	if src, ok := ctx.Get("_source"); ok {
-		if m, ok := painless.ToJSON(src).(map[string]any); ok {
+		if m, ok := scriptNumbersAsJSON(painless.ToJSON(src)).(map[string]any); ok {
 			res.source = m
 		}
 	}
@@ -456,6 +462,30 @@ func runUpdateScriptCtx(raw any, source map[string]any, index, id string, versio
 	res.id, _ = ctx.Get("_id")
 	res.index, _ = ctx.Get("_index")
 	return res, nil
+}
+
+// scriptNumbersAsJSON turns the integers and floats a script leaves in
+// _source into the json.Number a parsed document holds, as OpenSearch
+// serializes the script's _source and parses it again. Without this an int64
+// or a float in a keyword field failed to index as "malformed".
+func scriptNumbersAsJSON(v any) any {
+	switch t := v.(type) {
+	case map[string]any:
+		for k, e := range t {
+			t[k] = scriptNumbersAsJSON(e)
+		}
+	case []any:
+		for i, e := range t {
+			t[i] = scriptNumbersAsJSON(e)
+		}
+	case int64:
+		return json.Number(strconv.FormatInt(t, 10))
+	case painless.JSONFloat32:
+		if f := float64(t); !math.IsNaN(f) && !math.IsInf(f, 0) {
+			return json.Number(javafmt.Float(float32(t)))
+		}
+	}
+	return v
 }
 
 func deepCopyMap(m map[string]any) map[string]any {

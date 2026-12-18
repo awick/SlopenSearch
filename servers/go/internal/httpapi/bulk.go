@@ -1320,7 +1320,8 @@ func (s *Server) runBulkUpdate(idx *model.Index, a bulkAction, id, routing, rv, 
 		idx.SeqNos[id] = seq
 		return bulkOKItem("update", bulkItem("update", idx.Name, id, ver, seq, 1, "deleted", 200, false)), false
 	}
-	if op == "none" || op == "noop" || (detectNoop && reflectDeepEqual(old, newDoc)) {
+	// detect_noop applies to a partial doc, not to a script
+	if op == "none" || op == "noop" || (detectNoop && !hasScript && reflectDeepEqual(old, newDoc)) {
 		it := bulkItem("update", idx.Name, id, idx.CurrentVersion(id), idx.SeqNos[id], 1, "noop", 200, false)
 		if get, ok := bulkGetObject(idx, id, old, idx.SeqNos[id], a.meta, body, urlSource); ok {
 			it = append(it, ojson.KV{"get", get})

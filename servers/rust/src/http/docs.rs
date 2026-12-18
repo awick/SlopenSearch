@@ -2226,6 +2226,9 @@ fn handle_count_visible(store: &mut Store, req: &Req, name: &str) -> Response {
             }
         }
     }
+    if let Err(e) = crate::search::request::resolve_terms_lookups_value(store, &mut query) {
+        return err_response(e);
+    }
     let match_all = query.get("match_all").is_some();
     for n in &names {
         let idx = &store.indices[n];
@@ -2918,7 +2921,9 @@ pub fn handle_bulk(store: &mut Store, req: &Req, name: &str) -> Response {
                             result = "deleted".to_string();
                         } else if op == "noop" || op == "none" || (!op.is_empty() && op != "index") {
                             result = "noop".to_string();
-                        } else if cur != existing.clone().unwrap_or_default() {
+                        } else {
+                            // detect_noop applies to a partial doc; a script that leaves
+                            // _source as it was still updates the document
                             changed = true;
                             result = "updated".to_string();
                         }
@@ -4058,7 +4063,7 @@ fn explain_at(store: &mut Store, req: &Req, name: &str, id: &str) -> Response {
     } else {
         Map::new()
     };
-    let query_val = if let Some(q) = req.param("q") {
+    let mut query_val = if let Some(q) = req.param("q") {
         parse_q_param(q)
     } else if let Some(q) = body.get("query") {
         q.clone()
@@ -4073,6 +4078,9 @@ fn explain_at(store: &mut Store, req: &Req, name: &str, id: &str) -> Response {
         Some(i) => i,
         None => return err_response(crate::http::shared::err_index_not_found_named(name)),
     };
+    if let Err(e) = crate::search::request::resolve_terms_lookups_value(store, &mut query_val) {
+        return err_response(e);
+    }
     let Some(doc) = idx.docs.get(id).cloned() else {
         return json_response(404, json!({"_index": name, "_id": id, "matched": false}));
     };
@@ -4354,10 +4362,11 @@ fn byq_max_docs(req: &Req, body: &Map<String, Value>) -> Option<usize> {
 }
 
 fn byq_matched(store: &Store, target: &str, req: &Req, body: &Map<String, Value>, required: bool) -> Result<Vec<String>, ApiError> {
-    let query = byq_query(req, body, required)?;
+    let mut query = byq_query(req, body, required)?;
     if let Some(access) = &req.index_access {
         access.check_lookups(&query)?;
     }
+    crate::search::request::resolve_terms_lookups_value(store, &mut query)?;
     let qm = query.as_object().cloned().unwrap_or_default();
     let idx = &store.indices[target];
     let extra = precompute_doc_values(idx);

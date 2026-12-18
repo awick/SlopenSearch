@@ -1287,8 +1287,11 @@ func resolveTermsLookup(spec map[string]any) ([]any, *apierr.Error) {
 	}
 	// Callers already hold the state lock (read or write); taking it again
 	// here deadlocks once a writer is queued.
-	idx, ok := Cluster.Index(index)
-	if !ok {
+	idx, apiErr := Cluster.LookupIndex(index)
+	if apiErr != nil {
+		return nil, apiErr
+	}
+	if idx == nil {
 		return nil, &apierr.Error{Type: "index_not_found_exception", Status: 404,
 			Reason: "no such index [" + index + "]",
 			Fields: map[string]any{
