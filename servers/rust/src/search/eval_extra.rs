@@ -253,6 +253,9 @@ impl<'a> QueryCtx<'a> {
             _ => {
                 let mut raw_map = Map::new();
                 raw_map.insert("query".to_string(), Value::String(query.clone()));
+                if let Some(analyzer) = bm.get("analyzer") {
+                    raw_map.insert("analyzer".to_string(), analyzer.clone());
+                }
                 if let Some(op) = bm.get("operator") {
                     raw_map.insert("operator".to_string(), op.clone());
                 }

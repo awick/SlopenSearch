@@ -1615,6 +1615,11 @@ def test_flat_object_queries(client, flat_idx, query, expected):
     assert _ids(client, flat_idx, query) == expected
 
 
+def test_match_keeps_flat_object_subfield_values_whole(client, flat_idx):
+    for value, expected in (("Hello World", ["1"]), ("World", []), ("hello world", [])):
+        assert _ids(client, flat_idx, {"match": {"fo.a.b": value}}) == expected
+
+
 def test_flat_object_mapping_not_expanded(client, flat_idx):
     assert _props(client, flat_idx) == {"fo": {"type": "flat_object"}}
 
