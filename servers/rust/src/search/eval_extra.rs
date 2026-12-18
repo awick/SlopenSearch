@@ -221,20 +221,22 @@ impl<'a> QueryCtx<'a> {
                 let raw = Value::Object(query_options);
                 for f in &expanded {
                     let (name, fb) = strip_field_boost(f);
-                    let ok = if typ == "phrase" {
-                        self.eval_match_phrase(&name, &raw, boost * fb, mm_slop)?.0
+                    let (ok, score) = if typ == "phrase" {
+                        self.eval_match_phrase(&name, &raw, boost * fb, mm_slop)?
                     } else {
-                        let mut inner = raw.clone();
-                        inner["boost"] = json!(boost * fb);
                         let mut bm2 = Map::new();
-                        bm2.insert(name.clone(), inner);
+                        bm2.insert(name, raw.clone());
                         let mut q = Map::new();
                         q.insert("match_phrase_prefix".to_string(), Value::Object(bm2));
-                        self.eval(&q)?.0
+                        let (ok, score) = self.eval(&q)?;
+                        (ok, score * boost * fb)
                     };
                     if ok {
                         matched_any = true;
-                        sum += fb;
+                        if score > best {
+                            best = score;
+                        }
+                        sum += score;
                     }
                 }
             }

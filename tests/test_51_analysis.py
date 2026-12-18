@@ -1968,6 +1968,25 @@ def test_multi_match_phrase_and_prefix_honor_explicit_analyzer(client, index_fac
     assert _ids(client, name, {"multi_match": {**query, "analyzer": "whitespace"}}) == ["1"]
 
 
+@pytest.mark.parametrize("kind,text", [("phrase", "Foo Bar"), ("phrase_prefix", "Foo B")])
+def test_multi_match_phrase_ranks_boosted_fields_first(client, index_factory, kind, text):
+    field = {"type": "text", "analyzer": "whitespace"}
+    name = index_factory(mappings={"properties": {"body": field, "title": field}})
+    for field_name in ("body", "title"):
+        response = client.put(
+            f"/{name}/_doc/{field_name}", json={field_name: "Foo Bar"}, params={"refresh": "true"}
+        )
+        assert response.status_code == 201, response.text
+
+    query = {"type": kind, "query": text, "fields": ["body", "title^3"]}
+    response = client.post(f"/{name}/_search", json={"query": {"multi_match": query}})
+    assert response.status_code == 200, response.text
+    hits = response.json()["hits"]["hits"]
+    assert [hit["_id"] for hit in hits] == ["title", "body"]
+    assert hits[1]["_score"] > 0
+    assert hits[0]["_score"] == pytest.approx(3 * hits[1]["_score"])
+
+
 def test_lowercase_normalizer_builtin_on_keyword(client, index_factory):
     name = index_factory(mappings={"properties": {"k": {"type": "keyword", "normalizer": "lowercase"}}})
     client.put(f"/{name}/_doc/1", json={"k": "MiXeD Case"}, params={"refresh": "true"})

@@ -4,7 +4,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"maps"
 	"math"
 	"reflect"
 	"regexp"
@@ -309,6 +308,7 @@ func (c *QueryCtx) evalMultiMatch(bm map[string]any) (bool, float64, *apierr.Err
 		for _, f := range expanded {
 			name, fb := stripFieldBoost(f)
 			var ok bool
+			var score float64
 			if typ == "phrase" {
 				slop := 0.0
 				if v, has := bm["slop"]; has {
@@ -316,17 +316,19 @@ func (c *QueryCtx) evalMultiMatch(bm map[string]any) (bool, float64, *apierr.Err
 						slop = f
 					}
 				}
-				ok, _, _ = c.evalMatchPhrase(name, options, boost*fb, slop)
+				ok, score, _ = c.evalMatchPhrase(name, options, boost*fb, slop)
 			} else {
-				leaf := maps.Clone(options)
-				leaf["boost"] = boost * fb
-				bm2 := map[string]any{name: leaf}
+				bm2 := map[string]any{name: options}
 				q := map[string]any{"match_phrase_prefix": bm2}
-				ok, _, _ = c.Eval(q)
+				ok, score, _ = c.Eval(q)
+				score *= boost * fb
 			}
 			if ok {
 				matchedAny = true
-				sum += fb
+				if score > best {
+					best = score
+				}
+				sum += score
 			}
 		}
 	case "bool_prefix":
