@@ -605,6 +605,61 @@ def test_range_double(client, tl, spec, expected):
     assert _q(client, tl, {"range": {"dbl": spec}}) == expected
 
 
+def test_range_precision_in_mandatory_and_excluded_clauses(client):
+    pivot = 2**53
+    next_double = math.nextafter(1.0, math.inf)
+    idx = _create(
+        client,
+        {"properties": {"wide": {"type": "long"}, "fraction": {"type": "double"}}},
+        [
+            ("edge", {"wide": pivot, "fraction": 1.0}),
+            ("next", {"wide": pivot + 1, "fraction": next_double}),
+            ("above", {"wide": pivot + 2, "fraction": 2.0}),
+        ],
+    )
+    try:
+        adjacent = {"range": {"fraction": {"gt": 1.0, "lte": next_double}}}
+        assert _q(client, idx, {"bool": {"filter": [adjacent]}}) == {"next"}
+        query = {
+            "bool": {
+                "filter": [{"range": {"wide": {"gte": pivot + 1}}}],
+                "must_not": [{"bool": {"must": [adjacent]}}],
+            }
+        }
+        assert _q(client, idx, query) == {"above"}
+    finally:
+        _drop(client, idx)
+
+
+def test_range_conjunction_after_numeric_value_changes(client):
+    idx = _create(
+        client,
+        {"properties": {"tag": {"type": "keyword"}, "value": {"type": "integer"}}},
+        [(str(i), {"tag": "other", "value": i}) for i in range(128)]
+        + [("selected", {"tag": "keep", "value": 40})],
+    )
+    query = {
+        "bool": {
+            "filter": [
+                {"term": {"tag": "keep"}},
+                {"range": {"value": {"gte": 20, "lt": 100}}},
+            ]
+        }
+    }
+    try:
+        assert _q(client, idx, query) == {"selected"}
+        for source, expected in [
+            ({"tag": "keep", "value": 100}, set()),
+            ({"tag": "keep", "value": [0, 20]}, {"selected"}),
+            ({"tag": "keep"}, set()),
+            ({"tag": "keep", "value": 99}, {"selected"}),
+        ]:
+            _bulk(client, idx, [("selected", source)])
+            assert _q(client, idx, query) == expected
+    finally:
+        _drop(client, idx)
+
+
 @pytest.mark.parametrize(
     "spec,expected",
     [

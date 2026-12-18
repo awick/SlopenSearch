@@ -48,10 +48,16 @@ func PrepareDirectMatch(idx *model.Index, query map[string]any) (*DirectMatch, b
 		return nil, false
 	}
 	info := buildFieldInfo(idx, field)
-	if info.notIdx || info.typ == "match_only_text" {
+	if info.notIdx {
 		return nil, false
 	}
-	if info.typ != "" && info.typ != "text" && info.typ != "search_as_you_type" {
+	switch info.typ {
+	case "":
+		if _, flat := flatObjectRoot(idx, field); flat {
+			return nil, false
+		}
+	case "text", "search_as_you_type":
+	default:
 		return nil, false
 	}
 
@@ -125,20 +131,9 @@ func PrepareDirectMatch(idx *model.Index, query map[string]any) (*DirectMatch, b
 	}
 
 	resolved := info.resolved
-	searchAnalyzer := "standard"
-	if info.def != nil {
-		if a, ok := info.def["search_analyzer"].(string); ok && a != "" {
-			searchAnalyzer = a
-		} else if a, ok := info.def["analyzer"].(string); ok && a != "" {
-			searchAnalyzer = a
-		}
-	}
-	indexAnalyzer := "standard"
-	if info.def != nil {
-		if a, ok := info.def["analyzer"].(string); ok && a != "" {
-			indexAnalyzer = a
-		}
-	}
+	ctx := QueryCtx{Idx: idx}
+	searchAnalyzer := ctx.searchAnalyzerName(field, nil)
+	indexAnalyzer := ctx.indexAnalyzerName(field)
 
 	aidx := mapping.AnalysisIndex(idx)
 	if hasCustomAnalysis(idx) {

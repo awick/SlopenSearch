@@ -131,27 +131,45 @@ pub(crate) fn eligible(specs: &[SortSpec]) -> bool {
         })
 }
 
-/// The candidates of one index to keep: index-order positions of the first
-/// `want` hits in sort order after `after`, and the number of hits.
+pub(crate) struct SortCandidate {
+    pub position: usize,
+    pub doc: u32,
+    pub score: f32,
+}
+
+/// The page, the number of hits before the cursor, and the highest score
+/// among hits after the cursor.
 pub(crate) struct Selected {
     pub positions: Vec<usize>,
     pub count: usize,
+    pub max_score: f32,
 }
 
-/// Selects the page for `specs` from the candidates `cand` (index-order
-/// position and doc number of each matching document). None: not possible
-/// here (the general path decides).
+fn record_score(max: &mut f32, score: f32) -> Option<()> {
+    // The general path handles scores outside float range and preserves the
+    // sign of zero when computing the maximum in sorted order.
+    if !score.is_finite() || (score == 0.0 && score.is_sign_negative()) {
+        return None;
+    }
+    *max = (*max).max(score);
+    Some(())
+}
+
+/// Selects the page from the matching documents. None delegates to the
+/// general sort.
 pub(crate) fn select(
     store: &Store,
     idx_name: &str,
     idx: &Index,
     version: u64,
-    cand: &[(usize, u32)],
+    cand: &[SortCandidate],
     specs: &[SortSpec],
     after: Option<&[Value]>,
     skip: usize,
     want: usize,
+    track_scores: bool,
 ) -> Option<Selected> {
+    let mut max_score = f32::NEG_INFINITY;
     let mut cols: Vec<Option<Column>> = Vec::with_capacity(specs.len());
     for sp in specs {
         if sp.kind == 0 {
@@ -179,7 +197,7 @@ pub(crate) fn select(
                 };
                 if let Some(after_v) = after_i64 {
                     if want == 0 {
-                        return Some(Selected { positions: Vec::new(), count: cand.len() });
+                        return Some(Selected { positions: Vec::new(), count: cand.len(), max_score });
                     }
                     let cap = (2 * want.max(16)).min(cand.len() + 1);
                     let mut kept: Vec<(i64, usize)> = Vec::with_capacity(cap);
@@ -188,12 +206,15 @@ pub(crate) fn select(
                     let mut bar_pos = 0usize;
                     if !desc {
                         let cmp_asc = |a: &(i64, usize), b: &(i64, usize)| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1));
-                        for &(pos, doc) in cand {
+                        for &SortCandidate { position: pos, doc, score } in cand {
                             let v = *flat.get(doc as usize)?;
                             if let Some(av) = after_v {
                                 if v <= av {
                                     continue;
                                 }
+                            }
+                            if track_scores {
+                                record_score(&mut max_score, score)?;
                             }
                             if has_bar && (v > bar_val || (v == bar_val && pos >= bar_pos)) {
                                 continue;
@@ -214,7 +235,7 @@ pub(crate) fn select(
                         }
                         if skip > 0 {
                             if skip >= kept.len() {
-                                return Some(Selected { positions: Vec::new(), count: cand.len() });
+                                return Some(Selected { positions: Vec::new(), count: cand.len(), max_score });
                             }
                             kept.select_nth_unstable_by(skip, cmp_asc);
                             let page = &mut kept[skip..];
@@ -222,21 +243,26 @@ pub(crate) fn select(
                             return Some(Selected {
                                 positions: page.iter().map(|e| e.1).collect(),
                                 count: cand.len(),
+                                max_score,
                             });
                         }
                         kept.sort_unstable_by(cmp_asc);
                         return Some(Selected {
                             positions: kept.into_iter().map(|e| e.1).collect(),
                             count: cand.len(),
+                            max_score,
                         });
                     } else {
                         let cmp_desc = |a: &(i64, usize), b: &(i64, usize)| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1));
-                        for &(pos, doc) in cand {
+                        for &SortCandidate { position: pos, doc, score } in cand {
                             let v = *flat.get(doc as usize)?;
                             if let Some(av) = after_v {
                                 if v >= av {
                                     continue;
                                 }
+                            }
+                            if track_scores {
+                                record_score(&mut max_score, score)?;
                             }
                             if has_bar && (v < bar_val || (v == bar_val && pos >= bar_pos)) {
                                 continue;
@@ -257,7 +283,7 @@ pub(crate) fn select(
                         }
                         if skip > 0 {
                             if skip >= kept.len() {
-                                return Some(Selected { positions: Vec::new(), count: cand.len() });
+                                return Some(Selected { positions: Vec::new(), count: cand.len(), max_score });
                             }
                             kept.select_nth_unstable_by(skip, cmp_desc);
                             let page = &mut kept[skip..];
@@ -265,12 +291,14 @@ pub(crate) fn select(
                             return Some(Selected {
                                 positions: page.iter().map(|e| e.1).collect(),
                                 count: cand.len(),
+                                max_score,
                             });
                         }
                         kept.sort_unstable_by(cmp_desc);
                         return Some(Selected {
                             positions: kept.into_iter().map(|e| e.1).collect(),
                             count: cand.len(),
+                            max_score,
                         });
                     }
                 }
@@ -351,13 +379,16 @@ pub(crate) fn select(
     let mut kept = Vec::new();
     // the worst kept key once `kept` was cut to `want`: later candidates must beat it
     let mut bar = None;
-    for &(pos, doc) in cand {
+    for &SortCandidate { position: pos, doc, score } in cand {
         let doc = doc as usize;
         if cols.iter().flatten().any(|col| col.cells.get(doc).and_then(Option::as_ref).is_none()) {
             return None;
         }
         if want == 0 || !after_ok(pos, doc) {
             continue;
+        }
+        if track_scores {
+            record_score(&mut max_score, score)?;
         }
         let item = (pos, doc);
         if let Some(b) = &bar {
@@ -378,7 +409,7 @@ pub(crate) fn select(
     }
     if skip > 0 {
         if skip >= kept.len() {
-            return Some(Selected { positions: Vec::new(), count: cand.len() });
+            return Some(Selected { positions: Vec::new(), count: cand.len(), max_score });
         }
         kept.select_nth_unstable_by(skip, cmp);
         let page = &mut kept[skip..];
@@ -386,9 +417,10 @@ pub(crate) fn select(
         return Some(Selected {
             positions: page.iter().map(|e| e.0).collect(),
             count: cand.len(),
+            max_score,
         });
     }
     kept.sort_by(cmp);
     kept.truncate(want);
-    Some(Selected { positions: kept.into_iter().map(|e| e.0).collect(), count: cand.len() })
+    Some(Selected { positions: kept.into_iter().map(|e| e.0).collect(), count: cand.len(), max_score })
 }

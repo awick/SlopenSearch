@@ -1933,6 +1933,60 @@ def test_default_and_default_search_analyzers(client, index_factory):
     assert _ids(client, name, {"match": {"t": "hello"}}) == []
 
 
+def test_match_uses_index_default_analyzer_without_search_override(client, index_factory):
+    name = index_factory(
+        settings={"analysis": {"analyzer": {"default": {"type": "whitespace"}}}},
+        mappings={"properties": {"t": {"type": "text"}}},
+    )
+    response = client.put(f"/{name}/_doc/1", json={"t": "Foo Bar"}, params={"refresh": "true"})
+    assert response.status_code == 201, response.text
+    assert _ids(client, name, {"match": {"t": "Foo"}}) == ["1"]
+    assert _ids(client, name, {"match": {"t": "foo"}}) == []
+
+
+@pytest.mark.parametrize("kind", ["best_fields", "most_fields"])
+def test_multi_match_honors_explicit_analyzer(client, index_factory, kind):
+    name = index_factory(
+        settings={"analysis": {"analyzer": {"default": {"type": "whitespace"}, "default_search": {"type": "keyword"}}}},
+        mappings={"properties": {"a": {"type": "text"}, "b": {"type": "text"}}},
+    )
+    response = client.put(f"/{name}/_doc/1", json={"a": "Foo Bar", "b": "One Two"}, params={"refresh": "true"})
+    assert response.status_code == 201, response.text
+    query = {"query": "Foo Bar", "fields": ["a", "b"], "type": kind}
+    assert _ids(client, name, {"multi_match": query}) == []
+    assert _ids(client, name, {"multi_match": {**query, "analyzer": "whitespace"}}) == ["1"]
+
+
+@pytest.mark.parametrize("kind,text", [("phrase", "Foo Bar"), ("phrase_prefix", "Foo B"), ("bool_prefix", "Foo B")])
+def test_multi_match_phrase_and_prefix_honor_explicit_analyzer(client, index_factory, kind, text):
+    field = {"type": "text", "analyzer": "whitespace", "search_analyzer": "keyword", "search_quote_analyzer": "keyword"}
+    name = index_factory(mappings={"properties": {"a": field, "b": field}})
+    response = client.put(f"/{name}/_doc/1", json={"a": "Foo Bar", "b": "Baz Qux"}, params={"refresh": "true"})
+    assert response.status_code == 201, response.text
+    query = {"query": text, "fields": ["a", "b"], "type": kind}
+    assert _ids(client, name, {"multi_match": query}) == []
+    assert _ids(client, name, {"multi_match": {**query, "analyzer": "whitespace"}}) == ["1"]
+
+
+@pytest.mark.parametrize("kind,text", [("phrase", "Foo Bar"), ("phrase_prefix", "Foo B")])
+def test_multi_match_phrase_ranks_boosted_fields_first(client, index_factory, kind, text):
+    field = {"type": "text", "analyzer": "whitespace"}
+    name = index_factory(mappings={"properties": {"body": field, "title": field}})
+    for field_name in ("body", "title"):
+        response = client.put(
+            f"/{name}/_doc/{field_name}", json={field_name: "Foo Bar"}, params={"refresh": "true"}
+        )
+        assert response.status_code == 201, response.text
+
+    query = {"type": kind, "query": text, "fields": ["body", "title^3"]}
+    response = client.post(f"/{name}/_search", json={"query": {"multi_match": query}})
+    assert response.status_code == 200, response.text
+    hits = response.json()["hits"]["hits"]
+    assert [hit["_id"] for hit in hits] == ["title", "body"]
+    assert hits[1]["_score"] > 0
+    assert hits[0]["_score"] == pytest.approx(3 * hits[1]["_score"])
+
+
 def test_lowercase_normalizer_builtin_on_keyword(client, index_factory):
     name = index_factory(mappings={"properties": {"k": {"type": "keyword", "normalizer": "lowercase"}}})
     client.put(f"/{name}/_doc/1", json={"k": "MiXeD Case"}, params={"refresh": "true"})

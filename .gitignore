@@ -29,3 +29,5 @@ bench/results/*
 
 # opensearch-benchmark venv (bench/osb_setup.sh)
 bench/.venv-osb/
+
+misc/

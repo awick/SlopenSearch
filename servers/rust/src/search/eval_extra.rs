@@ -207,43 +207,44 @@ impl<'a> QueryCtx<'a> {
         let mut best = 0.0;
         let mut sum = 0.0;
         let mut matched_any = false;
+        let mut query_options = Map::new();
+        query_options.insert("query".to_string(), Value::String(query));
+        if let Some(analyzer) = bm.get("analyzer") {
+            query_options.insert("analyzer".to_string(), analyzer.clone());
+        }
         match typ.as_str() {
             "phrase" | "phrase_prefix" => {
                 let mm_slop = bm.get("slop").and_then(to_f64).unwrap_or(0.0);
+                if let Some(slop) = bm.get("slop") {
+                    query_options.insert("slop".to_string(), slop.clone());
+                }
+                let raw = Value::Object(query_options);
                 for f in &expanded {
                     let (name, fb) = strip_field_boost(f);
-                    let ok = if typ == "phrase" {
-                        let mut mv = Map::new();
-                        mv.insert("query".to_string(), Value::String(query.clone()));
-                        if let Some(sl) = bm.get("slop") {
-                            mv.insert("slop".to_string(), sl.clone());
-                        }
-                        self.eval_match_phrase(&name, &Value::Object(mv), boost * fb, mm_slop)?
-                            .0
+                    let (ok, score) = if typ == "phrase" {
+                        self.eval_match_phrase(&name, &raw, boost * fb, mm_slop)?
                     } else {
-                        let mut inner = Map::new();
-                        inner.insert("query".to_string(), Value::String(query.clone()));
-                        inner.insert("boost".to_string(), json!(boost * fb));
-                        if let Some(sl) = bm.get("slop") {
-                            inner.insert("slop".to_string(), sl.clone());
-                        }
                         let mut bm2 = Map::new();
-                        bm2.insert(name.clone(), Value::Object(inner));
+                        bm2.insert(name, raw.clone());
                         let mut q = Map::new();
                         q.insert("match_phrase_prefix".to_string(), Value::Object(bm2));
-                        self.eval(&q)?.0
+                        let (ok, score) = self.eval(&q)?;
+                        (ok, score * boost * fb)
                     };
                     if ok {
                         matched_any = true;
-                        sum += fb;
+                        if score > best {
+                            best = score;
+                        }
+                        sum += score;
                     }
                 }
             }
             "bool_prefix" => {
+                let raw = Value::Object(query_options);
                 for f in &expanded {
                     let (name, fb) = strip_field_boost(f);
-                    let (ok, sc) =
-                        self.eval_match_bool_prefix(&name, &Value::String(query.clone()), boost * fb)?;
+                    let (ok, sc) = self.eval_match_bool_prefix(&name, &raw, boost * fb)?;
                     if ok {
                         matched_any = true;
                         sum += sc;
@@ -251,24 +252,22 @@ impl<'a> QueryCtx<'a> {
                 }
             }
             _ => {
-                let mut raw_map = Map::new();
-                raw_map.insert("query".to_string(), Value::String(query.clone()));
                 if let Some(op) = bm.get("operator") {
-                    raw_map.insert("operator".to_string(), op.clone());
+                    query_options.insert("operator".to_string(), op.clone());
                 }
                 if let Some(op) = bm.get("default_operator") {
-                    raw_map.insert("operator".to_string(), op.clone());
+                    query_options.insert("operator".to_string(), op.clone());
                 }
                 if let Some(fz) = bm.get("fuzziness") {
-                    raw_map.insert("fuzziness".to_string(), fz.clone());
+                    query_options.insert("fuzziness".to_string(), fz.clone());
                 }
                 if let Some(l) = bm.get("lenient") {
-                    raw_map.insert("lenient".to_string(), l.clone());
+                    query_options.insert("lenient".to_string(), l.clone());
                 }
                 if let Some(m) = bm.get("minimum_should_match") {
-                    raw_map.insert("minimum_should_match".to_string(), m.clone());
+                    query_options.insert("minimum_should_match".to_string(), m.clone());
                 }
-                let raw = Value::Object(raw_map);
+                let raw = Value::Object(query_options);
                 for f in &expanded {
                     let (name, fb) = strip_field_boost(f);
                     let (ok, sc) = self.eval_match(&name, &raw, boost * fb)?;

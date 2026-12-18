@@ -1792,7 +1792,7 @@ var autoIntervals = []autoInterval{
 	{label: "3h", fixedMs: 10800000},
 	{label: "12h", fixedMs: 43200000},
 	{label: "1d", unit: "day"},
-	{label: "7d", unit: "week"},
+	{label: "7d", fixedMs: 7 * 86400000},
 	{label: "1M", months: 1},
 	{label: "3M", months: 3},
 	{label: "1y", months: 12},

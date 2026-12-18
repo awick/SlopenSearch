@@ -871,16 +871,17 @@ fn source_enabled(idx: &Index) -> bool {
 }
 
 fn get_source_spec(req: &Req) -> Option<Value> {
+    (req.param("_source") != Some("false")).then(|| source_spec_from_query(req))
+}
+
+fn source_spec_from_query(req: &Req) -> Value {
     let mut includes: Vec<String> = Vec::new();
     let mut excludes: Vec<String> = Vec::new();
     let has_inc = req.param("_source_includes").is_some();
     if let Some(v) = req.param("_source_includes") {
         includes = v.split(',').filter(|x| !x.is_empty()).map(|x| x.to_string()).collect();
     } else if let Some(v) = req.param("_source") {
-        if v == "false" {
-            return None;
-        }
-        if v != "true" && !v.is_empty() {
+        if !matches!(v, "true" | "false" | "") {
             includes = v.split(',').filter(|x| !x.is_empty()).map(|x| x.to_string()).collect();
         }
     }
@@ -888,12 +889,12 @@ fn get_source_spec(req: &Req) -> Option<Value> {
         excludes = v.split(',').filter(|x| !x.is_empty()).map(|x| x.to_string()).collect();
     }
     if !has_inc && includes.is_empty() && excludes.is_empty() {
-        return Some(json!({"includes": ["*"]}));
+        return json!({"includes": ["*"]});
     }
     let mut m = Map::new();
     m.insert("includes".to_string(), json!(includes));
     m.insert("excludes".to_string(), json!(excludes));
-    Some(Value::Object(m))
+    Value::Object(m)
 }
 
 fn stored_fields_json(idx: &Index, doc: &Value, spec: &str) -> Map<String, Value> {
@@ -1846,7 +1847,37 @@ pub fn handle_mget(store: &mut Store, req: &Req, name: &str) -> Response {
     mget_at(store, req, name)
 }
 
+fn mget_id(value: &Value) -> Option<&str> {
+    match value {
+        Value::String(id) => Some(id),
+        Value::Number(id) => Some(id.as_str()),
+        Value::Bool(true) => Some("true"),
+        Value::Bool(false) => Some("false"),
+        _ => None,
+    }
+}
+
+fn mget_source_filter_error(spec: &Value) -> Option<ApiError> {
+    let (includes, excludes) = crate::search::source::source_filter_patterns(spec);
+    if includes.is_empty() || excludes.is_empty() {
+        return None;
+    }
+    let included: std::collections::HashSet<_> = includes.iter().collect();
+    let field = excludes.iter().find(|field| included.contains(field))?;
+    Some(ApiError::new(
+        "illegal_argument_exception",
+        &format!("The same entry [{}] cannot be both included and excluded in _source.", field),
+        400,
+    ))
+}
+
 fn mget_at(store: &mut Store, req: &Req, name: &str) -> Response {
+    let url_source_spec = source_spec_from_query(req);
+    if req.param("_source_excludes").is_some() {
+        if let Some(error) = mget_source_filter_error(&url_source_spec) {
+            return err_response(error);
+        }
+    }
     let body = match req.json_body() {
         Ok(b) => b,
         Err(e) => return err_response(e),
@@ -1861,6 +1892,13 @@ fn mget_at(store: &mut Store, req: &Req, name: &str) -> Response {
             ));
         };
         for id in arr {
+            let Some(id) = mget_id(id) else {
+                return err_response(ApiError::new(
+                    "illegal_argument_exception",
+                    "ids array element should only contain ids",
+                    400,
+                ));
+            };
             docs_spec.push(json!({"_id": id}));
         }
     } else if let Some(docs) = body.get("docs") {
@@ -1905,12 +1943,17 @@ fn mget_at(store: &mut Store, req: &Req, name: &str) -> Response {
                 400,
             ));
         }
-        if d.get("_id").is_none() {
+        if d.get("_id").is_none_or(Value::is_null) {
             return err_response(ApiError::new(
                 "action_request_validation_exception",
                 &format!("Validation Failed: 1: id is missing for doc {};", i),
                 400,
             ));
+        }
+        if let Some(spec) = d.get("_source").filter(|spec| spec.is_object()) {
+            if let Some(error) = mget_source_filter_error(spec) {
+                return err_response(error);
+            }
         }
         if d.get("_index").is_none() {
             if let Some(pi) = path_idx {
@@ -1924,12 +1967,17 @@ fn mget_at(store: &mut Store, req: &Req, name: &str) -> Response {
             }
         }
     }
+    let url_source = (req.param("_source") != Some("false")).then_some(url_source_spec);
+    let url_source_explicit = ["_source", "_source_includes", "_source_excludes"]
+        .into_iter()
+        .any(|key| req.param(key).is_some());
+    let url_routing = req.param("routing");
     let mut out = Vec::new();
     for d in &docs_spec {
         let spec = d.as_object().unwrap();
         let idx_name = spec.get("_index").and_then(|v| v.as_str()).unwrap_or("");
-        let id = spec.get("_id").and_then(|v| v.as_str()).unwrap_or("");
-        let routing = spec.get("routing").and_then(|v| v.as_str()).unwrap_or("");
+        let id = spec.get("_id").and_then(mget_id).unwrap_or("");
+        let routing = spec.get("routing").and_then(Value::as_str).or(url_routing);
         let idx = match crate::http::shared::resolve_read_target(store, idx_name) {
             Ok(i) => i,
             Err(e) => {
@@ -1944,14 +1992,16 @@ fn mget_at(store: &mut Store, req: &Req, name: &str) -> Response {
             }
         };
         let real_idx = idx.name.as_str();
-        if routing_required(idx) && routing.is_empty() {
+        if routing_required(idx) && routing.is_none() {
             out.push(json!({"_index": idx_name, "_id": id,
                 "error": {"type": "routing_missing_exception",
                     "reason": format!("routing is required for [{}]/[{}]", idx_name, id),
                     "index": idx_name}}));
             continue;
         }
-        if idx.num_shards() > 1 && idx.docs.contains_key(id) && idx.shard_for(id, &routing) != idx.doc_shard(id) {
+        if idx.num_shards() > 1 && idx.docs.contains_key(id)
+            && idx.shard_for_explicit_routing(id, routing.unwrap_or(id)) != idx.doc_shard(id)
+        {
             out.push(json!({"_index": idx_name, "_id": id, "found": false}));
             continue;
         }
@@ -1981,21 +2031,15 @@ fn mget_at(store: &mut Store, req: &Req, name: &str) -> Response {
                 _ => String::new(),
             })
             .unwrap_or_else(|| req.param("stored_fields").unwrap_or("").to_string());
-        let per_source = spec.get("_source");
-        let mut include_source = true;
-        if let Some(ps) = per_source {
-            if ps == &json!(false) {
-                include_source = false;
-            }
-        } else if !stored_spec.is_empty() {
-            include_source = false;
-        }
-        if include_source {
-            let filtered = match per_source {
+        if source_enabled(idx) {
+            let filtered = match spec.get("_source") {
                 Some(Value::Bool(true)) => Some(doc.clone()),
                 Some(Value::Bool(false)) => None,
                 Some(v) => Some(crate::search::source::filter_source(doc, v)),
-                None => get_source_spec(req).map(|sp| crate::search::source::filter_source(doc, &sp)),
+                None if stored_spec.is_empty() || url_source_explicit => {
+                    url_source.as_ref().map(|sp| crate::search::source::filter_source(doc, sp))
+                }
+                None => None,
             };
             if let Some(v) = filtered {
                 m.insert("_source".to_string(), v);
@@ -2007,13 +2051,8 @@ fn mget_at(store: &mut Store, req: &Req, name: &str) -> Response {
                 m.insert("fields".to_string(), Value::Object(fields));
             }
         }
-        let show_routing = if !routing.is_empty() {
-            routing.to_string()
-        } else {
-            idx.routing.get(id).cloned().unwrap_or_default()
-        };
-        if !show_routing.is_empty() {
-            m.insert("_routing".to_string(), json!(show_routing));
+        if let Some(stored_routing) = idx.routing.get(id).filter(|value| !value.is_empty()) {
+            m.insert("_routing".to_string(), json!(stored_routing));
         }
         out.push(Value::Object(m));
     }
@@ -3499,6 +3538,7 @@ pub(crate) fn try_fast_bulk(
         if idx.closed
             || !idx.data_stream.is_empty()
             || crate::http::shared::write_block_error(idx).is_some()
+            || (routing_required(idx) && parsed.iter().any(|(_, _, routing, _)| routing.is_empty()))
         {
             return None;
         }

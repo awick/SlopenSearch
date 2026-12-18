@@ -301,9 +301,14 @@ func (c *QueryCtx) evalMultiMatch(bm map[string]any) (bool, float64, *apierr.Err
 	matchedAny := false
 	switch typ {
 	case "phrase", "phrase_prefix":
+		options := map[string]any{"query": query}
+		if analyzer, ok := bm["analyzer"]; ok {
+			options["analyzer"] = analyzer
+		}
 		for _, f := range expanded {
 			name, fb := stripFieldBoost(f)
 			var ok bool
+			var score float64
 			if typ == "phrase" {
 				slop := 0.0
 				if v, has := bm["slop"]; has {
@@ -311,21 +316,29 @@ func (c *QueryCtx) evalMultiMatch(bm map[string]any) (bool, float64, *apierr.Err
 						slop = f
 					}
 				}
-				ok, _, _ = c.evalMatchPhrase(name, query, boost*fb, slop)
+				ok, score, _ = c.evalMatchPhrase(name, options, boost*fb, slop)
 			} else {
-				bm2 := map[string]any{name: map[string]any{"query": query, "boost": boost * fb}}
+				bm2 := map[string]any{name: options}
 				q := map[string]any{"match_phrase_prefix": bm2}
-				ok, _, _ = c.Eval(q)
+				ok, score, _ = c.Eval(q)
+				score *= boost * fb
 			}
 			if ok {
 				matchedAny = true
-				sum += fb
+				if score > best {
+					best = score
+				}
+				sum += score
 			}
 		}
 	case "bool_prefix":
+		var options any = query
+		if analyzer, ok := bm["analyzer"]; ok {
+			options = map[string]any{"query": query, "analyzer": analyzer}
+		}
 		for _, f := range expanded {
 			name, fb := stripFieldBoost(f)
-			ok, sc, err := c.evalMatchBoolPrefix(name, query, boost*fb)
+			ok, sc, err := c.evalMatchBoolPrefix(name, options, boost*fb)
 			if err != nil {
 				return false, 0, err
 			}

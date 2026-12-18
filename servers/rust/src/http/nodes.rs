@@ -317,6 +317,19 @@ fn empty_nodes_response() -> Value {
 }
 
 pub fn handle_nodes(_store: &mut Store, req: &Req, rest: &[String]) -> Response {
+    if !rest.is_empty() && rest.len() <= 2 && rest.last().map(|s| s.as_str()) == Some("reload_secure_settings") {
+        if req.method != "POST" {
+            return method_not_allowed(req, &["POST"]);
+        }
+        return json_response(
+            200,
+            json!({
+                "_nodes": {"total": 1, "successful": 1, "failed": 0},
+                "cluster_name": CLUSTER_NAME,
+                "nodes": { NODE_ID: { "name": NODE_NAME } },
+            }),
+        );
+    }
     if req.method != "GET" && req.method != "HEAD" {
         return method_not_allowed(req, &["GET"]);
     }

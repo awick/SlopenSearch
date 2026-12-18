@@ -828,6 +828,30 @@ def test_mget_ids_shorthand_preserves_order_and_duplicates(client, seeded):
     assert docs[0]["_source"]["n"] == 3
 
 
+@pytest.mark.parametrize("key", ["ids", "docs"])
+def test_mget_scalar_ids_preserve_number_text(client, idx, key):
+    entries = [
+        ('"0001"', "0001"), ("9007199254740993", "9007199254740993"),
+        ("4.20", "4.20"), ("1E+02", "1E+02"), ("-0", "-0"), ("true", "true"),
+    ]
+    for _, doc_id in entries:
+        assert _put(client, idx, doc_id, {"a": doc_id}).status_code == 201
+
+    values = [f'{{"_id":{token}}}' if key == "docs" else token for token, _ in entries]
+    response = client.post(f"/{idx}/_mget", content=f'{{"{key}":[{",".join(values)}]}}', headers=JSON)
+    assert response.status_code == 200, response.text
+    docs = response.json()["docs"]
+    assert [(doc["_id"], doc["found"]) for doc in docs] == [(doc_id, True) for _, doc_id in entries]
+
+
+@pytest.mark.parametrize("invalid_id", [None, ["1"], {"value": "1"}])
+def test_mget_ids_shorthand_rejects_non_scalar_id(client, idx, invalid_id):
+    response = client.post(f"/{idx}/_mget", json={"ids": [invalid_id]})
+    assert response.status_code == 400, response.text
+    assert _err_type(response) == "illegal_argument_exception"
+    assert response.json()["error"]["reason"] == "ids array element should only contain ids"
+
+
 def test_mget_get_method_with_body(client, seeded):
     r = client.request("GET", f"/{seeded}/_mget", json={"ids": ["1"]})
     assert r.status_code == 200
@@ -865,10 +889,68 @@ def test_mget_url_source_params_apply_to_all(client, idx):
     assert [d["_source"] for d in r.json()["docs"]] == [{"a": 1}, {"a": 2}]
 
 
+@pytest.mark.parametrize(
+    "params,expected_source",
+    [
+        ({"_source": "true", "_source_includes": "a,t", "_source_excludes": "o"}, {"a": 1, "t": "hello world"}),
+        ({"_source": "true", "_source_excludes": "o"}, {"a": 1, "t": "hello world"}),
+        ({"_source": "false", "_source_includes": "a"}, None),
+    ],
+)
+def test_mget_source_boolean_with_url_filters(client, idx, params, expected_source):
+    assert _put(client, idx, "1", DOC).status_code == 201
+    response = client.post(
+        f"/{idx}/_mget", params=params,
+        json={"docs": [{"_id": "1"}, {"_id": "1", "_source": True}]},
+    )
+    assert response.status_code == 200, response.text
+    default, explicit = response.json()["docs"]
+    assert default["found"] and explicit["found"]
+    if expected_source is None:
+        assert "_source" not in default
+    else:
+        assert default["_source"] == expected_source
+    assert explicit["_source"] == DOC
+
+
+@pytest.mark.parametrize(
+    "params,doc_spec,conflict",
+    [
+        ({"_source_includes": "a,t", "_source_excludes": "t,a"}, {}, "t"),
+        ({"_source": "false", "_source_includes": "a", "_source_excludes": "a"}, {}, "a"),
+        ({}, {"_source": {"includes": ["a", "t"], "excludes": ["t"]}}, "t"),
+    ],
+)
+def test_mget_rejects_conflicting_source_filters(client, idx, params, doc_spec, conflict):
+    response = client.post(
+        f"/{idx}/_mget", params=params, json={"docs": [{"_id": "missing", **doc_spec}]}
+    )
+    assert response.status_code == 400, response.text
+    assert _err_type(response) == "illegal_argument_exception"
+    assert response.json()["error"]["reason"] == f"The same entry [{conflict}] cannot be both included and excluded in _source."
+
+
 def test_mget_per_doc_source_overrides_url_param(client, idx):
     _put(client, idx, "1", DOC)
     r = client.post(f"/{idx}/_mget", json={"docs": [{"_id": "1", "_source": ["t"]}]}, params={"_source_includes": "a"})
     assert r.json()["docs"][0]["_source"] == {"t": "hello world"}
+
+
+def test_mget_respects_disabled_source_mapping(client, index_factory):
+    name = index_factory(
+        settings=SINGLE,
+        mappings={"_source": {"enabled": False}, "properties": {"n": {"type": "integer", "store": True}}},
+    )
+    assert _put(client, name, "1", {"n": 7, "t": "hidden"}).status_code == 201
+    response = client.post(
+        f"/{name}/_mget", params={"_source": "true"},
+        json={"docs": [{"_id": "1"}, {"_id": "1", "_source": True, "stored_fields": ["n"]}]},
+    )
+    assert response.status_code == 200, response.text
+    first, second = response.json()["docs"]
+    assert first["found"] and second["found"]
+    assert "_source" not in first and "_source" not in second
+    assert second["fields"] == {"n": [7]}
 
 
 def test_mget_doc_index_overrides_path_index(client, index_factory):
@@ -890,10 +972,63 @@ def test_mget_stored_fields(client, index_factory):
     assert "_source" not in d
 
 
+@pytest.mark.parametrize(
+    "params,doc_spec,expected_source",
+    [
+        ({"_source": "true"}, {}, {"n": 7, "t": "value"}),
+        ({"_source_includes": "t"}, {}, {"t": "value"}),
+        ({}, {"_source": True}, {"n": 7, "t": "value"}),
+        ({"_source": "true"}, {"_source": False}, None),
+    ],
+)
+def test_mget_stored_fields_with_explicit_source(client, index_factory, params, doc_spec, expected_source):
+    name = index_factory(settings=SINGLE, mappings={"properties": {"n": {"type": "integer", "store": True}}})
+    assert _put(client, name, "1", {"n": 7, "t": "value"}).status_code == 201
+    response = client.post(
+        f"/{name}/_mget", json={"docs": [{"_id": "1", "stored_fields": ["n"], **doc_spec}]}, params=params
+    )
+    assert response.status_code == 200, response.text
+    doc = response.json()["docs"][0]
+    assert doc["fields"] == {"n": [7]}
+    if expected_source is None:
+        assert "_source" not in doc
+    else:
+        assert doc["_source"] == expected_source
+
+
 def test_mget_routing_per_doc(client, idx):
     _put(client, idx, "1", {"n": 1}, routing="r1")
     r = client.post(f"/{idx}/_mget", json={"docs": [{"_id": "1", "routing": "r1"}]})
     assert r.json()["docs"][0]["_routing"] == "r1"
+
+
+def test_mget_url_routing_supplies_default(client, index_factory):
+    name = index_factory(
+        settings={**SINGLE, "number_of_shards": 4}, mappings={"_routing": {"required": True}}
+    )
+    for route in ("a", "b", "d"):
+        assert _put(client, name, route, {"n": 1}, routing=route).status_code == 201
+
+    response = client.post(f"/{name}/_mget", params={"routing": "a"}, json={"ids": ["a"]})
+    assert response.status_code == 200, response.text
+    assert response.json()["docs"][0]["_routing"] == "a"
+
+    response = client.post(
+        f"/{name}/_mget",
+        params={"routing": "a"},
+        json={"docs": [
+            {"_id": "a"}, {"_id": "b"}, {"_id": "b", "routing": "b"},
+            {"_id": "a", "routing": ""}, {"_id": "d", "routing": ""}, {"_id": "a", "routing": None},
+        ]},
+    )
+    assert response.status_code == 200, response.text
+    docs = response.json()["docs"]
+    assert [doc["found"] for doc in docs] == [True, False, True, False, True, True]
+    assert [doc.get("_routing") for doc in docs] == ["a", None, "b", None, "d", "a"]
+
+    response = client.post(f"/{name}/_mget", params={"routing": ""}, json={"ids": ["d", "a"]})
+    assert response.status_code == 200, response.text
+    assert [doc["found"] for doc in response.json()["docs"]] == [True, False]
 
 
 @pytest.mark.parametrize(
@@ -905,6 +1040,7 @@ def test_mget_routing_per_doc(client, idx):
         ("/{idx}/_mget", {"docs": []}, "no documents to get"),
         ("/{idx}/_mget", {"docs": [{}]}, "id is missing for doc 0"),
         ("/_mget", {"docs": [{"_id": "1"}]}, "index is missing for doc 0"),
+        ("/{idx}/_mget", {"docs": [{"_id": None}]}, "id is missing for doc 0"),
     ],
 )
 def test_mget_validation_errors(client, idx, path, body, reason):

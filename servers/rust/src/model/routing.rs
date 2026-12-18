@@ -54,9 +54,14 @@ impl Index {
     /// (generateShardId); an empty routing means none.
     pub fn shard_for(&self, id: &str, routing: &str) -> i64 {
         let effective = if routing.is_empty() { id } else { routing };
+        self.shard_for_explicit_routing(id, effective)
+    }
+
+    /// The shard for a routing value supplied explicitly, including an empty string.
+    pub fn shard_for_explicit_routing(&self, id: &str, routing: &str) -> i64 {
         let p = self.routing_partition_size();
         let offset = if p > 1 { (hash_routing(id) as i64).rem_euclid(p) } else { 0 };
-        self.shard_for_routing(effective, offset)
+        self.shard_for_routing(routing, offset)
     }
 
     /// The shard that holds document id.

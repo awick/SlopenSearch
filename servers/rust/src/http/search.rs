@@ -387,38 +387,38 @@ pub fn run_search(
         .iter()
         .rfind(|(key, _)| matches!(key.as_str(), "aggs" | "aggregations"))
         .and_then(|(_, value)| value.as_object());
-    // an aggregation on a field that is text without fielddata in some of the
-    // indices fails only those indices' shards, as in OpenSearch; when it fails
-    // in all of them the aggregation reports the error itself
+    // Aggregations use only shards whose index supplies the required field data.
     let mut agg_failures: Vec<(String, String, i64)> = Vec::new();
     let agg_kept_names: Vec<String>;
     let names: &[String] = match agg_section {
-        Some(aggs) if names.len() > 1 => {
+        Some(aggs) => {
             let mut kept = Vec::new();
             for n in names {
                 let idx = &store.indices[n];
-                match crate::aggs::text_field_without_fielddata(aggs, idx) {
-                    Some(field) => agg_failures.push((n.clone(), field, idx.num_shards())),
+                match crate::aggs::fielddata_failure_reason(aggs, idx, names.len() > 1) {
+                    Some(reason) => agg_failures.push((n.clone(), reason, idx.num_shards())),
                     None => kept.push(n.clone()),
                 }
             }
-            if kept.is_empty() {
-                agg_failures.clear();
-                names
-            } else {
+            if let Some((_, reason, _)) = agg_failures.first() {
+                if kept.is_empty()
+                    || req.param("allow_partial_search_results") == Some("false")
+                    || bodym.get("allow_partial_search_results").and_then(Value::as_bool) == Some(false)
+                {
+                    let cause = ApiError::new("illegal_argument_exception", reason, 400);
+                    let mut error = ApiError::new("search_phase_execution_exception", "all shards failed", 400);
+                    error.root_cause = Some(Box::new(cause.clone()));
+                    error.caused_by = Some(Box::new(cause));
+                    return Err(error);
+                }
                 agg_kept_names = kept;
                 &agg_kept_names
+            } else {
+                names
             }
         }
         _ => names,
     };
-    if let Some((_, field, _)) = agg_failures.first() {
-        if req.param("allow_partial_search_results") == Some("false")
-            || bodym.get("allow_partial_search_results").and_then(Value::as_bool) == Some(false)
-        {
-            return Err(sort_shard_error("illegal_argument_exception", &text_fielddata_reason(field)));
-        }
-    }
     let simple_aggs = names.len() == 1
         && agg_section.is_some_and(|aggs| crate::aggs::simple_agg_tree(aggs, &store.indices[&names[0]]));
     let sampler = agg_section.is_some_and(|aggs| crate::aggs::contains_sampler(&Value::Object(aggs.clone())));
@@ -437,12 +437,14 @@ pub fn run_search(
     let topk_body = names.len() == 1
         && bodym.keys().all(|k| matches!(k.as_str(), "query" | "from" | "size" | "_source" | "track_total_hits" | "timeout"))
         && hit_page_params;
+    let track_scores = bodym.get("track_scores").and_then(Value::as_bool).unwrap_or(false);
     // a search sorted by fields (and `_doc`) where only the page is read:
     // select the page from sort columns (see search::sort_topk)
     let sort_topk_specs = if bodym.contains_key("sort")
+        && (!track_scores || req.param("scroll").is_none())
         && bodym.keys().all(|k| matches!(k.as_str(),
             "query" | "from" | "size" | "_source" | "track_total_hits" | "timeout" | "sort" | "search_after"
-            | "stored_fields" | "docvalue_fields" | "fields" | "version" | "seq_no_primary_term"
+            | "stored_fields" | "docvalue_fields" | "fields" | "version" | "seq_no_primary_term" | "track_scores"
         ))
         && req.query.iter().all(|(k, _)| {
             matches!(k.as_str(),
@@ -463,6 +465,7 @@ pub fn run_search(
     };
     let mut total_matches: Option<usize> = None;
     let mut unretained_sort_hits = 0;
+    let mut sorted_matches_max_score = None::<f64>;
     for n in names {
         let idx = &store.indices[n];
         if let Some(e) = shared::read_block_error(idx) {
@@ -519,7 +522,9 @@ pub fn run_search(
                 continue;
             }
         }
-        let cands = crate::search::index::candidates(idx, qm, !extra.is_empty());
+        let needs_scores = track_scores || sort_topk_specs.is_none() || named_queries || req.param("scroll").is_some()
+            || crate::search::index::verify();
+        let cands = crate::search::index::search_candidates(idx, qm, !extra.is_empty(), needs_scores);
         crate::search::index::trace("candidates");
         let verify = cands.is_some() && crate::search::index::verify();
         let mut seen: HashSet<&str> = HashSet::new();
@@ -543,7 +548,7 @@ pub fn run_search(
         if sort_topk {
             let c = cands.as_ref().unwrap();
             let results = c.results.as_ref().unwrap();
-            let cand: Vec<(usize, u32)> = c
+            let cand: Vec<crate::search::sort_topk::SortCandidate> = c
                 .positions
                 .iter()
                 .zip(&c.docs)
@@ -552,7 +557,9 @@ pub fn run_search(
                     ok && (docs_match || idx.docs.contains_key(&idx.order[i]))
                         && (idx.pending.is_empty() || !idx.pending.contains(&idx.order[i]))
                 })
-                .map(|((&i, &d), _)| (i, d))
+                .map(|((&position, &doc), &(_, score))| crate::search::sort_topk::SortCandidate {
+                    position, doc, score: score as f32,
+                })
                 .collect();
             let want = (from.max(0) + size.max(0)) as usize;
             let after = bodym.get("search_after").and_then(|v| v.as_array()).map(|a| a.as_slice());
@@ -562,7 +569,11 @@ pub fn run_search(
                 0
             };
             let specs = sort_topk_specs.as_deref().unwrap_or_default();
-            if let Some(sel) = crate::search::sort_topk::select(store, n, idx, c.version, &cand, specs, after, skip, want) {
+            if let Some(sel) = crate::search::sort_topk::select(store, n, idx, c.version, &cand, specs, after, skip, want, track_scores) {
+                if sel.max_score.is_finite() {
+                    let score = crate::mapping::knn::f32r(sel.max_score as f64);
+                    sorted_matches_max_score = Some(sorted_matches_max_score.map_or(score, |m| m.max(score)));
+                }
                 let before = matched.len();
                 for i in sel.positions {
                     let Ok(k) = c.positions.binary_search(&i) else { continue };
@@ -1153,11 +1164,6 @@ pub fn run_search(
     }
     let sorted_by_field = !specs.is_empty()
         && specs.iter().any(|sp| sp.kind != 1);
-    let track_scores = bodym
-        .get("track_scores")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-
     let mut from_u = from.max(0) as usize;
     if from_u > matched.len() {
         from_u = matched.len();
@@ -1372,11 +1378,13 @@ pub fn run_search(
         }
     } else if names.is_empty() {
         Some(0.0)
-    } else if !omit_scores && !matched.is_empty() && (track_scores || specs.is_empty()) {
+    } else if !omit_scores && (track_scores || specs.is_empty())
+        && (!matched.is_empty() || sorted_matches_max_score.is_some())
+    {
         Some(
             matched.iter()
                 .map(|h| h.score)
-                .fold(f64::NEG_INFINITY, f64::max),
+                .fold(sorted_matches_max_score.unwrap_or(f64::NEG_INFINITY), f64::max),
         )
     } else {
         None
@@ -1690,14 +1698,14 @@ pub fn run_search(
     } else {
         let mut failures: Vec<Value> = agg_failures
             .iter()
-            .map(|(n, field, _)| {
+            .map(|(n, reason, _)| {
                 json!({
                     "shard": 0,
                     "index": n,
                     "node": snap.local.id,
                     "reason": {
                         "type": "illegal_argument_exception",
-                        "reason": text_fielddata_reason(field)
+                        "reason": reason
                     }
                 })
             })
@@ -4354,11 +4362,4 @@ pub fn handle_rank_eval(store: &mut Store, req: &Req, name: &str) -> Response {
         Ok(v) => json_response(200, v),
         Err(e) => err_response(e),
     }
-}
-
-fn text_fielddata_reason(field: &str) -> String {
-    format!(
-        "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{}] in order to load field data by uninverting the inverted index. Note that this can use significant memory.",
-        field
-    )
 }

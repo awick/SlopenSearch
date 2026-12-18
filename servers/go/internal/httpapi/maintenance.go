@@ -178,9 +178,18 @@ func (s *Server) handleStatsAPI(w http.ResponseWriter, r *http.Request, spec, me
 			if m == "" {
 				continue
 			}
+			if m == "merges" {
+				writeError(w, &apierr.Error{Type: "illegal_argument_exception", Status: 400,
+					Reason: "request [" + r.URL.Path + "] contains unrecognized metric: [merges] -> did you mean [merge]?"})
+				return
+			}
+			targetKey := m
+			if m == "merge" {
+				targetKey = "merges"
+			}
 			known := false
 			for _, k := range statsMetricNames {
-				if k == m {
+				if k == targetKey {
 					known = true
 					break
 				}
@@ -190,7 +199,7 @@ func (s *Server) handleStatsAPI(w http.ResponseWriter, r *http.Request, spec, me
 					Reason: "request [" + r.URL.Path + "] contains unrecognized metric: [" + m + "]"})
 				return
 			}
-			requested[m] = true
+			requested[targetKey] = true
 		}
 	}
 	level := r.URL.Query().Get("level")
@@ -410,4 +419,72 @@ func (s *Server) handleRecoveryAPI(w http.ResponseWriter, r *http.Request, spec 
 		out[idx.Name] = map[string]any{"shards": shardList}
 	}
 	writeJSON(w, 200, out)
+}
+
+// ----------------------------------------------------------- shard_stores
+
+func (s *Server) handleShardStoresAPI(w http.ResponseWriter, r *http.Request, spec string) {
+	defer s.lockAllIndicesRead()()
+	rawStatus := r.URL.Query().Get("status")
+	wantGreen, wantYellow, wantRed := false, true, true
+	if rawStatus != "" {
+		wantGreen, wantYellow, wantRed = false, false, false
+		for _, part := range strings.Split(rawStatus, ",") {
+			p := strings.TrimSpace(part)
+			switch strings.ToLower(p) {
+			case "green":
+				wantGreen = true
+			case "yellow":
+				wantYellow = true
+			case "red":
+				wantRed = true
+			case "all":
+				wantGreen, wantYellow, wantRed = true, true, true
+			default:
+				writeError(w, &apierr.Error{
+					Type:   "illegal_argument_exception",
+					Status: 400,
+					Reason: "unknown cluster health status [" + p + "]",
+				})
+				return
+			}
+		}
+	}
+	o := s.parseResolveParams(r, specOpts{})
+	indices, apiErr2 := s.resolveSpec(spec, o)
+	if apiErr2 != nil {
+		writeError(w, apiErr2)
+		return
+	}
+	out := map[string]any{}
+	for _, idx := range indices {
+		if idx.Closed {
+			continue
+		}
+		status := "green"
+		if idx.NumReplicas() > 0 {
+			status = "yellow"
+		}
+		if (status == "green" && !wantGreen) || (status == "yellow" && !wantYellow) || (status == "red" && !wantRed) {
+			continue
+		}
+		shards := map[string]any{}
+		for i := 0; i < idx.NumShards(); i++ {
+			storeEntry := map[string]any{
+				model.NodeID: map[string]any{
+					"name":              model.NodeName,
+					"ephemeral_id":      model.NodeID + "-eph",
+					"transport_address": "127.0.0.1:9300",
+					"attributes":        map[string]any{},
+				},
+				"allocation_id": idx.UUID + "-" + strconv.Itoa(i),
+				"allocation":    "primary",
+			}
+			shards[strconv.Itoa(i)] = map[string]any{
+				"stores": []any{storeEntry},
+			}
+		}
+		out[idx.Name] = map[string]any{"shards": shards}
+	}
+	writeJSON(w, 200, map[string]any{"indices": out})
 }

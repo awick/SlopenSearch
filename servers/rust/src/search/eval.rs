@@ -302,6 +302,16 @@ pub fn numeric_equal(a: &Value, b: &Value) -> bool {
     }
 }
 
+fn numeric_term_equal(ftype: &str, value: &Value, term: &Value) -> bool {
+    if matches!(ftype, "float" | "double" | "half_float") {
+        return match (to_f64(value), to_f64(term)) {
+            (Some(v), Some(t)) => v.to_bits() == t.to_bits(),
+            _ => false,
+        };
+    }
+    numeric_equal(value, term)
+}
+
 fn cmp_ord(a: &Value, b: &Value) -> Option<i32> {
     if let (Value::Number(na), Value::Number(nb)) = (a, b) {
         if na.as_i64().is_some() && nb.as_i64().is_some() {
@@ -1500,7 +1510,7 @@ impl<'a> QueryCtx<'a> {
                     .map_err(|_| typed_value_error(self.idx, &ftype, &val))?;
                 for v in &vals {
                     for p in &parsed {
-                        if numeric_equal(v, p) {
+                        if numeric_term_equal(&ftype, v, p) {
                             return Ok((true, boost));
                         }
                         if fuzz > 0 {
@@ -1657,7 +1667,7 @@ impl<'a> QueryCtx<'a> {
                                 continue;
                             }
                         }
-                        if numeric_equal(v, &parsed[0]) {
+                        if numeric_term_equal(&ftype, v, &parsed[0]) {
                             matched = true;
                             break;
                         }
@@ -4459,6 +4469,7 @@ impl MatchScorer {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn score(&self, dl: usize, frequencies: impl Iterator<Item = usize>,
         idf: impl Fn(usize) -> f64) -> (bool, f64) {
         let norm = if self.norms_off { 1.0 } else { 1.0 - 0.75 + 0.75 * dl as f64 / self.avgdl };
@@ -4498,25 +4509,35 @@ pub(crate) struct RangePrep {
 }
 
 impl RangePrep {
-    /// Closed bounds for integer fields whose stored values fit in an i32
-    /// and are therefore represented exactly in the numeric index.
-    pub(crate) fn exact_integer_bounds(&self) -> Option<(f64, f64)> {
-        if !matches!(self.ftype.as_str(), "byte" | "short" | "integer") {
-            return None;
-        }
+    /// Closed bounds that select exactly the same values in the f64 index.
+    pub(crate) fn exact_numeric_bounds(&self) -> Option<(f64, f64)> {
+        let integer = match self.ftype.as_str() {
+            "byte" | "short" | "integer" | "long" | "date" => true,
+            "float" | "double" | "half_float" => false,
+            _ => return None,
+        };
+        let close_bound = |value: &Value, inclusive: bool, lower: bool| {
+            if integer {
+                let step = if inclusive { 0 } else if lower { 1 } else { -1 };
+                let value = value.as_i64()?.checked_add(step)?;
+                // At ±2^53, rounding a larger integer could move it onto the
+                // boundary. Small integer fields cannot store such neighbors.
+                if matches!(self.ftype.as_str(), "long" | "date") && value.unsigned_abs() >= 1 << 53 {
+                    return None;
+                }
+                Some(value as f64)
+            } else {
+                let value = value.as_f64()?;
+                Some(if inclusive { value } else if lower { value.next_up() } else { value.next_down() })
+            }
+        };
         let (lo, hi) = self.bounds.as_ref().ok()?;
         let lower = match lo {
-            Some(value) => {
-                let step = if self.lower.as_ref()?.1 { 0.0 } else { 1.0 };
-                value.as_i64()? as f64 + step
-            }
+            Some(value) => close_bound(value, self.lower.as_ref()?.1, true)?,
             None => f64::NEG_INFINITY,
         };
         let upper = match hi {
-            Some(value) => {
-                let step = if self.upper.as_ref()?.1 { 0.0 } else { 1.0 };
-                value.as_i64()? as f64 - step
-            }
+            Some(value) => close_bound(value, self.upper.as_ref()?.1, false)?,
             None => f64::INFINITY,
         };
         Some((lower, upper))

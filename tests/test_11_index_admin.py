@@ -2984,3 +2984,83 @@ def test_count_terminate_after_adds_flag(client, pfx):
     body = client.post(f"/{pfx}/_count", json={"query": {"term": {"x": 1}}}, params={"terminate_after": "1"}).json()
     assert body["terminated_early"] is False
     assert body["count"] == 0
+
+
+def test_shard_stores_status_filtering_and_shape(client, pfx):
+    g = _mk(client, f"{pfx}-green", settings={"number_of_shards": 2, "number_of_replicas": 0})
+    y = _mk(client, f"{pfx}-yellow", settings={"number_of_shards": 1, "number_of_replicas": 1})
+
+    # Default status is yellow,red: green index omitted, yellow index included
+    r = client.get(f"/{g}/_shard_stores")
+    assert r.status_code == 200, r.text
+    assert r.json() == {"indices": {}}
+
+    r = client.get(f"/{y}/_shard_stores")
+    assert r.status_code == 200, r.text
+    assert y in r.json()["indices"]
+
+    # Explicit status=green and status=all include the green index with shard stores
+    for st in ("green", "all"):
+        r = client.get(f"/{g}/_shard_stores", params={"status": st})
+        assert r.status_code == 200, r.text
+        shards = r.json()["indices"][g]["shards"]
+        assert set(shards) == {"0", "1"}
+        for sid in ("0", "1"):
+            stores = shards[sid]["stores"]
+            assert len(stores) >= 1
+            entry = stores[0]
+            assert entry["allocation"] == "primary"
+            assert "allocation_id" in entry
+
+    # Root /_shard_stores?status=all includes both
+    r = client.get("/_shard_stores", params={"status": "all"})
+    assert r.status_code == 200, r.text
+    assert {g, y} <= set(r.json()["indices"])
+
+    # Red status excludes both healthy/yellow indices
+    r = client.get(f"/{g},{y}/_shard_stores", params={"status": "red"})
+    assert r.status_code == 200, r.text
+    assert r.json() == {"indices": {}}
+
+
+def test_shard_stores_errors(client, pfx):
+    _mk(client, pfx)
+    r = client.get(f"/{pfx}/_shard_stores", params={"status": "bogus"})
+    assert r.status_code == 400
+    assert _err(r) == "illegal_argument_exception"
+    assert "unknown cluster health status [bogus]" in _reason(r)
+
+    r = client.get(f"/{pfx}-missing/_shard_stores")
+    assert r.status_code == 404
+    assert _err(r) == "index_not_found_exception"
+
+
+def test_stats_merge_metric_name(client, pfx):
+    _mk(client, pfx)
+    r = client.get(f"/{pfx}/_stats/merge")
+    assert r.status_code == 200, r.text
+    prim = r.json()["indices"][pfx]["primaries"]
+    assert list(prim) == ["merges"]
+
+    r = client.get(f"/{pfx}/_stats/merges")
+    assert r.status_code == 400
+    assert _err(r) == "illegal_argument_exception"
+    assert "unrecognized metric: [merges]" in _reason(r)
+
+
+def test_dangling_indices_endpoint(client):
+    r = client.get("/_dangling")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert "_nodes" in body and "cluster_name" in body
+    assert isinstance(body["dangling_indices"], list)
+
+
+def test_nodes_reload_secure_settings(client):
+    r = client.post("/_nodes/reload_secure_settings")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["_nodes"]["total"] >= 1
+    assert body["_nodes"]["failed"] == 0
+    assert "cluster_name" in body
+    assert len(body["nodes"]) >= 1
