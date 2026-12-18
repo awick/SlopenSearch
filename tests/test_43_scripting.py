@@ -3702,3 +3702,25 @@ def test_msearch_template_index_in_path(client, sidx):
     )
     assert r.status_code == 200
     assert [h["_id"] for h in r.json()["responses"][0]["hits"]["hits"]] == ["3"]
+
+
+def test_script_terms_over_two_indices_leaves_mappings_unchanged(client, index_factory):
+    base = f"script-multi-{uuid.uuid4().hex[:8]}"
+    mapping = {"properties": {"n": {"type": "long"}, "ip": {"type": "ip"}}}
+    names = [index_factory(name=f"{base}-{s}", mappings=mapping) for s in ("a", "b")]
+    for name in names:
+        r = client.post(f"/{name}/_doc", json={"n": 1, "ip": "10.0.0.1"}, params={"refresh": "true"})
+        assert r.status_code == 201, r.text
+    body = {"size": 0, "aggs": {
+        "n": {"terms": {"script": {"source": "doc['n'].value"}}},
+        "ip": {"terms": {"script": {"source": "doc['ip'].value"}}},
+    }}
+    for _ in range(2):
+        r = client.post(f"/{base}-*/_search", json=body)
+        assert r.status_code == 200, r.text
+        aggs = r.json()["aggregations"]
+        assert [(b["key"], b["doc_count"]) for b in aggs["n"]["buckets"]] == [("1", 2)]
+        assert [(b["key"], b["doc_count"]) for b in aggs["ip"]["buckets"]] == [("10.0.0.1", 2)]
+    # a read-only search adds nothing to any index's mapping
+    for name in names:
+        assert client.get(f"/{name}/_mapping").json() == {name: {"mappings": mapping}}

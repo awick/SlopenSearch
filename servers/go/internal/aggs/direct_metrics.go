@@ -3,6 +3,7 @@ package aggs
 import (
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -501,7 +502,10 @@ func evalDirectMetricAgg(name string, def map[string]any, hits []Hit, idx *model
 	return nil, nil
 }
 
-func visitDirectSingleNumericValues(hits []Hit, allDocs bool, idx *model.Index, field string, spec map[string]any, visit func(float64)) {
+// visitDirectDocNumericValues calls visit once per document with its numeric
+// values (the missing value when it has none), so multi-valued documents can be
+// counted once per bucket or range. vals is reused between calls.
+func visitDirectDocNumericValues(hits []Hit, allDocs bool, idx *model.Index, field string, spec map[string]any, visit func(vals []float64)) {
 	def, _ := mapping.FieldDef(idx, field)
 	fieldType, _ := def["type"].(string)
 	missing, hasMissing := metricMissingValue(spec)
@@ -510,92 +514,69 @@ func visitDirectSingleNumericValues(hits []Hit, allDocs bool, idx *model.Index, 
 	if hasMissing {
 		missingFloat, hasMissingFloat = jsonv.ToFloat(missing)
 	}
+	buf := make([]float64, 0, 4)
+	one := func(f float64) {
+		buf = append(buf[:0], f)
+		visit(buf)
+	}
+	visitRaw := func(doc map[string]any, id string) {
+		raw, ok := rootAggValue(doc, idx.DocValues[id], field)
+		if !ok {
+			if hasMissingFloat {
+				one(missingFloat)
+			}
+			return
+		}
+		buf = buf[:0]
+		if arr, isArr := raw.([]any); isArr {
+			for _, e := range arr {
+				if f, fok := jsonv.ToFloat(e); fok {
+					buf = append(buf, f)
+				}
+			}
+		} else if f, fok := jsonv.ToFloat(raw); fok {
+			buf = append(buf, f)
+		}
+		if len(buf) > 0 {
+			visit(buf)
+		}
+	}
 	if numCol := numericSortColumnFor(idx, field, fieldType, hits, allDocs); numCol != nil {
 		if allDocs {
-			order := idx.Order
-			for pos := range order {
+			for pos, id := range idx.Order {
 				if f, present, ok := numCol.FloatValue(pos); ok {
 					if present {
-						visit(f)
+						one(f)
 					} else if hasMissingFloat {
-						visit(missingFloat)
+						one(missingFloat)
 					}
 					continue
 				}
-				id := order[pos]
-				raw, ok := rootAggValue(idx.Docs[id], idx.DocValues[id], field)
-				if !ok {
-					if hasMissingFloat {
-						visit(missingFloat)
-					}
-					continue
-				}
-				if arr, isArr := raw.([]any); isArr && len(arr) == 1 {
-					raw = arr[0]
-				}
-				if f, fok := jsonv.ToFloat(raw); fok {
-					visit(f)
-				}
+				visitRaw(idx.Docs[id], id)
 			}
 			return
 		}
 		for _, hit := range hits {
 			if f, present, ok := numCol.FloatValue(hit.Ordinal - 1); ok {
 				if present {
-					visit(f)
+					one(f)
 				} else if hasMissingFloat {
-					visit(missingFloat)
+					one(missingFloat)
 				}
 				continue
 			}
-			raw, ok := rootAggValue(hit.Doc, idx.DocValues[hit.ID], field)
-			if !ok {
-				if hasMissingFloat {
-					visit(missingFloat)
-				}
-				continue
-			}
-			if arr, isArr := raw.([]any); isArr && len(arr) == 1 {
-				raw = arr[0]
-			}
-			if f, fok := jsonv.ToFloat(raw); fok {
-				visit(f)
-			}
+			visitRaw(hit.Doc, hit.ID)
 		}
 		return
 	}
 	if allDocs {
 		for _, id := range idx.Order {
-			raw, ok := rootAggValue(idx.Docs[id], idx.DocValues[id], field)
-			if !ok {
-				if hasMissingFloat {
-					visit(missingFloat)
-				}
-				continue
-			}
-			if arr, isArr := raw.([]any); isArr && len(arr) == 1 {
-				raw = arr[0]
-			}
-			if f, fok := jsonv.ToFloat(raw); fok {
-				visit(f)
-			}
+			visitRaw(idx.Docs[id], id)
 		}
 		return
 	}
 	for _, hit := range hits {
-		raw, ok := rootAggValue(hit.Doc, idx.DocValues[hit.ID], field)
-		if !ok {
-			if hasMissingFloat {
-				visit(missingFloat)
-			}
-			continue
-		}
-		if arr, isArr := raw.([]any); isArr && len(arr) == 1 {
-			raw = arr[0]
-		}
-		if f, fok := jsonv.ToFloat(raw); fok {
-			visit(f)
-		}
+		visitRaw(hit.Doc, hit.ID)
 	}
 }
 
@@ -626,9 +607,17 @@ func histogramAggDirect(name, field string, spec map[string]any, hits []Hit, all
 	keyed, _ := spec["keyed"].(bool)
 	minDocCount := jsonv.Int(spec, "min_doc_count", 0)
 	counts := map[float64]int{}
-	visitDirectSingleNumericValues(hits, allDocs, idx, field, spec, func(f float64) {
-		key := math.Floor((f-offset)/interval)*interval + offset
-		counts[key]++
+	keysOf := make([]float64, 0, 4)
+	visitDirectDocNumericValues(hits, allDocs, idx, field, spec, func(vals []float64) {
+		// a document counts once in each bucket its values touch
+		keysOf = keysOf[:0]
+		for _, f := range vals {
+			key := math.Floor((f-offset)/interval)*interval + offset
+			if !slices.Contains(keysOf, key) {
+				keysOf = append(keysOf, key)
+				counts[key]++
+			}
+		}
 	})
 	keys := make([]float64, 0, len(counts))
 	for k := range counts {
@@ -806,16 +795,20 @@ func rangeAggDirect(name, field string, spec map[string]any, hits []Hit, allDocs
 		}
 		return false
 	})
-	visitDirectSingleNumericValues(hits, allDocs, idx, field, spec, func(n float64) {
+	visitDirectDocNumericValues(hits, allDocs, idx, field, spec, func(vals []float64) {
+		// a document counts once in each range any of its values falls in
 		for i := range parsed {
 			r := &parsed[i]
-			if r.hasFrom && !(n >= r.from) {
-				continue
+			for _, n := range vals {
+				if r.hasFrom && !(n >= r.from) {
+					continue
+				}
+				if r.hasTo && !(n < r.to) {
+					continue
+				}
+				r.count++
+				break
 			}
-			if r.hasTo && !(n < r.to) {
-				continue
-			}
-			r.count++
 		}
 	})
 	buckets := make([]any, 0, len(parsed))

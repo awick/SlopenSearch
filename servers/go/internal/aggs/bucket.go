@@ -6,6 +6,7 @@ import (
 	"math/big"
 	"net"
 	"reflect"
+	"slices"
 	"slopensearch/internal/javafmt"
 	"sort"
 	"strconv"
@@ -180,17 +181,18 @@ func rangeAggSpec(name, field string, spec map[string]any, docs []map[string]any
 				}
 				v = missing
 			}
-			n, ok := jsonv.ToFloat(v)
-			if !ok {
-				continue
+			in := func(e any) bool {
+				n, ok := jsonv.ToFloat(e)
+				return ok && (!x.hasFrom || n >= x.from) && (!x.hasTo || n < x.to)
 			}
-			if x.hasFrom && !(n >= x.from) {
-				continue
+			// a document counts once in each range any of its values falls in
+			if vals, isArr := v.([]any); isArr {
+				if slices.ContainsFunc(vals, in) {
+					bucketDocs = append(bucketDocs, d)
+				}
+			} else if in(v) {
+				bucketDocs = append(bucketDocs, d)
 			}
-			if x.hasTo && !(n < x.to) {
-				continue
-			}
-			bucketDocs = append(bucketDocs, d)
 		}
 		b := map[string]any{"doc_count": len(bucketDocs)}
 		fromS, toS := "*", "*"
