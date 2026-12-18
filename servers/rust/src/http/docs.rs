@@ -871,15 +871,16 @@ fn source_enabled(idx: &Index) -> bool {
 }
 
 fn get_source_spec(req: &Req) -> Option<Value> {
+    let source = req.param("_source");
+    if source == Some("false") {
+        return None;
+    }
     let mut includes: Vec<String> = Vec::new();
     let mut excludes: Vec<String> = Vec::new();
     let has_inc = req.param("_source_includes").is_some();
     if let Some(v) = req.param("_source_includes") {
         includes = v.split(',').filter(|x| !x.is_empty()).map(|x| x.to_string()).collect();
-    } else if let Some(v) = req.param("_source") {
-        if v == "false" {
-            return None;
-        }
+    } else if let Some(v) = source {
         if v != "true" && !v.is_empty() {
             includes = v.split(',').filter(|x| !x.is_empty()).map(|x| x.to_string()).collect();
         }

@@ -889,6 +889,30 @@ def test_mget_url_source_params_apply_to_all(client, idx):
     assert [d["_source"] for d in r.json()["docs"]] == [{"a": 1}, {"a": 2}]
 
 
+@pytest.mark.parametrize(
+    "params,expected_source",
+    [
+        ({"_source": "true", "_source_includes": "a,t", "_source_excludes": "o"}, {"a": 1, "t": "hello world"}),
+        ({"_source": "true", "_source_excludes": "o"}, {"a": 1, "t": "hello world"}),
+        ({"_source": "false", "_source_includes": "a"}, None),
+    ],
+)
+def test_mget_source_boolean_with_url_filters(client, idx, params, expected_source):
+    assert _put(client, idx, "1", DOC).status_code == 201
+    response = client.post(
+        f"/{idx}/_mget", params=params,
+        json={"docs": [{"_id": "1"}, {"_id": "1", "_source": True}]},
+    )
+    assert response.status_code == 200, response.text
+    default, explicit = response.json()["docs"]
+    assert default["found"] and explicit["found"]
+    if expected_source is None:
+        assert "_source" not in default
+    else:
+        assert default["_source"] == expected_source
+    assert explicit["_source"] == DOC
+
+
 def test_mget_per_doc_source_overrides_url_param(client, idx):
     _put(client, idx, "1", DOC)
     r = client.post(f"/{idx}/_mget", json={"docs": [{"_id": "1", "_source": ["t"]}]}, params={"_source_includes": "a"})

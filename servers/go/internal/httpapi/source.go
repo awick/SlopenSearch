@@ -38,14 +38,12 @@ func mappingSourceSpec(idx *model.Index) (includes, excludes []string, enabled b
 }
 
 func sourceFilterFromQuery(q url.Values) (includes, excludes []string, omit bool, ok bool) {
-	if v := q.Get("_source"); v != "" {
-		if v == "false" {
-			return nil, nil, true, true
-		}
-		if v == "true" {
-			return nil, nil, false, true
-		}
-		includes = search.SplitSourceList(v)
+	source := q.Get("_source")
+	if source == "false" {
+		return nil, nil, true, true
+	}
+	if source != "" && source != "true" {
+		includes = search.SplitSourceList(source)
 	}
 	if v := q.Get("_source_includes"); v != "" {
 		includes = search.SplitSourceList(v)
@@ -53,5 +51,5 @@ func sourceFilterFromQuery(q url.Values) (includes, excludes []string, omit bool
 	if v := q.Get("_source_excludes"); v != "" {
 		excludes = search.SplitSourceList(v)
 	}
-	return includes, excludes, false, len(includes) > 0 || len(excludes) > 0
+	return includes, excludes, false, source == "true" || len(includes) > 0 || len(excludes) > 0
 }
