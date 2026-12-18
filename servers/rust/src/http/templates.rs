@@ -5,7 +5,7 @@ use crate::errors::{err_response, json_response, ApiError};
 use crate::http::method_not_allowed;
 use crate::resp::glob_match;
 use crate::http::shared::{
-    flatten_settings, is_known_index_setting, validate_setting_value,
+    flatten_settings, is_known_index_setting, settings_to_nested, validate_setting_value,
 };
 use crate::model::Store;
 use crate::settings::{settings_value_int, settings_value_string};
@@ -46,26 +46,30 @@ pub fn template_settings_canonical(raw: &Value) -> Map<String, Value> {
         let mut flat = Map::new();
         flatten_settings(m, &mut flat);
         for (k, v) in flat {
-            out.insert(k, Value::String(settings_value_string(&v)));
+            out.insert(k, template_setting_value(&v));
         }
     }
     out
 }
 
+/// Stringifies a setting but keeps lists as lists of strings
+/// ("filter": ["lowercase"]), as OpenSearch does.
+fn template_setting_value(v: &Value) -> Value {
+    match v {
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|e| Value::String(settings_value_string(e)))
+                .collect(),
+        ),
+        _ => Value::String(settings_value_string(v)),
+    }
+}
+
 /// Renders settings for GET responses: {"index": {...}}.
 pub fn template_settings_view(raw: &Value) -> Value {
     match raw.as_object() {
-        Some(m) if !m.is_empty() => {
-            let canon = template_settings_canonical(raw);
-            let mut inner = Map::new();
-            for (k, v) in canon {
-                inner.insert(
-                    k.strip_prefix("index.").unwrap_or(&k).to_string(),
-                    Value::String(settings_value_string(&v)),
-                );
-            }
-            json!({"index": inner})
-        }
+        Some(m) if !m.is_empty() => settings_to_nested(&template_settings_canonical(raw)),
         _ => json!({}),
     }
 }

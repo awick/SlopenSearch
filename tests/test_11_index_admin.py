@@ -1898,6 +1898,98 @@ def test_legacy_template_string_pattern_and_create(client, pfx, cluster_objs):
     assert _reason(r) == f"index_template [{name}] already exists"
 
 
+def test_legacy_template_not_changed_by_dynamic_mapping(client, pfx, cluster_objs):
+    name = f"{pfx}-ld"
+    body = {
+        "index_patterns": [f"{pfx}-ld*"],
+        "settings": {"number_of_shards": 1, "number_of_replicas": 0},
+        "mappings": {"properties": {"o": {"properties": {"k": {"type": "keyword"}}}}},
+    }
+    assert client.put(f"/_template/{name}", json=body).status_code == 200
+    cluster_objs["template"].append(name)
+    before = client.get(f"/_template/{name}").json()
+    # dynamic fields at the top level and inside an object that came from the template
+    r = client.post(f"/{pfx}-ld1/_doc", json={"o": {"k": "a", "n": 1}, "top": 2}, params={"refresh": "true"})
+    assert r.status_code == 201, r.text
+    assert client.get(f"/_template/{name}").json() == before
+    client.put(f"/{pfx}-ld2")
+    assert client.get(f"/{pfx}-ld2/_mapping").json() == {
+        f"{pfx}-ld2": {"mappings": {"properties": {"o": {"properties": {"k": {"type": "keyword"}}}}}}
+    }
+
+
+def test_legacy_template_later_index_maps_its_own_dynamic_fields(client, pfx, cluster_objs):
+    name = f"{pfx}-le"
+    body = {
+        "index_patterns": [f"{pfx}-le*"],
+        "settings": {"number_of_shards": 1, "number_of_replicas": 0},
+        "mappings": {"properties": {"o": {"properties": {"k": {"type": "keyword"}}}}},
+    }
+    assert client.put(f"/_template/{name}", json=body).status_code == 200
+    cluster_objs["template"].append(name)
+    r = client.post(f"/{pfx}-le1/_doc", json={"o": {"n": 1}}, params={"refresh": "true"})
+    assert r.status_code == 201, r.text
+    # o.n is long in the first index only; the next index maps it from its own first doc
+    r = client.post(f"/{pfx}-le2/_doc", json={"o": {"n": "not a number"}}, params={"refresh": "true"})
+    assert r.status_code == 201, r.text
+    got = client.get(f"/{pfx}-le2/_mapping/field/o.n").json()
+    assert got[f"{pfx}-le2"]["mappings"]["o.n"]["mapping"]["n"]["type"] == "text"
+
+
+def test_legacy_templates_merged_into_index_stay_unchanged(client, pfx, cluster_objs):
+    # both templates define fields of the same object; composing them must not write one into the other
+    for name, order, field in ((f"{pfx}-lm1", 1, "a"), (f"{pfx}-lm2", 2, "b")):
+        r = client.put(f"/_template/{name}", json={
+            "index_patterns": [f"{pfx}-lm*"],
+            "order": order,
+            "settings": {"number_of_shards": 1, "number_of_replicas": 0},
+            "mappings": {"properties": {"o": {"properties": {field: {"type": "keyword"}}}}},
+        })
+        assert r.status_code == 200
+        cluster_objs["template"].append(name)
+    client.post(f"/_index_template/_simulate_index/{pfx}-lmx")
+    client.put(f"/{pfx}-lmx")
+    assert client.get(f"/{pfx}-lmx/_mapping").json()[f"{pfx}-lmx"]["mappings"] == {
+        "properties": {"o": {"properties": {"a": {"type": "keyword"}, "b": {"type": "keyword"}}}}
+    }
+    for name, field in ((f"{pfx}-lm1", "a"), (f"{pfx}-lm2", "b")):
+        assert client.get(f"/_template/{name}").json()[name]["mappings"] == {
+            "properties": {"o": {"properties": {field: {"type": "keyword"}}}}
+        }
+
+
+def test_legacy_template_get_nests_settings(client, pfx, cluster_objs):
+    name = f"{pfx}-lf"
+    r = client.put(f"/_template/{name}", json={
+        "index_patterns": [f"{pfx}-lf*"],
+        "settings": {"index": {"mapping": {"total_fields": {"limit": 10000}}, "number_of_shards": 1}},
+    })
+    assert r.status_code == 200
+    cluster_objs["template"].append(name)
+    assert client.get(f"/_template/{name}").json()[name]["settings"] == {
+        "index": {"number_of_shards": "1", "mapping": {"total_fields": {"limit": "10000"}}}
+    }
+
+
+def test_legacy_template_list_setting_stays_a_list(client, pfx, cluster_objs):
+    name = f"{pfx}-lg"
+    r = client.put(f"/_template/{name}", json={
+        "index_patterns": [f"{pfx}-lg*"],
+        "settings": {
+            "number_of_shards": 1,
+            "number_of_replicas": 0,
+            "analysis": {"analyzer": {"w": {"type": "custom", "tokenizer": "pattern", "filter": ["lowercase"]}}},
+        },
+    })
+    assert r.status_code == 200
+    cluster_objs["template"].append(name)
+    analyzer = client.get(f"/_template/{name}").json()[name]["settings"]["index"]["analysis"]["analyzer"]["w"]
+    assert analyzer == {"filter": ["lowercase"], "type": "custom", "tokenizer": "pattern"}
+    client.put(f"/{pfx}-lg1")
+    got = client.get(f"/{pfx}-lg1/_settings").json()[f"{pfx}-lg1"]["settings"]["index"]["analysis"]
+    assert got == {"analyzer": {"w": {"filter": ["lowercase"], "type": "custom", "tokenizer": "pattern"}}}
+
+
 # --------------------------------------------------------------------------
 # rollover
 # --------------------------------------------------------------------------
