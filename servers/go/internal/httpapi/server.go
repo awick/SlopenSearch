@@ -646,6 +646,9 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 	case "_recovery":
 		s.handleRecoveryAPI(w, r, "*")
 		return
+	case "_shard_stores":
+		s.handleShardStoresAPI(w, r, "*")
+		return
 	}
 	if segs[0] == "_all" && len(segs) == 1 {
 		switch r.Method {
@@ -847,6 +850,8 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 			s.handleSegmentsAPI(w, r, index)
 		case "_recovery":
 			s.handleRecoveryAPI(w, r, index)
+		case "_shard_stores":
+			s.handleShardStoresAPI(w, r, index)
 		case "_rollover":
 			s.handleRollover(w, r, index, "")
 		case "_close":

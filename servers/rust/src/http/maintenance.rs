@@ -414,3 +414,73 @@ pub fn handle_recovery_api(store: &mut Store, req: &Req, spec: &str) -> Response
     }
     json_response(200, Value::Object(out))
 }
+
+// ----------------------------------------------------------- shard_stores
+
+pub fn handle_shard_stores_api(store: &mut Store, req: &Req, spec: &str) -> Response {
+    let (mut want_green, mut want_yellow, mut want_red) = (false, true, true);
+    if let Some(raw) = req.param("status") {
+        if !raw.is_empty() {
+            want_green = false;
+            want_yellow = false;
+            want_red = false;
+            for part in raw.split(',') {
+                let p = part.trim();
+                match p.to_ascii_lowercase().as_str() {
+                    "green" => want_green = true,
+                    "yellow" => want_yellow = true,
+                    "red" => want_red = true,
+                    "all" => {
+                        want_green = true;
+                        want_yellow = true;
+                        want_red = true;
+                    }
+                    _ => {
+                        return err_response(ApiError::new(
+                            "illegal_argument_exception",
+                            &format!("unknown cluster health status [{}]", p),
+                            400,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    let o = parse_resolve_params(req, ResolveOpts2::default());
+    let names = match resolve_spec2(store, spec, &o) {
+        Ok(n) => n,
+        Err(e) => return err_response(e),
+    };
+    let mut out = Map::new();
+    for name in &names {
+        let idx = &store.indices[name];
+        if idx.closed {
+            continue;
+        }
+        let status = if idx.num_replicas() > 0 { "yellow" } else { "green" };
+        if (status == "green" && !want_green)
+            || (status == "yellow" && !want_yellow)
+            || (status == "red" && !want_red)
+        {
+            continue;
+        }
+        let mut shards = Map::new();
+        for i in 0..idx.num_shards() {
+            let mut entry = Map::new();
+            entry.insert(
+                NODE_ID.to_string(),
+                json!({
+                    "name": NODE_NAME,
+                    "ephemeral_id": format!("{}-eph", NODE_ID),
+                    "transport_address": "127.0.0.1:9300",
+                    "attributes": {},
+                }),
+            );
+            entry.insert("allocation_id".to_string(), json!(format!("{}-{}", idx.uuid, i)));
+            entry.insert("allocation".to_string(), json!("primary"));
+            shards.insert(i.to_string(), json!({"stores": [Value::Object(entry)]}));
+        }
+        out.insert(idx.name.clone(), json!({"shards": Value::Object(shards)}));
+    }
+    json_response(200, json!({"indices": Value::Object(out)}))
+}
