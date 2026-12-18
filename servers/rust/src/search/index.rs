@@ -13,10 +13,10 @@
 //! and token counts for BM25; `Exact` fields hold the values as strings
 //! (`value_scalar_string`), for keyword terms, prefixes and exists.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 
 use crate::jsonv::{to_f64, value_to_string};
 use crate::mapping::fields::value_scalar_string;
@@ -24,8 +24,8 @@ use crate::mapping::{mapping_field_def, resolve_alias_field};
 use crate::model::inverted::{FieldIndex, InvertedIndex};
 use crate::model::Index;
 use crate::search::analyzed::{FieldAnalyzer, Side};
-use crate::search::eval::{minimum_should_match, minimum_should_match_checked, QueryCtx};
-use crate::search::eval_extra::{ScoreColumn, ScoreField};
+use crate::search::eval::{match_idf, minimum_should_match, minimum_should_match_checked, MatchScorer, QueryCtx};
+use crate::search::eval_extra::{GeoDistanceQuery, ScoreColumn, ScoreField};
 
 static NULL: Value = Value::Null;
 
@@ -38,12 +38,20 @@ pub enum Kind {
     Geo,
     /// Geo-point longitudes, built on first use.
     GeoLon,
+    /// Coordinates for documents with exactly one geo point.
+    GeoDistance,
     /// Numeric aggregation values per document (`fwd`), from the stored source.
     Metric,
     /// First value read by a numeric scoring function, per document.
     ScoreNumber,
     /// First geo point read by a decay function, per document.
     ScoreGeo,
+}
+
+impl Kind {
+    fn uses_geo_points(self) -> bool {
+        matches!(self, Self::Geo | Self::GeoLon | Self::GeoDistance)
+    }
 }
 
 fn field_key(kind: Kind, field: &str) -> String {
@@ -53,6 +61,7 @@ fn field_key(kind: Kind, field: &str) -> String {
         Kind::Numeric => format!("n\u{1}{}", field),
         Kind::Geo => format!("g\u{1}{}", field),
         Kind::GeoLon => format!("gl\u{1}{}", field),
+        Kind::GeoDistance => format!("gd\u{1}{}", field),
         Kind::Metric => format!("a\u{1}{}", field),
         Kind::ScoreNumber => format!("s\u{1}{}", field),
         Kind::ScoreGeo => format!("sg\u{1}{}", field),
@@ -65,6 +74,7 @@ fn parse_key(key: &str) -> (Kind, &str) {
         Some(("n", f)) => (Kind::Numeric, f),
         Some(("g", f)) => (Kind::Geo, f),
         Some(("gl", f)) => (Kind::GeoLon, f),
+        Some(("gd", f)) => (Kind::GeoDistance, f),
         Some(("a", f)) => (Kind::Metric, f),
         Some(("s", f)) => (Kind::ScoreNumber, f),
         Some(("sg", f)) => (Kind::ScoreGeo, f),
@@ -87,7 +97,8 @@ fn signature(idx: &Index, key: &str) -> String {
             let def = mapping_field_def(idx, field).map(|d| Value::Object(d.clone())).unwrap_or(Value::Null);
             format!("{}\u{1}{}\u{1}{}", idx.settings.generation(), resolve_alias_field(idx, field), def)
         }
-        Kind::Exact | Kind::Numeric | Kind::Geo | Kind::GeoLon | Kind::ScoreNumber | Kind::ScoreGeo => resolve_alias_field(idx, field),
+        Kind::Exact | Kind::Numeric | Kind::Geo | Kind::GeoLon | Kind::GeoDistance
+        | Kind::ScoreNumber | Kind::ScoreGeo => resolve_alias_field(idx, field),
         Kind::Metric => {
             // the aggregation reading of the source depends on the mapping
             let def = mapping_field_def(idx, field).map(|d| Value::Object(d.clone())).unwrap_or(Value::Null);
@@ -125,7 +136,8 @@ impl<'a> Indexer<'a> {
         let ctx = QueryCtx::new(idx, "", &NULL);
         let analyzer = match kind {
             Kind::Text => Some(ctx.field_analyzer(field, None, Side::Index)),
-            Kind::Exact | Kind::Numeric | Kind::Geo | Kind::GeoLon | Kind::Metric | Kind::ScoreNumber | Kind::ScoreGeo => None,
+            Kind::Exact | Kind::Numeric | Kind::Geo | Kind::GeoLon | Kind::GeoDistance
+            | Kind::Metric | Kind::ScoreNumber | Kind::ScoreGeo => None,
         };
         Indexer { kind, path: resolve_alias_field(idx, field), analyzer, ctx }
     }
@@ -143,17 +155,8 @@ impl<'a> Indexer<'a> {
         if matches!(self.kind, Kind::Geo | Kind::GeoLon) {
             // The same doc values used by the spatial query evaluator.
             if let Some(raw) = dv.get(&self.path) {
-                let values: Vec<Value> = crate::search::eval::array_values(raw)
-                    .iter()
-                    .filter_map(crate::mapping::geo::geo_point_of)
-                    .map(|(lat, lon)| {
-                        if !crate::mapping::geo::valid_latlon(lat, lon) {
-                            f.non_numeric = true;
-                        }
-                        json!(if self.kind == Kind::Geo { lat } else { lon })
-                    })
-                    .collect();
-                f.add_numbers(doc, &values);
+                let values = raw.as_array().map_or(std::slice::from_ref(raw), Vec::as_slice);
+                add_geo_numbers(f, doc, self.kind, values.iter().filter_map(crate::mapping::geo::geo_point_of));
             }
             return;
         }
@@ -169,7 +172,8 @@ impl<'a> Indexer<'a> {
         };
         for v in vals {
             match self.kind {
-                Kind::Numeric | Kind::Geo | Kind::GeoLon | Kind::Metric | Kind::ScoreNumber | Kind::ScoreGeo => {}
+                Kind::Numeric | Kind::Geo | Kind::GeoLon | Kind::GeoDistance
+                | Kind::Metric | Kind::ScoreNumber | Kind::ScoreGeo => {}
                 Kind::Text => {
                     let s = match v {
                         Value::String(s) => std::borrow::Cow::Borrowed(s.as_str()),
@@ -185,6 +189,54 @@ impl<'a> Indexer<'a> {
             }
         }
         out
+    }
+}
+
+fn add_geo_numbers(f: &mut FieldIndex, doc: u32, kind: Kind, points: impl Iterator<Item = (f64, f64)>) {
+    let mut invalid = false;
+    f.add_numeric_values(doc, points.map(|(lat, lon)| {
+        invalid |= !crate::mapping::geo::valid_latlon(lat, lon);
+        if kind == Kind::Geo { lat } else { lon }
+    }));
+    f.non_numeric |= invalid;
+}
+
+enum GeoPoints {
+    Missing,
+    Single((f64, f64)),
+    Other(Vec<(f64, f64)>),
+}
+
+impl GeoPoints {
+    fn decode(raw: Option<&Value>) -> Self {
+        let Some(raw) = raw else { return Self::Missing };
+        let values = raw.as_array().map_or(std::slice::from_ref(raw), Vec::as_slice);
+        if let [value] = values {
+            return crate::mapping::geo::geo_point_of(value)
+                .map_or_else(|| Self::Other(Vec::new()), Self::Single);
+        }
+        Self::Other(values.iter().filter_map(crate::mapping::geo::geo_point_of).collect())
+    }
+}
+
+fn fill_geo_points(kind: Kind, f: &mut FieldIndex, docs: &[(u32, String)], points: &[GeoPoints]) {
+    if kind == Kind::GeoDistance {
+        let Some(&(last, _)) = docs.last() else { return };
+        f.geo_fwd.resize(last as usize + 1, None);
+        for ((doc, _), point) in docs.iter().zip(points) {
+            if let GeoPoints::Single(point) = point {
+                f.geo_fwd[*doc as usize] = Some(*point);
+            }
+        }
+    } else {
+        for ((doc, _), points) in docs.iter().zip(points) {
+            let values = match points {
+                GeoPoints::Missing => continue,
+                GeoPoints::Single(point) => std::slice::from_ref(point),
+                GeoPoints::Other(points) => points.as_slice(),
+            };
+            add_geo_numbers(f, *doc, kind, values.iter().copied());
+        }
     }
 }
 
@@ -215,14 +267,20 @@ fn fill_forward<T: Send>(
 /// several threads, each building the postings of a contiguous chunk.
 fn fill(idx: &Index, key: &str, f: &mut FieldIndex, docs: &[(u32, String)]) {
     let ix = Indexer::new(idx, key);
-    if ix.kind == Kind::ScoreGeo {
+    if matches!(ix.kind, Kind::ScoreGeo | Kind::GeoDistance) {
         let Some(&(last, _)) = docs.last() else { return };
         f.geo_fwd.resize(last as usize + 1, None);
         let field = parse_key(key).1;
         let point = |id: &String| {
-            let values = idx.doc_values.get(id)?;
-            QueryCtx::lookup_slice(values, &ix.path, field).first()
-                .map(|value| crate::search::eval_extra::geo_pair(value).unwrap_or((0.0, 0.0)))
+            let dv = idx.doc_values.get(id)?;
+            let values = QueryCtx::lookup_slice(dv, &ix.path, field);
+            if ix.kind == Kind::ScoreGeo {
+                values.first().map(|value| crate::search::eval_extra::geo_pair(value).unwrap_or((0.0, 0.0)))
+            } else if let [value] = values {
+                crate::mapping::geo::geo_point_of(value)
+            } else {
+                None
+            }
         };
         fill_forward(docs, point, |doc, point| f.geo_fwd[doc as usize] = point);
         return;
@@ -277,6 +335,8 @@ fn fill(idx: &Index, key: &str, f: &mut FieldIndex, docs: &[(u32, String)]) {
 
 /// Builds the fields `keys` over the documents `docs`, several fields at once.
 fn fill_fields(idx: &Index, inv: &mut InvertedIndex, keys: &[String], docs: &[(u32, String)]) {
+    use rayon::prelude::*;
+
     let mut taken: Vec<(String, FieldIndex)> = keys
         .iter()
         .map(|k| {
@@ -284,13 +344,44 @@ fn fill_fields(idx: &Index, inv: &mut InvertedIndex, keys: &[String], docs: &[(u
             (k.clone(), f)
         })
         .collect();
-    if taken.len() > 1 && docs.len() >= 128 {
-        use rayon::prelude::*;
-        taken.par_iter_mut().for_each(|(k, f)| fill(idx, k, f, docs));
-    } else {
-        for (k, f) in taken.iter_mut() {
-            fill(idx, k, f, docs);
+
+    // Latitude, longitude and distance columns for one field can all use
+    // the same decoded points when they are built or updated together.
+    let mut geo_columns = HashMap::new();
+    for key in keys {
+        let (kind, field) = parse_key(key);
+        if kind.uses_geo_points() {
+            *geo_columns.entry(field).or_insert(0) += 1;
         }
+    }
+    let parallel = taken.len() > 1 && docs.len() >= 128;
+    let geo_points: HashMap<_, Vec<_>> = geo_columns.into_iter()
+        .filter(|&(_, count)| count > 1)
+        .map(|(field, _)| {
+            let path = resolve_alias_field(idx, field);
+            let decode = |(_, id): &(u32, String)| {
+                GeoPoints::decode(idx.doc_values.get(id).and_then(|dv| dv.get(&path)))
+            };
+            let points = if parallel {
+                docs.par_iter().map(decode).collect()
+            } else {
+                docs.iter().map(decode).collect()
+            };
+            (field, points)
+        })
+        .collect();
+    let fill_column = |(key, column): &mut (String, FieldIndex)| {
+        let (kind, field) = parse_key(key);
+        if let Some(points) = geo_points.get(field).filter(|_| kind.uses_geo_points()) {
+            fill_geo_points(kind, column, docs, points);
+        } else {
+            fill(idx, key, column, docs);
+        }
+    };
+    if parallel {
+        taken.par_iter_mut().for_each(fill_column);
+    } else {
+        taken.iter_mut().for_each(fill_column);
     }
     for (k, mut f) in taken {
         f.sort_nums();
@@ -1147,6 +1238,46 @@ fn range_docs<'a>(inv: &InvertedIndex, entries: impl Iterator<Item = &'a (f64, u
     out
 }
 
+fn visit_geo_box_docs(
+    inv: &InvertedIndex,
+    lat: &str,
+    lon: &str,
+    [south, north, west, east]: [f64; 4],
+    mut visit: impl FnMut(u32),
+) {
+    let latitudes = numeric_range(&inv.fields[lat].nums, south, north);
+    let longitudes = &inv.fields[lon].nums;
+    let (west_values, east_values) = if west <= east {
+        (numeric_range(longitudes, west, east), &longitudes[..0])
+    } else {
+        (numeric_range(longitudes, west, 180.0), numeric_range(longitudes, -180.0, east))
+    };
+    let lon_count = west_values.len() + east_values.len();
+    if latitudes.is_empty() || lon_count == 0 {
+        return;
+    }
+
+    let latitudes_iter = latitudes.iter().chain(&[]);
+    let longitudes_iter = west_values.iter().chain(east_values);
+    let (smaller, larger) = if latitudes.len() <= lon_count {
+        (latitudes_iter, longitudes_iter)
+    } else {
+        (longitudes_iter, latitudes_iter)
+    };
+    let mut in_smaller = vec![false; inv.ids.len()];
+    for &(_, doc) in smaller {
+        if inv.live(doc) {
+            in_smaller[doc as usize] = true;
+        }
+    }
+    for &(_, doc) in larger {
+        if in_smaller[doc as usize] {
+            in_smaller[doc as usize] = false;
+            visit(doc);
+        }
+    }
+}
+
 /// Live doc numbers of a plan, ascending.
 fn run(inv: &InvertedIndex, p: &Plan) -> Vec<u32> {
     match p {
@@ -1211,47 +1342,9 @@ fn run(inv: &InvertedIndex, p: &Plan) -> Vec<u32> {
         Plan::Range(k, lo, hi) | Plan::ExactRange(k, lo, hi) => {
             range_docs(inv, numeric_range(&inv.fields[k].nums, *lo, *hi).iter())
         }
-        Plan::GeoBox(lat, lon, [south, north, west, east]) => {
-            let lats = numeric_range(&inv.fields[lat].nums, *south, *north);
-            let lons = &inv.fields[lon].nums;
-            let (west_values, east_values) = if west <= east {
-                (numeric_range(lons, *west, *east), &lons[..0])
-            } else {
-                (numeric_range(lons, *west, 180.0), numeric_range(lons, -180.0, *east))
-            };
-            let lon_len = west_values.len() + east_values.len();
-            if lats.is_empty() || lon_len == 0 {
-                return Vec::new();
-            }
-            // Intersect both latitude and longitude ranges so candidates are a 2D box,
-            // not a full global stripe.
-            let mut in_smaller = vec![false; inv.ids.len()];
+        Plan::GeoBox(lat, lon, bounds) => {
             let mut out = Vec::new();
-            if lats.len() <= lon_len {
-                for &(_, doc) in lats {
-                    if inv.live(doc) {
-                        in_smaller[doc as usize] = true;
-                    }
-                }
-                for &(_, doc) in west_values.iter().chain(east_values) {
-                    if in_smaller[doc as usize] {
-                        in_smaller[doc as usize] = false;
-                        out.push(doc);
-                    }
-                }
-            } else {
-                for &(_, doc) in west_values.iter().chain(east_values) {
-                    if inv.live(doc) {
-                        in_smaller[doc as usize] = true;
-                    }
-                }
-                for &(_, doc) in lats {
-                    if in_smaller[doc as usize] {
-                        in_smaller[doc as usize] = false;
-                        out.push(doc);
-                    }
-                }
-            }
+            visit_geo_box_docs(inv, lat, lon, *bounds, |doc| out.push(doc));
             out.sort_unstable();
             out
         }
@@ -1381,29 +1474,37 @@ fn direct_match(ctx: &QueryCtx, q: &Map<String, Value>, p: &Plan) -> Option<Dire
     Some(DirectMatch { key, def, qtokens, required, boost })
 }
 
-/// [`DirectMatch`] results of the documents `docs`.
-fn match_results(inv: &InvertedIndex, dm: &DirectMatch, docs: impl Iterator<Item = u32>) -> Vec<(bool, f64)> {
+struct PreparedMatch<'a> {
+    field: &'a FieldIndex,
+    lists: Vec<Option<&'a Vec<(u32, u32)>>>,
+    idfs: Vec<f64>,
+    scorer: MatchScorer,
+}
+
+fn prepare_match<'a>(inv: &'a InvertedIndex, dm: &DirectMatch) -> PreparedMatch<'a> {
     let f = &inv.fields[&dm.key];
     let lists: Vec<Option<&Vec<(u32, u32)>>> = dm.qtokens.iter().map(|t| f.postings.get(t)).collect();
-    let dfs: Vec<usize> = dm
-        .qtokens
-        .iter()
-        .zip(&lists)
-        .map(|(t, p)| match p {
-            Some(p) => cached_df(inv, &dm.key, t, p),
-            None => 0,
+    let idfs = dm.qtokens.iter().zip(&lists)
+        .map(|(term, list)| {
+            let df = list.map_or(0, |postings| cached_df(inv, &dm.key, term, postings));
+            match_idf(f.docs_with, df)
         })
         .collect();
-    let mut st = MatchStats { total_docs: f.docs_with, total_len: f.sum_len as usize, dfs, dl: 0, tfs: vec![0; dm.qtokens.len()] };
+    let scorer = MatchScorer::new(&dm.def, "text", dm.required, dm.boost, f.docs_with, f.sum_len as usize);
+    PreparedMatch { field: f, lists, idfs, scorer }
+}
+
+/// [`DirectMatch`] results of the documents `docs`.
+fn match_results(inv: &InvertedIndex, dm: &DirectMatch, docs: impl Iterator<Item = u32>) -> Vec<(bool, f64)> {
+    let prepared = prepare_match(inv, dm);
     // postings are sorted by doc and the documents come mostly ascending:
     // continue where each list was left
-    let mut at = vec![0usize; lists.len()];
+    let mut at = vec![0usize; prepared.lists.len()];
     docs.map(|doc| {
-        st.dl = f.len_of(doc) as usize;
-        for (qi, l) in lists.iter().enumerate() {
-            st.tfs[qi] = match l {
+        let frequencies = prepared.lists.iter().zip(&mut at).map(|(list, cursor)| {
+            match list {
                 Some(p) => {
-                    let mut i = at[qi];
+                    let mut i = *cursor;
                     if i >= p.len() || p[i].0 > doc {
                         i = p.partition_point(|e| e.0 < doc);
                     } else {
@@ -1411,7 +1512,7 @@ fn match_results(inv: &InvertedIndex, dm: &DirectMatch, docs: impl Iterator<Item
                             i += 1;
                         }
                     }
-                    at[qi] = i;
+                    *cursor = i;
                     if i < p.len() && p[i].0 == doc {
                         p[i].1 as usize
                     } else {
@@ -1419,9 +1520,9 @@ fn match_results(inv: &InvertedIndex, dm: &DirectMatch, docs: impl Iterator<Item
                     }
                 }
                 None => 0,
-            };
-        }
-        crate::search::eval::score_match(&dm.def, "text", &dm.qtokens, dm.required, dm.boost, &st)
+            }
+        });
+        prepared.scorer.score(prepared.field.len_of(doc) as usize, frequencies, |i| prepared.idfs[i])
     })
     .collect()
 }
@@ -1460,6 +1561,7 @@ enum Direct {
         boost: f64,
     },
     Range(DirectRange),
+    GeoDistance(GeoDistanceQuery),
     /// Matches the documents with the term (constant score `boost`).
     Term { key: String, term: String, boost: f64 },
     /// Matches the documents with any of the terms (constant score `boost`).
@@ -1504,6 +1606,7 @@ impl Direct {
                 }
             }
             Direct::Range(r) => add(field_key(Kind::Numeric, &r.field)),
+            Direct::GeoDistance(query) => add(field_key(Kind::GeoDistance, &query.field)),
             Direct::Term { key, .. } | Direct::Terms { key, .. } | Direct::Exists { key, .. } => {
                 add(key.clone());
             }
@@ -1583,6 +1686,7 @@ fn direct_query(ctx: &QueryCtx, q: &Map<String, Value>) -> Option<Direct> {
             Some(Direct::ConstantScore { filter: Box::new(filter), boost })
         }
         "range" => direct_range(q, &p).map(Direct::Range),
+        "geo_distance" => GeoDistanceQuery::parse(ctx.idx, body).ok().flatten().map(Direct::GeoDistance),
         "function_score" | "script_score" => {
             let bm = body.as_object()?;
             let inner = match bm.get("query") {
@@ -1691,7 +1795,7 @@ fn direct_query(ctx: &QueryCtx, q: &Map<String, Value>) -> Option<Direct> {
 
 /// [`Direct`] with what it reads from the index resolved (shared by threads).
 enum Prepared<'a> {
-    Match { dm: &'a DirectMatch, lists: Vec<Option<&'a Vec<(u32, u32)>>>, dfs: Vec<usize>, f: &'a FieldIndex },
+    Match(PreparedMatch<'a>),
     MultiMatch {
         clauses: Vec<Prepared<'a>>,
         most_fields: bool,
@@ -1700,6 +1804,7 @@ enum Prepared<'a> {
     },
     /// Index into the range preparations.
     Range { field: &'a str, prep: usize },
+    GeoDistance { query: &'a GeoDistanceQuery, points: &'a [Option<(f64, f64)>] },
     Term { list: Option<&'a Vec<(u32, u32)>>, boost: f64 },
     Exists { field: &'a str, column: &'a FieldIndex, boost: f64 },
     ConstantScore { filter: Box<Prepared<'a>>, boost: f64 },
@@ -1718,38 +1823,10 @@ enum PreparedScore<'a> {
 
 fn prepare<'a>(ctx: &QueryCtx, inv: &'a InvertedIndex, d: &'a Direct, preps: &mut Vec<std::rc::Rc<crate::search::eval::RangePrep>>) -> Option<Prepared<'a>> {
     Some(match d {
-        Direct::Match(dm) => {
-            let f = &inv.fields[&dm.key];
-            let lists: Vec<Option<&Vec<(u32, u32)>>> = dm.qtokens.iter().map(|t| f.postings.get(t)).collect();
-            let dfs = dm
-                .qtokens
-                .iter()
-                .zip(&lists)
-                .map(|(t, p)| match p {
-                    Some(p) => cached_df(inv, &dm.key, t, p),
-                    None => 0,
-                })
-                .collect();
-            Prepared::Match { dm, lists, dfs, f }
-        }
+        Direct::Match(dm) => Prepared::Match(prepare_match(inv, dm)),
         Direct::MultiMatch { clauses, most_fields, tie_breaker, boost } => {
-            let mut pclauses = Vec::with_capacity(clauses.len());
-            for dm in clauses {
-                let f = &inv.fields[&dm.key];
-                let lists: Vec<Option<&Vec<(u32, u32)>>> = dm.qtokens.iter().map(|t| f.postings.get(t)).collect();
-                let dfs = dm
-                    .qtokens
-                    .iter()
-                    .zip(&lists)
-                    .map(|(t, p)| match p {
-                        Some(p) => cached_df(inv, &dm.key, t, p),
-                        None => 0,
-                    })
-                    .collect();
-                pclauses.push(Prepared::Match { dm, lists, dfs, f });
-            }
             Prepared::MultiMatch {
-                clauses: pclauses,
+                clauses: clauses.iter().map(|dm| Prepared::Match(prepare_match(inv, dm))).collect(),
                 most_fields: *most_fields,
                 tie_breaker: *tie_breaker,
                 boost: *boost,
@@ -1763,6 +1840,10 @@ fn prepare<'a>(ctx: &QueryCtx, inv: &'a InvertedIndex, d: &'a Direct, preps: &mu
             preps.push(prep);
             Prepared::Range { field: &dr.field, prep: preps.len() - 1 }
         }
+        Direct::GeoDistance(query) => Prepared::GeoDistance {
+            query,
+            points: &inv.fields[&field_key(Kind::GeoDistance, &query.field)].geo_fwd,
+        },
         Direct::Term { key, term, boost } => Prepared::Term { list: inv.fields[key].postings.get(term), boost: *boost },
         Direct::Exists { key, boost } => Prepared::Exists {
             field: parse_key(key).1, column: &inv.fields[key], boost: *boost,
@@ -1827,15 +1908,9 @@ fn tf_of(list: Option<&Vec<(u32, u32)>>, doc: u32) -> u32 {
 /// The evaluator's result for document `doc` (None: undecidable here).
 fn direct_result(idx: &Index, inv: &InvertedIndex, ctx: &QueryCtx, preps: &[&crate::search::eval::RangePrep], p: &Prepared, doc: u32) -> Option<(bool, f64)> {
     Some(match p {
-        Prepared::Match { dm, lists, dfs, f } => {
-            let st = MatchStats {
-                total_docs: f.docs_with,
-                total_len: f.sum_len as usize,
-                dfs: dfs.clone(),
-                dl: f.len_of(doc) as usize,
-                tfs: lists.iter().map(|l| tf_of(*l, doc) as usize).collect(),
-            };
-            crate::search::eval::score_match(&dm.def, "text", &dm.qtokens, dm.required, dm.boost, &st)
+        Prepared::Match(prepared) => {
+            let frequencies = prepared.lists.iter().map(|list| tf_of(*list, doc) as usize);
+            prepared.scorer.score(prepared.field.len_of(doc) as usize, frequencies, |i| prepared.idfs[i])
         }
         Prepared::MultiMatch { clauses, most_fields, tie_breaker, boost } => {
             let mut matched = false;
@@ -1866,6 +1941,17 @@ fn direct_result(idx: &Index, inv: &InvertedIndex, ctx: &QueryCtx, preps: &[&cra
                 Some(Value::Array(a)) if !a.is_empty() => ctx.range_on_values(preps[*prep], a, 1.0).ok()?,
                 Some(Value::Array(_)) | None => (false, 0.0),
                 Some(v) => ctx.range_on_values(preps[*prep], std::slice::from_ref(v), 1.0).ok()?,
+            }
+        }
+        Prepared::GeoDistance { query, points } => {
+            if let Some(Some((lat, lon))) = points.get(doc as usize) {
+                query.evaluate_point(*lat, *lon)
+            } else {
+                let id = inv.ids.get(doc as usize)?.as_deref()?;
+                let values = idx.doc_values.get(id).map_or(&[][..], |dv| {
+                    QueryCtx::lookup_slice(dv, &query.field, &query.field)
+                });
+                query.evaluate(values)
             }
         }
         Prepared::Term { list, boost } => {
@@ -2072,6 +2158,8 @@ pub fn candidates(idx: &Index, query: &Map<String, Value>, extra_values: bool) -
                         bits[doc as usize] = true;
                     }
                 }
+            } else if let Plan::GeoBox(lat, lon, bounds) = &p {
+                visit_geo_box_docs(inv, lat, lon, *bounds, |doc| bits[doc as usize] = true);
             } else {
                 for doc in run(inv, &p) {
                     bits[doc as usize] = true;

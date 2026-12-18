@@ -168,7 +168,7 @@ pub struct FieldIndex {
     /// Metric columns: the aggregation value per doc number (None: none,
     /// several, or not computed; the aggregation reads the document).
     pub fwd: std::sync::Arc<Vec<Option<f64>>>,
-    /// First geo point per doc number, when a score plan uses it.
+    /// Geo coordinates per doc number, for scoring or single-point filtering.
     pub geo_fwd: Vec<Option<(f64, f64)>>,
 }
 
@@ -262,22 +262,33 @@ impl FieldIndex {
 
     /// Adds the numeric values of document `doc`.
     pub fn add_numbers(&mut self, doc: u32, values: &[Value]) {
+        let mut invalid = false;
+        let numbers = values.iter().filter_map(|value| {
+            let number = match value {
+                Value::Number(number) => number.as_f64(),
+                Value::Null => return None,
+                _ => None,
+            };
+            invalid |= number.is_none();
+            number
+        });
+        self.add_numeric_values(doc, numbers);
+        self.non_numeric |= invalid;
+    }
+
+    /// Adds numbers that the caller has already decoded.
+    pub fn add_numeric_values(&mut self, doc: u32, numbers: impl Iterator<Item = f64>) {
         let d = doc as usize;
         if self.lens.len() <= d {
             self.lens.resize(d + 1, 0);
         }
         let mut n = 0u32;
-        for v in values {
-            match v {
-                Value::Number(x) => match x.as_f64() {
-                    Some(f) if f.is_finite() => {
-                        self.nums.push((f, doc));
-                        n += 1;
-                    }
-                    _ => self.non_numeric = true,
-                },
-                Value::Null => {}
-                _ => self.non_numeric = true,
+        for number in numbers {
+            if number.is_finite() {
+                self.nums.push((number, doc));
+                n += 1;
+            } else {
+                self.non_numeric = true;
             }
         }
         if n > 0 {

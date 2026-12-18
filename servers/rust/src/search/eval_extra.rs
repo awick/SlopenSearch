@@ -735,99 +735,10 @@ impl<'a> QueryCtx<'a> {
     // -----------------------------------------------------------------------
 
     pub fn eval_geo_distance(&self, body: &Value) -> Result<(bool, f64), ApiError> {
-        let bm = match body.as_object() {
-            Some(m) => m,
-            None => return Err(err_parsing("[geo_distance] query malformed")),
-        };
-        let distance = match bm.get("distance").and_then(parse_distance_meters) {
-            Some(d) => d,
-            None => return Err(err_parsing("[geo_distance] requires 'distance'")),
-        };
-        let ignore_unmapped = bm
-            .get("ignore_unmapped")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let mut field = String::new();
-        let mut point = Value::Null;
-        for (k, v) in bm {
-            if k == "distance"
-                || k == "distance_type"
-                || k == "boost"
-                || k == "_name"
-                || k == "validation_method"
-                || k == "ignore_unmapped"
-            {
-                continue;
-            }
-            field = k.clone();
-            point = v.clone();
-            break;
-        }
-        if field.is_empty() {
-            return Err(err_parsing("[geo_distance] requires a field"));
-        }
-        let def = crate::mapping::mapping_field_def(self.idx, &field).cloned();
-        let ftype = def
-            .as_ref()
-            .and_then(|d| d.get("type"))
-            .and_then(|t| t.as_str())
-            .unwrap_or("");
-        if def.is_none() {
-            if ignore_unmapped {
-                return Ok((false, 0.0));
-            }
-            return Err(shard_error(
-                400,
-                "query_shard_exception",
-                &format!("failed to find geo field [{}]", field),
-            ));
-        }
-        if ftype != "geo_point" && ftype != "geo_shape" {
-            return Err(shard_error(
-                400,
-                "query_shard_exception",
-                &format!(
-                    "for field [{}] is not supported for [geo_distance] queries. Must be one of [geo_point] or [geo_shape]",
-                    field
-                ),
-            ));
-        }
-        let (plat, plon) = match geo_point_of(&point) {
-            Some(p) => p,
-            None => return Err(err_parsing("failed to parse geo_distance point")),
-        };
-        if !valid_latlon(plat, plon) {
-            let ignore_malformed = bm
-                .get("validation_method")
-                .and_then(|v| v.as_str())
-                .map(|v| v.eq_ignore_ascii_case("IGNORE_MALFORMED"))
-                .unwrap_or(false);
-            let reason = if ignore_malformed {
-                format!(
-                    "invalid latitude {:.1}; must be between -90.0 and 90.0",
-                    plat
-                )
-            } else {
-                format!(
-                    "couldn't validate latitude/ longitude values: [geo_distance] center point latitude is invalid: {:.1}",
-                    plat
-                )
-            };
-            return Err(shard_error(400, "query_shard_exception", &reason));
-        }
-        let boost = bm.get("boost").and_then(to_f64).unwrap_or(1.0);
-        let (vals, present) = self.values(&field);
-        if !present {
+        let Some(query) = GeoDistanceQuery::parse(self.idx, body)? else {
             return Ok((false, 0.0));
-        }
-        for v in &vals {
-            if let Some((lat, lon)) = geo_point_of(v) {
-                if haversine_meters(plat, plon, lat, lon) <= distance {
-                    return Ok((true, boost));
-                }
-            }
-        }
-        Ok((false, 0.0))
+        };
+        Ok(query.evaluate(self.borrowed_values(&query.field)))
     }
 
     pub fn eval_geo_bounding_box(&self, body: &Value) -> Result<(bool, f64), ApiError> {
@@ -3191,13 +3102,81 @@ pub(crate) fn geo_box_bounds(spec: &Map<String, Value>) -> Option<(f64, f64, f64
     Some((top?, left?, bottom?, right?))
 }
 
+pub(super) struct GeoDistanceQuery {
+    pub(super) field: String,
+    lat: f64,
+    lon: f64,
+    cos_lat: f64,
+    distance: f64,
+    boost: f64,
+}
+
+impl GeoDistanceQuery {
+    pub(super) fn parse(idx: &Index, body: &Value) -> Result<Option<Self>, ApiError> {
+        let bm = body.as_object().ok_or_else(|| err_parsing("[geo_distance] query malformed"))?;
+        let distance = bm.get("distance").and_then(parse_distance_meters)
+            .ok_or_else(|| err_parsing("[geo_distance] requires 'distance'"))?;
+        let (field, point) = bm.iter().find(|(key, _)| !matches!(key.as_str(),
+            "distance" | "distance_type" | "boost" | "_name" | "validation_method" | "ignore_unmapped"
+        )).filter(|(field, _)| !field.is_empty())
+            .ok_or_else(|| err_parsing("[geo_distance] requires a field"))?;
+        let Some(def) = mapping_field_def(idx, field) else {
+            if bm.get("ignore_unmapped").and_then(Value::as_bool) == Some(true) {
+                return Ok(None);
+            }
+            return Err(shard_error(400, "query_shard_exception", &format!("failed to find geo field [{}]", field)));
+        };
+        if !matches!(def.get("type").and_then(Value::as_str), Some("geo_point" | "geo_shape")) {
+            return Err(shard_error(400, "query_shard_exception", &format!(
+                "for field [{}] is not supported for [geo_distance] queries. Must be one of [geo_point] or [geo_shape]", field
+            )));
+        }
+        let (lat, lon) = geo_point_of(point).ok_or_else(|| err_parsing("failed to parse geo_distance point"))?;
+        if !valid_latlon(lat, lon) {
+            let ignore_malformed = bm.get("validation_method").and_then(Value::as_str)
+                .is_some_and(|v| v.eq_ignore_ascii_case("IGNORE_MALFORMED"));
+            let reason = if ignore_malformed {
+                format!("invalid latitude {:.1}; must be between -90.0 and 90.0", lat)
+            } else {
+                format!("couldn't validate latitude/ longitude values: [geo_distance] center point latitude is invalid: {:.1}", lat)
+            };
+            return Err(shard_error(400, "query_shard_exception", &reason));
+        }
+        let cos_lat = (lat * (std::f64::consts::PI / 180.0)).cos();
+        let boost = bm.get("boost").and_then(to_f64).unwrap_or(1.0);
+        Ok(Some(Self { field: field.clone(), lat, lon, cos_lat, distance, boost }))
+    }
+
+    pub(super) fn evaluate(&self, values: &[Value]) -> (bool, f64) {
+        for (lat, lon) in values.iter().filter_map(geo_point_of) {
+            let result = self.evaluate_point(lat, lon);
+            if result.0 {
+                return result;
+            }
+        }
+        (false, 0.0)
+    }
+
+    pub(super) fn evaluate_point(&self, lat: f64, lon: f64) -> (bool, f64) {
+        if haversine_from(self.lat, self.lon, self.cos_lat, lat, lon) <= self.distance {
+            (true, self.boost)
+        } else {
+            (false, 0.0)
+        }
+    }
+}
+
 fn haversine_meters(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    haversine_from(lat1, lon1, (lat1 * (std::f64::consts::PI / 180.0)).cos(), lat2, lon2)
+}
+
+fn haversine_from(lat1: f64, lon1: f64, cos_lat1: f64, lat2: f64, lon2: f64) -> f64 {
     let r = 6371008.8;
     let rad = std::f64::consts::PI / 180.0;
     let d_lat = (lat2 - lat1) * rad;
     let d_lon = (lon2 - lon1) * rad;
     let a = (d_lat / 2.0).sin() * (d_lat / 2.0).sin()
-        + (lat1 * rad).cos() * (lat2 * rad).cos() * (d_lon / 2.0).sin() * (d_lon / 2.0).sin();
+        + cos_lat1 * (lat2 * rad).cos() * (d_lon / 2.0).sin() * (d_lon / 2.0).sin();
     2.0 * r * a.sqrt().asin()
 }
 

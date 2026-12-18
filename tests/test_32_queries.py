@@ -1897,16 +1897,20 @@ def test_geo_prefilter_dateline_pole_and_multivalued_points(client):
         ("west", {"loc": [-179.7, 0.0]}),
         ("east", {"loc": [179.7, 0.0]}),
         ("different_points", {"loc": [[0.0, 0.0], [179.7, 20.0]]}),
+        ("second_matches", {"loc": [[30.0, 35.0], [-179.6, 0.0]]}),
         ("across_pole", {"loc": [180.0, 89.5]}),
     ]
     name = _create(client, GEO_MAPPING, docs)
     try:
         box = {"top": 1, "left": 179, "bottom": -1, "right": -179}
-        assert _q(client, name, {"geo_bounding_box": {"loc": box}}) == {"west", "east"}
+        assert _q(client, name, {"geo_bounding_box": {"loc": box}}) == {"west", "east", "second_matches"}
         radius = {"distance": "100km", "loc": [180.0, 0.0]}
-        assert _q(client, name, {"geo_distance": radius}) == {"west", "east"}
+        assert _q(client, name, {"geo_distance": radius}) == {"west", "east", "second_matches"}
         radius = {"distance": "150km", "loc": [0.0, 89.5]}
         assert _q(client, name, {"geo_distance": radius}) == {"across_pole"}
+        _bulk(client, name, [("west", {"loc": [0.0, 40.0]}), ("different_points", {"loc": [179.8, 0.1]})])
+        radius = {"distance": "100km", "loc": [180.0, 0.0]}
+        assert _q(client, name, {"geo_distance": radius}) == {"east", "second_matches", "different_points"}
     finally:
         _drop(client, name)
 

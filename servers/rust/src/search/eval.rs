@@ -127,6 +127,11 @@ impl<'a> QueryCtx<'a> {
         Some(resolved)
     }
 
+    pub(super) fn borrowed_values(&self, field: &str) -> &[Value] {
+        let Some(resolved) = self.values_key(field) else { return &[] };
+        self.raw_values().map_or(&[], |dv| Self::lookup_slice(dv, &resolved, field))
+    }
+
     pub fn lookup(dv: &Map<String, Value>, resolved: &str, field: &str) -> (Vec<Value>, bool) {
         let values = Self::lookup_slice(dv, resolved, field);
         (values.to_vec(), !values.is_empty())
@@ -4422,38 +4427,59 @@ pub(crate) fn score_match(
     boost: f64,
     st: &crate::search::index::MatchStats,
 ) -> (bool, f64) {
-    let avgdl = if st.total_docs > 0 {
-        st.total_len as f64 / st.total_docs as f64
-    } else {
-        1.0
-    };
-    let dl = st.dl as f64;
-    let docs_only = def.get("index_options").and_then(|v| v.as_str()) == Some("docs");
-    let norms_off = def.get("norms").and_then(|v| v.as_bool()) == Some(false);
-    let mut matched = 0usize;
-    let mut score = 0.0;
-    for qi in 0..qtokens.len() {
-        let mut tf = st.tfs[qi] as f64;
-        if docs_only && tf > 0.0 {
-            tf = 1.0;
-        }
-        if tf > 0.0 {
-            matched += 1;
-            let n = st.total_docs as f64;
-            let df = st.dfs[qi] as f64;
-            let idf = (1.0 + (n - df + 0.5) / (df + 0.5)).ln();
-            let norm = if norms_off { 1.0 } else { 1.0 - 0.75 + 0.75 * dl / avgdl };
-            let tf_part = tf / (tf + 1.2 * norm);
-            score += idf * tf_part;
+    MatchScorer::new(def, ftype, required, boost, st.total_docs, st.total_len)
+        .score(st.dl, st.tfs[..qtokens.len()].iter().copied(), |i| match_idf(st.total_docs, st.dfs[i]))
+}
+
+pub(crate) fn match_idf(total_docs: usize, doc_freq: usize) -> f64 {
+    let n = total_docs as f64;
+    let df = doc_freq as f64;
+    (1.0 + (n - df + 0.5) / (df + 0.5)).ln()
+}
+
+pub(crate) struct MatchScorer {
+    avgdl: f64,
+    docs_only: bool,
+    norms_off: bool,
+    constant_score: bool,
+    required: usize,
+    boost: f64,
+}
+
+impl MatchScorer {
+    pub(crate) fn new(def: &Map<String, Value>, ftype: &str, required: usize, boost: f64,
+        total_docs: usize, total_len: usize) -> Self {
+        Self {
+            avgdl: if total_docs > 0 { total_len as f64 / total_docs as f64 } else { 1.0 },
+            docs_only: def.get("index_options").and_then(Value::as_str) == Some("docs"),
+            norms_off: def.get("norms").and_then(Value::as_bool) == Some(false),
+            constant_score: ftype == "match_only_text",
+            required,
+            boost,
         }
     }
-    if matched >= required {
-        if ftype == "match_only_text" {
-            return (true, boost);
+
+    pub(crate) fn score(&self, dl: usize, frequencies: impl Iterator<Item = usize>,
+        idf: impl Fn(usize) -> f64) -> (bool, f64) {
+        let norm = if self.norms_off { 1.0 } else { 1.0 - 0.75 + 0.75 * dl as f64 / self.avgdl };
+        let mut matched = 0usize;
+        let mut score = 0.0;
+        for (i, freq) in frequencies.enumerate() {
+            if freq > 0 {
+                matched += 1;
+                let tf = if self.docs_only { 1.0 } else { freq as f64 };
+                let tf_part = tf / (tf + 1.2 * norm);
+                score += idf(i) * tf_part;
+            }
         }
-        return (true, boost * score.max(1e-9));
+        if matched >= self.required {
+            if self.constant_score {
+                return (true, self.boost);
+            }
+            return (true, self.boost * score.max(1e-9));
+        }
+        (false, 0.0)
     }
-    (false, 0.0)
 }
 
 /// See [`QueryCtx::range_prep`].
