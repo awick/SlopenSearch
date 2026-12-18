@@ -1495,6 +1495,17 @@ def test_auto_date_histogram_bucket_count_never_exceeds_target(client, dates):
         assert sum(b["doc_count"] for b in res["buckets"]) == 13
 
 
+def test_auto_date_histogram_7d_epoch_alignment(client, index_factory):
+    idx = index_factory("adh7d", mappings={"properties": {"ts": {"type": "date"}}})
+    for i, ts in enumerate(("2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z", "2026-01-03T00:00:00Z", "2026-01-04T00:00:00Z"), 1):
+        assert client.put(f"/{idx}/_doc/{i}", json={"ts": ts}).status_code in (200, 201)
+    assert client.post(f"/{idx}/_refresh").status_code == 200
+    res = _agg(client, idx, {"auto_date_histogram": {"field": "ts", "buckets": 2}})
+    assert res["interval"] == "7d"
+    # 7d is a fixed interval aligned to Unix epoch (Thursday 1970-01-01), not Monday calendar weeks
+    assert _ksc(res["buckets"]) == [("2026-01-01T00:00:00.000Z", 4)]
+
+
 def test_variable_width_histogram_integers(client, main):
     res = _agg(client, main, {"variable_width_histogram": {"field": "n", "buckets": 3}})
     assert res == {"buckets": [
