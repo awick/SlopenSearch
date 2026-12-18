@@ -913,6 +913,23 @@ def test_mget_source_boolean_with_url_filters(client, idx, params, expected_sour
     assert explicit["_source"] == DOC
 
 
+@pytest.mark.parametrize(
+    "params,doc_spec,conflict",
+    [
+        ({"_source_includes": "a,t", "_source_excludes": "t,a"}, {}, "t"),
+        ({"_source": "false", "_source_includes": "a", "_source_excludes": "a"}, {}, "a"),
+        ({}, {"_source": {"includes": ["a", "t"], "excludes": ["t"]}}, "t"),
+    ],
+)
+def test_mget_rejects_conflicting_source_filters(client, idx, params, doc_spec, conflict):
+    response = client.post(
+        f"/{idx}/_mget", params=params, json={"docs": [{"_id": "missing", **doc_spec}]}
+    )
+    assert response.status_code == 400, response.text
+    assert _err_type(response) == "illegal_argument_exception"
+    assert response.json()["error"]["reason"] == f"The same entry [{conflict}] cannot be both included and excluded in _source."
+
+
 def test_mget_per_doc_source_overrides_url_param(client, idx):
     _put(client, idx, "1", DOC)
     r = client.post(f"/{idx}/_mget", json={"docs": [{"_id": "1", "_source": ["t"]}]}, params={"_source_includes": "a"})

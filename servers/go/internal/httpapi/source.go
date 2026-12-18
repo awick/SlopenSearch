@@ -42,7 +42,12 @@ func sourceFilterFromQuery(q url.Values) (includes, excludes []string, omit bool
 	if source == "false" {
 		return nil, nil, true, true
 	}
-	if source != "" && source != "true" {
+	includes, excludes = sourcePatternsFromQuery(q)
+	return includes, excludes, false, source == "true" || len(includes) > 0 || len(excludes) > 0
+}
+
+func sourcePatternsFromQuery(q url.Values) (includes, excludes []string) {
+	if source := q.Get("_source"); source != "" && source != "true" && source != "false" {
 		includes = search.SplitSourceList(source)
 	}
 	if v := q.Get("_source_includes"); v != "" {
@@ -51,5 +56,5 @@ func sourceFilterFromQuery(q url.Values) (includes, excludes []string, omit bool
 	if v := q.Get("_source_excludes"); v != "" {
 		excludes = search.SplitSourceList(v)
 	}
-	return includes, excludes, false, source == "true" || len(includes) > 0 || len(excludes) > 0
+	return includes, excludes
 }

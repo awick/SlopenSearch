@@ -231,7 +231,7 @@ pub(crate) fn format_stored(idx: &Index, field: &str, v: &Value) -> Value {
     v.clone()
 }
 
-pub(crate) fn filter_source(doc: &Value, spec: &Value) -> Value {
+pub(crate) fn source_filter_patterns(spec: &Value) -> (Vec<String>, Vec<String>) {
     let mut includes: Vec<String> = Vec::new();
     let mut excludes: Vec<String> = Vec::new();
     match spec {
@@ -275,6 +275,11 @@ pub(crate) fn filter_source(doc: &Value, spec: &Value) -> Value {
         }
         _ => {}
     }
+    (includes, excludes)
+}
+
+pub(crate) fn filter_source(doc: &Value, spec: &Value) -> Value {
+    let (mut includes, excludes) = source_filter_patterns(spec);
     // With every field selected, these values are copied as whole top-level
     // keys by merge_path. Copy the object once instead of rebuilding each key.
     if excludes.is_empty() && (includes.is_empty() || includes.iter().any(|p| p == "*"))

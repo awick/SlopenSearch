@@ -871,17 +871,17 @@ fn source_enabled(idx: &Index) -> bool {
 }
 
 fn get_source_spec(req: &Req) -> Option<Value> {
-    let source = req.param("_source");
-    if source == Some("false") {
-        return None;
-    }
+    (req.param("_source") != Some("false")).then(|| source_spec_from_query(req))
+}
+
+fn source_spec_from_query(req: &Req) -> Value {
     let mut includes: Vec<String> = Vec::new();
     let mut excludes: Vec<String> = Vec::new();
     let has_inc = req.param("_source_includes").is_some();
     if let Some(v) = req.param("_source_includes") {
         includes = v.split(',').filter(|x| !x.is_empty()).map(|x| x.to_string()).collect();
-    } else if let Some(v) = source {
-        if v != "true" && !v.is_empty() {
+    } else if let Some(v) = req.param("_source") {
+        if !matches!(v, "true" | "false" | "") {
             includes = v.split(',').filter(|x| !x.is_empty()).map(|x| x.to_string()).collect();
         }
     }
@@ -889,12 +889,12 @@ fn get_source_spec(req: &Req) -> Option<Value> {
         excludes = v.split(',').filter(|x| !x.is_empty()).map(|x| x.to_string()).collect();
     }
     if !has_inc && includes.is_empty() && excludes.is_empty() {
-        return Some(json!({"includes": ["*"]}));
+        return json!({"includes": ["*"]});
     }
     let mut m = Map::new();
     m.insert("includes".to_string(), json!(includes));
     m.insert("excludes".to_string(), json!(excludes));
-    Some(Value::Object(m))
+    Value::Object(m)
 }
 
 fn stored_fields_json(idx: &Index, doc: &Value, spec: &str) -> Map<String, Value> {
@@ -1857,7 +1857,27 @@ fn mget_id(value: &Value) -> Option<&str> {
     }
 }
 
+fn mget_source_filter_error(spec: &Value) -> Option<ApiError> {
+    let (includes, excludes) = crate::search::source::source_filter_patterns(spec);
+    if includes.is_empty() || excludes.is_empty() {
+        return None;
+    }
+    let included: std::collections::HashSet<_> = includes.iter().collect();
+    let field = excludes.iter().find(|field| included.contains(field))?;
+    Some(ApiError::new(
+        "illegal_argument_exception",
+        &format!("The same entry [{}] cannot be both included and excluded in _source.", field),
+        400,
+    ))
+}
+
 fn mget_at(store: &mut Store, req: &Req, name: &str) -> Response {
+    let url_source_spec = source_spec_from_query(req);
+    if req.param("_source_excludes").is_some() {
+        if let Some(error) = mget_source_filter_error(&url_source_spec) {
+            return err_response(error);
+        }
+    }
     let body = match req.json_body() {
         Ok(b) => b,
         Err(e) => return err_response(e),
@@ -1930,6 +1950,11 @@ fn mget_at(store: &mut Store, req: &Req, name: &str) -> Response {
                 400,
             ));
         }
+        if let Some(spec) = d.get("_source").filter(|spec| spec.is_object()) {
+            if let Some(error) = mget_source_filter_error(spec) {
+                return err_response(error);
+            }
+        }
         if d.get("_index").is_none() {
             if let Some(pi) = path_idx {
                 d.as_object_mut().unwrap().insert("_index".to_string(), json!(pi));
@@ -1942,7 +1967,7 @@ fn mget_at(store: &mut Store, req: &Req, name: &str) -> Response {
             }
         }
     }
-    let url_source = get_source_spec(req);
+    let url_source = (req.param("_source") != Some("false")).then_some(url_source_spec);
     let url_source_explicit = ["_source", "_source_includes", "_source_excludes"]
         .into_iter()
         .any(|key| req.param(key).is_some());
