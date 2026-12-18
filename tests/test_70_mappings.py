@@ -135,3 +135,104 @@ def test_text_vs_keyword_behaviour(client, index_factory, bulk_index):
     assert _total(_search(client, name, {"query": {"match": {"t": "QUICK"}}})) == 1
     assert _total(_search(client, name, {"query": {"match": {"k": "quick"}}})) == 0
     assert _total(_search(client, name, {"query": {"match": {"k": "Quick Brown Fox"}}})) == 1
+
+
+def _mapping(client, name):
+    return client.get(f"/{name}/_mapping").json()[name]["mappings"]
+
+
+def test_put_mapping_root_enabled_false(client, index_factory):
+    name = index_factory()
+    r = client.put(f"/{name}/_mapping", json={"enabled": False})
+    assert r.status_code == 200, r.text
+    assert r.json() == {"acknowledged": True}
+    assert _mapping(client, name) == {"enabled": False}
+    r = client.post(f"/{name}/_doc", json={"a": 1, "b": {"c": "x"}}, params={"refresh": "true"})
+    assert r.status_code == 201, r.text
+    # nothing is mapped or indexed
+    assert _mapping(client, name) == {"enabled": False}
+    assert _total(_search(client, name, {"query": {"term": {"a": 1}}})) == 0
+
+
+def test_put_mapping_source_enabled_as_string(client, index_factory):
+    name = index_factory()
+    r = client.put(f"/{name}/_mapping", json={"_source": {"enabled": "false"}})
+    assert r.status_code == 200, r.text
+    assert _mapping(client, name) == {"_source": {"enabled": False}}
+
+
+def test_mapping_boolean_parameters_as_strings(client, index_factory):
+    name = index_factory(mappings={"properties": {
+        "body": {"type": "object", "enabled": "false"},
+        "k": {"type": "keyword", "index": "false"},
+        "n": {"type": "long", "coerce": "false", "store": "true"},
+    }})
+    expected = {"properties": {
+        "body": {"type": "object", "enabled": False},
+        "k": {"type": "keyword", "index": False},
+        "n": {"type": "long", "store": True, "coerce": False},
+    }}
+    assert _mapping(client, name) == expected
+    # a disabled object's contents are not mapped, so different value types are fine
+    for v in (60, "auto"):
+        r = client.post(f"/{name}/_doc", json={"body": {"interval": v}}, params={"refresh": "true"})
+        assert r.status_code == 201, r.text
+    assert _mapping(client, name) == expected
+
+
+def test_copy_to_dotted_target(client, index_factory):
+    name = index_factory(mappings={"properties": {
+        "dns": {"properties": {
+            "host": {"type": "keyword", "copy_to": ["dns.hostTokens"]},
+            "hostTokens": {"type": "text"},
+        }},
+        "all": {"type": "keyword", "copy_to": "meta.copied"},
+    }})
+    r = client.post(f"/{name}/_doc", json={"dns": {"host": ["a.example.com"]}, "all": "zz"}, params={"refresh": "true"})
+    assert r.status_code == 201, r.text
+    # an existing dotted target is the nested field; a missing one is created as a dynamic object path
+    assert _mapping(client, name) == {"properties": {
+        "all": {"type": "keyword", "copy_to": ["meta.copied"]},
+        "dns": {"properties": {
+            "host": {"type": "keyword", "copy_to": ["dns.hostTokens"]},
+            "hostTokens": {"type": "text"},
+        }},
+        "meta": {"properties": {
+            "copied": {"type": "text", "fields": {"keyword": {"type": "keyword", "ignore_above": 256}}},
+        }},
+    }}
+    assert _total(_search(client, name, {"query": {"match": {"dns.hostTokens": "a.example.com"}}})) == 1
+    assert _total(_search(client, name, {"query": {"match": {"meta.copied": "zz"}}})) == 1
+
+
+def test_dotted_document_keys_expand_into_objects(client, index_factory):
+    name = index_factory(mappings={
+        "dynamic_templates": [{"s": {"match_mapping_type": "string", "mapping": {"type": "keyword"}}}],
+        "properties": {"dns": {"properties": {"ip": {"type": "ip"}}}},
+    })
+    doc = {"dns.ip": ["10.0.0.1"], "a.b.c": "x", "dns.extra": "y"}
+    r = client.post(f"/{name}/_doc", json=doc, params={"refresh": "true"})
+    assert r.status_code == 201, r.text
+    assert _total(_search(client, name, {"query": {"term": {"dns.ip": "10.0.0.0/8"}}})) == 1
+    assert _total(_search(client, name, {"query": {"term": {"a.b.c": "x"}}})) == 1
+    assert _mapping(client, name)["properties"] == {
+        "a": {"properties": {"b": {"properties": {"c": {"type": "keyword"}}}}},
+        "dns": {"properties": {"extra": {"type": "keyword"}, "ip": {"type": "ip"}}},
+    }
+    # _source keeps the keys as sent
+    assert _search(client, name, {})["hits"]["hits"][0]["_source"] == doc
+
+
+def test_dynamic_template_without_type(client, index_factory):
+    name = index_factory(mappings={"dynamic_templates": [
+        {"noidx": {"match": "raw*", "mapping": {"index": False}}},
+        {"stored": {"match": "num*", "mapping": {"store": True}}},
+    ]})
+    r = client.post(f"/{name}/_doc", json={"rawText": "hello", "numA": 5, "rawObj": {"x": 1}}, params={"refresh": "true"})
+    assert r.status_code == 201, r.text
+    # the detected type plus only the template's parameters; objects ignore a typeless template
+    assert _mapping(client, name)["properties"] == {
+        "numA": {"type": "long", "store": True},
+        "rawObj": {"properties": {"x": {"type": "long"}}},
+        "rawText": {"type": "text", "index": False},
+    }

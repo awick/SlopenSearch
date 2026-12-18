@@ -2073,3 +2073,55 @@ fn mapping_conflict(reason: &str) -> ApiError {
     )));
     e
 }
+
+/// Mapping parameters OpenSearch parses as booleans; it accepts the strings
+/// "true" and "false" for them and stores real booleans.
+const BOOL_MAPPING_PARAMS: &[&str] = &[
+    "enabled", "index", "doc_values", "store", "norms", "coerce", "ignore_malformed",
+    "eager_global_ordinals", "index_phrases", "ignore_z_value", "include_in_parent",
+    "include_in_root", "date_detection", "numeric_detection", "positive_score_impact",
+    "split_queries_on_whitespace", "required",
+];
+
+/// Rewrites a mappings tree in place the way OpenSearch parses it: "true"/"false"
+/// strings of boolean parameters become booleans, and a copy_to given as one
+/// string becomes a list. _meta is left alone. Field definitions are objects, so
+/// a field named like a parameter is not touched.
+pub fn normalize_mapping_params(v: &mut Value) {
+    match v {
+        Value::Object(m) => {
+            for (k, val) in m.iter_mut() {
+                if k == "_meta" {
+                    continue;
+                }
+                if let Value::String(s) = val {
+                    if BOOL_MAPPING_PARAMS.contains(&k.as_str()) && (s == "true" || s == "false") {
+                        *val = Value::Bool(s == "true");
+                    } else if k == "copy_to" {
+                        *val = Value::Array(vec![Value::String(std::mem::take(s))]);
+                    }
+                    continue;
+                }
+                normalize_mapping_params(val);
+            }
+        }
+        Value::Array(a) => {
+            for e in a {
+                normalize_mapping_params(e);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// An index's mappings as GET returns them: without an empty top-level
+/// properties object, which OpenSearch leaves out.
+pub fn response_mappings(mappings: &Value) -> Value {
+    let mut out = mappings.clone();
+    if let Value::Object(m) = &mut out {
+        if m.get("properties").and_then(Value::as_object).map(|p| p.is_empty()) == Some(true) {
+            m.remove("properties");
+        }
+    }
+    out
+}

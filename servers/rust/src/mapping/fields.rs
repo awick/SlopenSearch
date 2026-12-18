@@ -32,6 +32,8 @@ pub struct IndexCtx<'doc> {
     dynamic_date_formats: Vec<String>,
     analyzers: HashSet<String>,
     copy_targets: HashSet<String>,
+    // copy_to targets not found while indexing: (full path, dynamic setting, copied value)
+    missing_copy_targets: Vec<(String, String, Value)>,
     knn_index: bool,
 }
 
@@ -78,6 +80,7 @@ impl<'doc> IndexCtx<'doc> {
             dynamic_date_formats: Vec::new(),
             analyzers: HashSet::new(),
             copy_targets: HashSet::new(),
+            missing_copy_targets: Vec::new(),
             knn_index: crate::mapping::knn_index::index_knn(idx),
         };
         for (k, v) in &idx.settings {
@@ -161,6 +164,7 @@ impl<'doc> IndexCtx<'doc> {
             dynamic_date_formats: Vec::new(),
             analyzers: HashSet::new(),
             copy_targets: HashSet::new(),
+            missing_copy_targets: Vec::new(),
             knn_index: false,
         }
     }
@@ -1767,9 +1771,12 @@ impl IndexCtx<'_> {
             } else {
                 format!("{}.{}", path, k)
             };
-            let declared = props.get(k).map(|d| d.is_object()).unwrap_or(false);
+            // {"dns.ip": x} is the field dns -> ip, like OpenSearch
+            let declared = props.get(k).map(|d| d.is_object()).unwrap_or(false)
+                || (k.contains('.') && dotted_prop(props, k).is_some());
             if !declared {
-                let (template, matched) = self.dynamic_def_for(&child_path, k, v)?;
+                let leaf = k.rsplit('.').next().unwrap_or(k);
+                let (template, matched) = self.dynamic_def_for(&child_path, leaf, v)?;
                 let allow = match self.dyn_setting.as_str() {
                     "false" => false,
                     "strict" => false,
@@ -1839,24 +1846,15 @@ impl IndexCtx<'_> {
                     .to_vec()
             };
             if let Cow::Owned(def) = def {
-                if let Some(slot) = props.get_mut(k).and_then(Value::as_object_mut) {
+                if let Some(slot) = dotted_prop_mut(props, k) {
                     *slot = def;
                 }
             }
             for t in copy_targets {
-                if !props.contains_key(&t) {
-                    if self.dyn_setting == "strict" || self.dyn_setting == "strict_allow_templates" {
-                        return Err(ApiError::new(
-                            "strict_dynamic_mapping_exception",
-                            &format!(
-                                "mapping set to strict, dynamic introduction of [{}] within [_doc] is not allowed",
-                                t
-                            ),
-                            400,
-                        ));
-                    }
-                    props.insert(t.clone(), json!({"type": "text"}));
-                }
+                // copy_to targets are full paths from the root; missing ones are
+                // created once the whole document is indexed
+                self.missing_copy_targets
+                    .push((t.clone(), self.dyn_setting.clone(), v.clone()));
                 if !fresh.is_empty() {
                     self.copy_to(&t, &fresh);
                 }
@@ -1931,9 +1929,16 @@ impl IndexCtx<'_> {
                     substitute_placeholders(v, name, &placeholder_type);
                 }
                 if !m.contains_key("type") {
+                    if dyn_type == "object" {
+                        // an object takes only object parameters from a typeless template
+                        m.retain(|k, _| k == "enabled" || k == "dynamic");
+                    }
                     if let Some(base) = inferred.as_object() {
+                        // only the detected type, not the default mapping's multi-fields
                         for (k, v) in base {
-                            m.entry(k.clone()).or_insert_with(|| v.clone());
+                            if k != "fields" {
+                                m.entry(k.clone()).or_insert_with(|| v.clone());
+                            }
                         }
                     }
                 }
@@ -3222,6 +3227,29 @@ impl IndexCtx<'_> {
         let doc = self.doc;
         let props = obj.get_mut("properties").unwrap().as_object_mut().unwrap();
         self.index_object_map("", props, doc)?;
+        for (t, dyn_setting, raw) in std::mem::take(&mut self.missing_copy_targets) {
+            if dotted_prop(props, &t).is_some() {
+                continue;
+            }
+            if dyn_setting == "strict" || dyn_setting == "strict_allow_templates" {
+                return Err(ApiError::new(
+                    "strict_dynamic_mapping_exception",
+                    &format!(
+                        "mapping set to strict, dynamic introduction of [{}] within [_doc] is not allowed",
+                        t
+                    ),
+                    400,
+                ));
+            }
+            // mapped like a dynamic field holding the copied value
+            let parts: Vec<&str> = t.split('.').collect();
+            let def = self
+                .dynamic_def_for(&t, parts[parts.len() - 1], &raw)?
+                .0
+                .unwrap_or_else(|| json!({"type": "text"}).as_object().unwrap().clone());
+            insert_dynamic_prop(props, &parts, Value::Object(def))
+                .map_err(|reason| ApiError::new("illegal_argument_exception", &reason, 400))?;
+        }
         let targets: Vec<String> = self.copy_targets.iter().cloned().collect();
         for t in targets {
             let def = crate::mapping::mapping_field_def(idx, &t).cloned().unwrap_or_default();
@@ -3538,7 +3566,7 @@ fn insert_dynamic_prop(
     }
     let entry = props
         .entry(parts[0].to_string())
-        .or_insert_with(|| json!({"type": "object", "properties": {}}));
+        .or_insert_with(|| json!({"properties": {}}));
     if !entry.is_object() || entry.get("properties").is_none() {
         return Err(format!(
             "can't merge a non object mapping [{}] with an object mapping",
@@ -3551,6 +3579,23 @@ fn insert_dynamic_prop(
     }
     let sub = obj.get_mut("properties").unwrap().as_object_mut().unwrap();
     insert_dynamic_prop(sub, &parts[1..], def)
+}
+
+fn dotted_prop_mut<'a>(
+    props: &'a mut Map<String, Value>,
+    key: &str,
+) -> Option<&'a mut Map<String, Value>> {
+    match key.split_once('.') {
+        None => props.get_mut(key).and_then(Value::as_object_mut),
+        Some((first, rest)) => {
+            let sub = props
+                .get_mut(first)?
+                .as_object_mut()?
+                .get_mut("properties")?
+                .as_object_mut()?;
+            dotted_prop_mut(sub, rest)
+        }
+    }
 }
 
 fn dotted_prop<'a>(props: &'a Map<String, Value>, key: &str) -> Option<&'a Map<String, Value>> {
