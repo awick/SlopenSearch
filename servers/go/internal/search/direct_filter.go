@@ -488,6 +488,18 @@ func (df *DirectFilter) ForEachMatch(
 	n := len(order)
 	if len(df.Ranges) == 1 {
 		rp := df.Ranges[0]
+		if !rp.Floating && rp.HasLower && rp.HasUpper && rp.LowerIncl && rp.UpperIncl && rp.LowerInt == rp.UpperInt {
+			visit := fn
+			if !allLive {
+				visit = func(ord int32) {
+					if isLive(ord) {
+						fn(ord)
+					}
+				}
+			}
+			rp.Col.ForEachRawEqual(uint64(rp.LowerInt), visit)
+			return
+		}
 		if allLive {
 			for ord := 0; ord < n; ord++ {
 				if ok, _ := rp.Matches(ord); ok {

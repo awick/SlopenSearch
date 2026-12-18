@@ -498,61 +498,26 @@ func IsAfter(h MultiHit, specs []SortSpec, after []any) bool {
 		if i >= len(after) {
 			break
 		}
-		var cmp int
-		if sp.numeric != nil && h.DocOrdinal > 0 {
-			if bits, present, handled := sp.numeric.column.RawBits(h.DocOrdinal - 1); handled {
-				if !present {
-					cmp = compareSearchAfterValue(h, sp, nil, after[i])
-				} else if sp.numeric.date && sp.numeric.hasDateAfter {
-					av := int64(bits)
-					switch {
-					case av < sp.numeric.dateAfter:
-						cmp = -1
-					case av > sp.numeric.dateAfter:
-						cmp = 1
-					}
-				} else if !sp.numeric.date && sp.numeric.hasNumAfter {
-					if sp.numeric.floating {
-						av := math.Float64frombits(bits)
-						switch {
-						case av < sp.numeric.numAfterFlt:
-							cmp = -1
-						case av > sp.numeric.numAfterFlt:
-							cmp = 1
-						}
-					} else {
-						av := int64(bits)
-						switch {
-						case av < sp.numeric.numAfterInt:
-							cmp = -1
-						case av > sp.numeric.numAfterInt:
-							cmp = 1
-						}
-					}
-				} else {
-					av, _, _ := searchSortSpecValue(h, sp)
-					cmp = compareSearchAfterValue(h, sp, av, after[i])
-				}
-				if cmp == 0 {
-					continue
-				}
-				if sp.Desc {
-					return cmp < 0
-				}
-				return cmp > 0
-			}
+		if cmp := compareHitToSearchAfter(h, sp, after[i]); cmp != 0 {
+			return sortBefore(cmp, !sp.Desc)
 		}
-		av, _, _ := searchSortSpecValue(h, sp)
-		cmp = compareSearchAfterValue(h, sp, av, after[i])
-		if cmp == 0 {
-			continue
-		}
-		if sp.Desc {
-			return cmp < 0
-		}
-		return cmp > 0
 	}
 	return false
+}
+
+func compareHitToSearchAfter(h MultiHit, sp SortSpec, after any) int {
+	if sp.numeric != nil && h.DocOrdinal > 0 {
+		if bits, present, handled := sp.numeric.column.RawBits(h.DocOrdinal - 1); handled {
+			if !present {
+				return compareSearchAfterValue(h, sp, nil, after)
+			}
+			if cmp, prepared := sp.numeric.compareAfter(bits); prepared {
+				return cmp
+			}
+		}
+	}
+	value, _, _ := searchSortSpecValue(h, sp)
+	return compareSearchAfterValue(h, sp, value, after)
 }
 
 func compareSearchAfterValue(h MultiHit, sp SortSpec, av, bv any) int {

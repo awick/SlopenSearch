@@ -476,52 +476,11 @@ func DirectKnnTopK(idx *model.Index, query map[string]any) ([]MultiHit, bool, *a
 
 	var khits []model.KnnHit
 	if filter, hasFilter := p["filter"].(map[string]any); hasFilter {
-		var slots []int
-		hasPending := len(idx.Pending) > 0
-		allLive := !hasPending && len(idx.Docs) == len(idx.Order)
-		if ords, _, isExact := ExactKeywordPostings(idx, filter); isExact {
-			slots = make([]int, 0, len(ords))
-			for _, ord := range ords {
-				id := idx.Order[ord]
-				if slot, ok := vi.IDToSlot[id]; ok {
-					slots = append(slots, slot)
-				}
-			}
-		} else if df, isDF := PrepareDirectFilter(idx, filter); isDF {
-			df.ForEachMatch(idx, allLive, hasPending, func(ord int32) {
-				id := idx.Order[ord]
-				if slot, ok := vi.IDToSlot[id]; ok {
-					slots = append(slots, slot)
-				}
-			})
-		} else {
-			var plan QueryPlan
-			evalTop, prepErr := plan.PrepareTopQuery(idx, filter)
-			if prepErr != nil {
-				return nil, false, nil
-			}
-			for pos, id := range CandidateDocs(idx, filter) {
-				slot, ok := vi.IDToSlot[id]
-				if !ok {
-					continue
-				}
-				qc := plan.ForDocOrdinal(idx, id, nil, pos+1)
-				var m bool
-				var err *apierr.Error
-				if evalTop != nil {
-					m, _, err = evalTop(qc)
-				} else {
-					m, _, err = qc.Eval(filter)
-				}
-				if err != nil {
-					return nil, false, nil
-				}
-				if m {
-					slots = append(slots, slot)
-				}
-			}
+		var filterOK bool
+		khits, filterOK = searchFilteredKnn(idx, vi, vec, k, filter)
+		if !filterOK {
+			return nil, false, nil
 		}
-		khits = vi.SearchTopKFiltered(vec, k, slots)
 	} else {
 		khits = vi.SearchTopK(vec, k, efSearch)
 	}
@@ -535,4 +494,62 @@ func DirectKnnTopK(idx *model.Index, query map[string]any) ([]MultiHit, bool, *a
 		}
 	}
 	return out, true, nil
+}
+
+func searchFilteredKnn(idx *model.Index, vi *model.KnnVectorIndex, vec []float64, k int, filter map[string]any) ([]model.KnnHit, bool) {
+	// Vector slots follow index order. They equal ordinals when no documents
+	// were skipped while building the vector index.
+	dense := vi.Len() == len(idx.Order)
+	visitOrdinal := func(ordinal int32, visit func(int)) {
+		if dense {
+			visit(int(ordinal))
+		} else if slot, exists := vi.IDToSlot[idx.Order[ordinal]]; exists {
+			visit(slot)
+		}
+	}
+	if ordinals, _, exact := ExactKeywordPostings(idx, filter); exact {
+		return vi.SearchTopKCandidates(vec, k, func(visit func(int)) {
+			for _, ordinal := range ordinals {
+				visitOrdinal(ordinal, visit)
+			}
+		}), true
+	}
+	if df, direct := PrepareDirectFilter(idx, filter); direct {
+		hasPending := len(idx.Pending) > 0
+		allLive := !hasPending && len(idx.Docs) == len(idx.Order)
+		return vi.SearchTopKCandidates(vec, k, func(visit func(int)) {
+			df.ForEachMatch(idx, allLive, hasPending, func(ordinal int32) {
+				visitOrdinal(ordinal, visit)
+			})
+		}), true
+	}
+
+	var plan QueryPlan
+	evalTop, prepErr := plan.PrepareTopQuery(idx, filter)
+	if prepErr != nil {
+		return nil, false
+	}
+	var filterErr *apierr.Error
+	hits := vi.SearchTopKCandidates(vec, k, func(visit func(int)) {
+		for pos, id := range CandidateDocs(idx, filter) {
+			slot, ok := vi.IDToSlot[id]
+			if !ok {
+				continue
+			}
+			qc := plan.ForDocOrdinal(idx, id, nil, pos+1)
+			var matched bool
+			if evalTop != nil {
+				matched, _, filterErr = evalTop(qc)
+			} else {
+				matched, _, filterErr = qc.Eval(filter)
+			}
+			if filterErr != nil {
+				return
+			}
+			if matched {
+				visit(slot)
+			}
+		}
+	})
+	return hits, filterErr == nil
 }

@@ -88,7 +88,7 @@ func prepareDirectScriptScore(idx *model.Index, bm map[string]any) (*DirectScore
 	if sm, ok := rawScript.(map[string]any); ok && sm["lang"] == "knn" {
 		return nil, false
 	}
-	ops, isExpr, ok := compileAndBindScript(idx, rawScript)
+	ops, isExpr, ok := compileAndBindScript(idx, rawScript, true)
 	if !ok {
 		return nil, false
 	}
@@ -169,7 +169,7 @@ func prepareDirectFunctionScore(idx *model.Index, bm map[string]any) (*DirectSco
 		if !ok || ss["script"] == nil {
 			return nil, false
 		}
-		ops, isExpr, ok := compileAndBindScript(idx, ss["script"])
+		ops, isExpr, ok := compileAndBindScript(idx, ss["script"], false)
 		if !ok {
 			return nil, false
 		}
@@ -294,7 +294,7 @@ func prepareDirectFunctionScore(idx *model.Index, bm map[string]any) (*DirectSco
 	return nil, false
 }
 
-func compileAndBindScript(idx *model.Index, raw any) ([]boundColOp, bool, bool) {
+func compileAndBindScript(idx *model.Index, raw any, topLevelScriptScore bool) ([]boundColOp, bool, bool) {
 	cs, se, ae := PrepareScript(raw, "score")
 	if se != nil || ae != nil || cs == nil {
 		return nil, false, false
@@ -306,7 +306,7 @@ func compileAndBindScript(idx *model.Index, raw any) ([]boundColOp, bool, bool) 
 		rawOps, ok = cs.Ex.CompileColumnar()
 		isExpr = true
 	} else if cs.pl != nil {
-		rawOps, ok = cs.pl.s.CompileColumnar()
+		rawOps, ok = cs.pl.s.CompileColumnar(topLevelScriptScore)
 	}
 	if !ok || len(rawOps) == 0 {
 		return nil, false, false
@@ -565,6 +565,8 @@ func (ds *DirectScore) evalDoc(ord int, stack []float64) (float64, bool) {
 				stack[sp-1] = math.Abs(stack[sp-1])
 			case painless.ColLog:
 				stack[sp-1] = math.Log(stack[sp-1])
+			case painless.ColLog1p:
+				stack[sp-1] = math.Log1p(stack[sp-1])
 			case painless.ColLog10:
 				stack[sp-1] = math.Log10(stack[sp-1])
 			case painless.ColSqrt:

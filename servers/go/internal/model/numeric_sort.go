@@ -69,6 +69,16 @@ func (c *NumericSortColumn) RawBits(ordinal int) (uint64, bool, bool) {
 	return c.values[ordinal], true, true
 }
 
+// ForEachRawEqual visits the ordinals of single values equal to bits, in index
+// order. The caller handles document visibility.
+func (c *NumericSortColumn) ForEachRawEqual(bits uint64, visit func(int32)) {
+	for ordinal, value := range c.values {
+		if value == bits && c.status[ordinal] == sortSingle {
+			visit(int32(ordinal))
+		}
+	}
+}
+
 type numericSortKey struct {
 	field    string
 	floating bool

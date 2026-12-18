@@ -670,6 +670,25 @@ def test_knn_filter_ranks_only_refreshed_vectors(client, l2idx):
     assert _hits(client, l2idx, search) == [("pending", 1.0), ("1", 0.33333334)]
 
 
+@pytest.mark.parametrize("knn_filter", [
+    {"term": {"t": "odd"}}, {"range": {"n": {"lte": 7}}}, {"term": {"n": 0}},
+])
+def test_knn_filter_skips_missing_values(client, mk, knn_filter):
+    props = {"v": {"type": "knn_vector", "dimension": 2},
+             "n": {"type": "integer"}, "t": {"type": "keyword"}}
+    docs = {
+        "missing-before": {"n": 0, "t": "odd"},
+        "1": {"v": VECS["1"], "n": 0, "t": "odd"},
+        "missing-between": {"n": 0, "t": "odd"},
+        "3": {"v": VECS["3"], "n": 0, "t": "odd"},
+        "missing-numeric": {"v": Q, "t": "even"},
+        "2": {"v": VECS["2"], "n": 8, "t": "even"},
+    }
+    idx = mk(props, docs=docs)
+    assert _hits(client, idx, {"query": _knn(k=10, filter=knn_filter)}) == [
+        ("1", 0.33333334), ("3", 0.33333334)]
+
+
 def test_knn_filter_bool_must_not(client, l2idx):
     f = {"bool": {"must_not": {"term": {"n": 2}}}}
     assert _hits(client, l2idx, {"query": _knn(k=2, filter=f)}) == [("1", 0.33333334), ("3", 0.33333334)]

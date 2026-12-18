@@ -48,8 +48,20 @@ type bulkAction struct {
 	nonStdSource []byte
 }
 
+func readBulkBody(r *http.Request) ([]byte, error) {
+	// Use Content-Length as a bounded allocation hint. The body can be longer
+	// after decompression, so still read to EOF.
+	if r.ContentLength <= 0 || r.ContentLength > 1<<20 {
+		return io.ReadAll(r.Body)
+	}
+	var buf bytes.Buffer
+	buf.Grow(int(r.ContentLength) + bytes.MinRead)
+	_, err := buf.ReadFrom(r.Body)
+	return buf.Bytes(), err
+}
+
 func (s *Server) handleBulk(w http.ResponseWriter, r *http.Request, pathIndex string) {
-	raw, err := io.ReadAll(r.Body)
+	raw, err := readBulkBody(r)
 	if err != nil {
 		writeError(w, apierr.BadRequest("failed to read bulk body"))
 		return
@@ -68,6 +80,8 @@ func (s *Server) handleBulk(w http.ResponseWriter, r *http.Request, pathIndex st
 		estActions = 8
 	}
 	actions := make([]bulkAction, 0, estActions)
+	var sourceReader bytes.Reader
+	var sourceDecoder *json.Decoder
 	lineNo := 0
 	rem := raw
 	nextLine := func() ([]byte, bool) {
@@ -194,8 +208,20 @@ func (s *Server) handleBulk(w http.ResponseWriter, r *http.Request, pathIndex st
 					Reason: "Validation Failed: 1: no requests added;"})
 				return
 			}
+			sourceReader.Reset(srcTrimmed)
+			if sourceDecoder == nil {
+				sourceDecoder = json.NewDecoder(&sourceReader)
+				sourceDecoder.UseNumber()
+			}
 			var srcAny any
-			if err := jsonv.Unmarshal(srcTrimmed, &srcAny); err != nil {
+			start := sourceDecoder.InputOffset()
+			err := sourceDecoder.Decode(&srcAny)
+			// Reuse the decode buffer after consuming the entire line. Drop it
+			// after an error, trailing input, or an unusually large source.
+			if err != nil || sourceDecoder.InputOffset()-start != int64(len(srcTrimmed)) || len(srcTrimmed) > 64<<10 {
+				sourceDecoder = nil
+			}
+			if err != nil {
 				a.sourceErr = &apierr.Error{Type: "mapper_parsing_exception", Status: 400,
 					Reason:   "Failed to parse request body",
 					CausedBy: &apierr.Error{Type: "json_parse_exception", Reason: err.Error()}}
@@ -254,8 +280,11 @@ func (s *Server) handleBulk(w http.ResponseWriter, r *http.Request, pathIndex st
 			usedPipeline = true
 		}
 	}
-	itemsBuf := make([]byte, 0, len(actions)*176+16)
-	itemsBuf = append(itemsBuf, '[')
+	const successPrefix = `{"took":1,"errors":false,"items":[`
+	const errorPrefix = `{"took":1,"errors":true,"items":[`
+	// Reserve space for the prefix so the serialized items stay in place once
+	// we know whether any action failed.
+	itemsBuf := make([]byte, len(successPrefix), len(successPrefix)+len(actions)*176+16)
 	access := scopedIndexAccess(r)
 	if fbBuf, fbErr, ok := s.tryFastBulkInto(itemsBuf, actions, rv, requireAliasURL, urlRouting, urlPipeline, access); ok {
 		itemsBuf = fbBuf
@@ -275,12 +304,13 @@ func (s *Server) handleBulk(w http.ResponseWriter, r *http.Request, pathIndex st
 			}
 		}()
 	}
-	itemsBuf = append(itemsBuf, ']')
-	respBuf := make([]byte, 0, len(itemsBuf)+64)
-	respBuf = append(respBuf, `{"took":1,"errors":`...)
-	respBuf = strconv.AppendBool(respBuf, hasErrors)
-	respBuf = append(respBuf, `,"items":`...)
-	respBuf = append(respBuf, itemsBuf...)
+	prefix := successPrefix
+	if hasErrors {
+		prefix = errorPrefix
+	}
+	respBuf := itemsBuf[len(successPrefix)-len(prefix):]
+	copy(respBuf, prefix)
+	respBuf = append(respBuf, ']')
 	if usedPipeline {
 		respBuf = append(respBuf, `,"ingest_took":0`...)
 	}
@@ -761,7 +791,10 @@ func (s *Server) tryFastBulkInto(
 			continue
 		}
 		ver := idx.CurrentVersion(id) + 1
+		idx.NoteWrite(id)
+		idx.TrackPostingWrite(id)
 		idx.DocValues[id] = p.dv
+		idx.DVGen++
 		if len(p.ignored) > 0 {
 			idx.DocIgnored[id] = p.ignored
 		} else {

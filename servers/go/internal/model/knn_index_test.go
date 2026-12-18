@@ -3,8 +3,32 @@ package model
 import (
 	"fmt"
 	"math"
+	"math/rand"
 	"testing"
 )
+
+func TestL2DistanceMatchesScalar(t *testing.T) {
+	rng := rand.New(rand.NewSource(1))
+	q, v := make([]float32, 259), make([]float32, 260)
+	for i := range q {
+		q[i] = float32(rng.NormFloat64())
+		v[i] = float32(rng.NormFloat64())
+	}
+	for dim := 0; dim <= 256; dim++ {
+		query, vector := q[1:1+dim], v[2:2+dim]
+		blocks := dim &^ 3
+		wantDist := float64(l2SumF32Scalar(query[:blocks], vector[:blocks]))
+		for i := blocks; i < dim; i++ {
+			d := query[i] - vector[i]
+			wantDist += float64(d * d)
+		}
+		wantScore := float64(float32(1 / (1 + wantDist)))
+		dist, score := l2DistF32(query, vector)
+		if dist != wantDist || score != wantScore {
+			t.Fatalf("dim %d: distance %g and score %g, want %g and %g", dim, dist, score, wantDist, wantScore)
+		}
+	}
+}
 
 func TestKnnVectorIndexSmallExactAndHNSWRecall(t *testing.T) {
 	// Small corpus (exact flat float32 scan).
@@ -29,6 +53,11 @@ func TestKnnVectorIndexSmallExactAndHNSWRecall(t *testing.T) {
 	hits := vi.SearchTopK([]float64{0.9, 0.0, 0.0}, 2, 0)
 	if len(hits) != 2 || hits[0].DocID != "d1" || hits[1].DocID != "d0" {
 		t.Fatalf("small top-2 = %+v, want [d1, d0]", hits)
+	}
+	// Tied scores keep the earlier document slot even when visited later.
+	filtered := vi.SearchTopKFiltered([]float64{0.5, 0, 0}, 1, []int{1, 0})
+	if len(filtered) != 1 || filtered[0].DocID != "d0" || filtered[0].Score != float64(float32(0.8)) {
+		t.Fatalf("filtered top-1 = %+v, want d0 at score 0.8", filtered)
 	}
 
 	// Large corpus (> 256 vectors) builds HNSW graph and achieves high recall.

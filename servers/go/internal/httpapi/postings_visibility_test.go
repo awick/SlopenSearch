@@ -3,6 +3,7 @@ package httpapi
 import (
 	"encoding/json"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -56,4 +57,15 @@ func TestKeywordPostingsFollowRefresh(t *testing.T) {
 	request("POST", "/items/_refresh", "")
 	assertCount("blue", 0)
 	assertCount("green", 1)
+	var bulk strings.Builder
+	for id := 2; id < 10; id++ {
+		bulk.WriteString(`{"index":{"_id":"` + strconv.Itoa(id) + `"}}` + "\n")
+		bulk.WriteString("{\"tag\":\"blue\"}\n")
+	}
+	request("POST", "/items/_bulk", bulk.String())
+	assertCount("green", 1)
+	assertCount("blue", 0)
+	request("POST", "/items/_refresh", "")
+	assertCount("green", 0)
+	assertCount("blue", 8)
 }

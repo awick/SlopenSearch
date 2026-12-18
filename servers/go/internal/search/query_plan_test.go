@@ -1,6 +1,7 @@
 package search
 
 import (
+	"strconv"
 	"testing"
 
 	"slopensearch/internal/model"
@@ -69,5 +70,41 @@ func TestQueryPlanScriptParams(t *testing.T) {
 	}
 	if len(plan.scripts) != 2 {
 		t.Errorf("got %d cached scripts, want 2", len(plan.scripts))
+	}
+}
+
+func TestDirectScriptScoreLog1p(t *testing.T) {
+	idx := model.NewIndex("scores")
+	idx.Mappings["properties"] = map[string]any{"n": map[string]any{"type": "double"}}
+	idx.DocValues = make(map[string]model.DocFieldValues, 64)
+	for i := range 64 {
+		id := strconv.Itoa(i)
+		idx.Order = append(idx.Order, id)
+		idx.DocValues[id] = model.DocFieldValuesFromMap(map[string][]any{"n": {float64(i) * 1e-20}})
+	}
+	script := map[string]any{"source": "Math.log1p(doc['n'].value)"}
+	query := map[string]any{"script_score": map[string]any{
+		"query":  map[string]any{"match_all": map[string]any{}},
+		"script": script,
+	}}
+	direct, ok := PrepareDirectScore(idx, query)
+	if !ok {
+		t.Fatal("log1p did not compile for columnar scoring")
+	}
+	hits, total, ok := direct.EvalTopScores(idx, 10, true, false, false, 0)
+	if !ok || total != len(idx.Order) || len(hits) != 10 {
+		t.Fatalf("columnar scoring returned %d hits out of %d matches, ok=%v", len(hits), total, ok)
+	}
+	var plan QueryPlan
+	for i, hit := range hits {
+		wantID := idx.Order[len(idx.Order)-1-i]
+		matched, score, err := plan.ForDoc(idx, wantID, nil).Eval(query)
+		if err != nil || !matched || hit.Id != wantID || hit.Score != score {
+			t.Fatalf("hit %d: got %s at score %g, want %s at score %g (matched=%v, error=%v)", i, hit.Id, hit.Score, wantID, score, matched, err)
+		}
+	}
+	script["source"] = "Math.log1p(doc['n'].value / 2)"
+	if _, ok := PrepareDirectScore(idx, query); ok {
+		t.Fatal("log1p with arithmetic should use the regular scorer")
 	}
 }

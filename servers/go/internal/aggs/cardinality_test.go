@@ -8,6 +8,31 @@ import (
 	"slopensearch/internal/model"
 )
 
+func TestCardinalitySparseGrowthAndDensePromotion(t *testing.T) {
+	sketch := newCardinalitySketch(16, true)
+	limit := (1 << sketch.precision) * 3 / 16
+	for i := 0; i <= limit; i++ {
+		hash := uint64(i)<<(64-sketch.precision) | uint64(i%2)<<(63-sketch.precision)
+		sketch.add(hash)
+		sketch.add(hash)
+		if i < limit && (sketch.registers != nil || sketch.count() != i+1) {
+			t.Fatalf("after %d unique hashes, want a sparse sketch counting %d, got %d", i+1, i+1, sketch.count())
+		}
+	}
+	if sketch.registers == nil {
+		t.Fatal("sketch did not promote to dense registers after exceeding its sparse limit")
+	}
+	for i := 0; i <= limit; i++ {
+		want := uint8(65 - sketch.precision)
+		if i%2 == 1 {
+			want = 1
+		}
+		if got := sketch.registers[i]; got != want {
+			t.Errorf("register %d = %d, want %d", i, got, want)
+		}
+	}
+}
+
 func TestDirectCardinalityMatchesGeneral(t *testing.T) {
 	idx := model.NewIndex("card")
 	idx.Mappings["properties"] = map[string]any{

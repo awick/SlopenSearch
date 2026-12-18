@@ -10,14 +10,14 @@ import (
 // percentiles and percentile_ranks semantics in O(compression) memory.
 type TDigest struct {
 	compression float64
-	maxCentroids int
 	bufCap      int
 
 	means   []float64
 	weights []float64
 
-	bufMeans   []float64
-	bufWeights []float64
+	// The first len(means) slots are reserved for merged centroids. New
+	// observations follow them so Compress can sort both in place.
+	buf []tdPoint
 
 	totalWeight    float64
 	unmergedWeight float64
@@ -40,15 +40,13 @@ func NewTDigest(compression float64) *TDigest {
 		bufCap = 100
 	}
 	return &TDigest{
-		compression:  compression,
-		maxCentroids: maxC,
-		bufCap:       bufCap,
-		means:        make([]float64, 0, maxC),
-		weights:      make([]float64, 0, maxC),
-		bufMeans:     make([]float64, 0, bufCap),
-		bufWeights:   make([]float64, 0, bufCap),
-		min:          math.Inf(1),
-		max:          math.Inf(-1),
+		compression: compression,
+		bufCap:      bufCap,
+		means:       make([]float64, 0, maxC),
+		weights:     make([]float64, 0, maxC),
+		buf:         make([]tdPoint, 0, maxC+bufCap),
+		min:         math.Inf(1),
+		max:         math.Inf(-1),
 	}
 }
 
@@ -71,10 +69,9 @@ func (d *TDigest) AddWeighted(x, w float64) {
 	if x > d.max {
 		d.max = x
 	}
-	d.bufMeans = append(d.bufMeans, x)
-	d.bufWeights = append(d.bufWeights, w)
+	d.buf = append(d.buf, tdPoint{mean: x, weight: w})
 	d.unmergedWeight += w
-	if len(d.bufMeans) >= d.bufCap {
+	if len(d.buf)-len(d.means) >= d.bufCap {
 		d.Compress()
 	}
 }
@@ -119,19 +116,13 @@ func tdK1Inv(k, delta float64) float64 {
 
 // Compress merges any buffered observations into the sorted centroid list.
 func (d *TDigest) Compress() {
-	if len(d.bufMeans) == 0 {
+	if len(d.buf) == len(d.means) {
 		return
 	}
-	total := len(d.means) + len(d.bufMeans)
-	pts := make([]tdPoint, 0, total)
+	pts := d.buf
 	for i := range d.means {
-		pts = append(pts, tdPoint{mean: d.means[i], weight: d.weights[i]})
+		pts[i] = tdPoint{mean: d.means[i], weight: d.weights[i]}
 	}
-	for i := range d.bufMeans {
-		pts = append(pts, tdPoint{mean: d.bufMeans[i], weight: d.bufWeights[i]})
-	}
-	d.bufMeans = d.bufMeans[:0]
-	d.bufWeights = d.bufWeights[:0]
 
 	sort.Slice(pts, func(i, j int) bool {
 		return pts[i].mean < pts[j].mean
@@ -139,9 +130,10 @@ func (d *TDigest) Compress() {
 
 	d.totalWeight += d.unmergedWeight
 	d.unmergedWeight = 0
-	if d.totalWeight == 0 || len(pts) == 0 {
+	if d.totalWeight == 0 {
 		d.means = d.means[:0]
 		d.weights = d.weights[:0]
+		d.buf = d.buf[:0]
 		return
 	}
 
@@ -182,6 +174,7 @@ func (d *TDigest) Compress() {
 	}
 	d.means = append(d.means, curMean)
 	d.weights = append(d.weights, curWeight)
+	d.buf = d.buf[:len(d.means)]
 
 	if reverse {
 		for i, j := 0, len(d.means)-1; i < j; i, j = i+1, j-1 {

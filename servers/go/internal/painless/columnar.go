@@ -19,6 +19,7 @@ const (
 	ColNeg
 	ColAbs
 	ColLog
+	ColLog1p
 	ColLog10
 	ColSqrt
 	ColExp
@@ -53,7 +54,7 @@ type ColumnarOp struct {
 // CompileColumnar compiles a single-expression Painless score script into a
 // flat float64 stack program when all operations are pure numeric/geo column
 // reads and math/decay functions. Returns (nil, false) for general scripts.
-func (s *Script) CompileColumnar() ([]ColumnarOp, bool) {
+func (s *Script) CompileColumnar(topLevelScriptScore bool) ([]ColumnarOp, bool) {
 	if s == nil || s.prog == nil || len(s.prog.funcs) != 0 || len(s.prog.body.stmts) != 1 {
 		return nil, false
 	}
@@ -65,6 +66,17 @@ func (s *Script) CompileColumnar() ([]ColumnarOp, bool) {
 		root = stmt.x
 	default:
 		return nil, false
+	}
+	// Only widen the columnar path for log1p on a single document value.
+	// More general arguments can require Painless casts or integer arithmetic.
+	if call, ok := root.(*plECall); topLevelScriptScore && ok && call.name == "log1p" && len(call.args) == 1 {
+		receiver, isType := call.obj.(*plEType)
+		arg, isField := call.args[0].(*plEField)
+		if isType && receiver.name == "Math" && isField && arg.name == "value" && !arg.nullSafe {
+			if field, ok := docFieldRef(arg.obj); ok {
+				return []ColumnarOp{{Kind: ColNumField, Field: field}, {Kind: ColLog1p}}, true
+			}
+		}
 	}
 	var ops []ColumnarOp
 	if !s.emitColumnar(root, &ops) {

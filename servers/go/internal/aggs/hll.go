@@ -2,6 +2,7 @@ package aggs
 
 import (
 	"encoding/binary"
+	"hash/maphash"
 	"math"
 	"math/bits"
 )
@@ -10,9 +11,11 @@ import (
 // estimator. Sparse storage grows with the number of hashes only until 3/16
 // of the register count, after which there is one byte per register.
 type cardinalitySketch struct {
-	precision uint
-	sparse    map[uint32]struct{}
-	registers []uint8
+	precision   uint
+	sparse      []uint32
+	sparseSeed  maphash.Seed
+	sparseCount int
+	registers   []uint8
 }
 
 func newCardinalitySketch(threshold float64, specified bool) cardinalitySketch {
@@ -40,16 +43,29 @@ func (s *cardinalitySketch) add(hash uint64) {
 		rank := 1 + min(bits.LeadingZeros64(hash<<sparsePrecision), 64-sparsePrecision)
 		encoded = key<<7 | uint32(rank)<<1 | 1
 	}
+	// An all-zero key has an explicit rank, so zero is available as an empty slot.
 	if s.sparse == nil {
-		s.sparse = make(map[uint32]struct{})
+		s.sparse = make([]uint32, 8)
+		s.sparseSeed = maphash.MakeSeed()
 	}
-	s.sparse[encoded] = struct{}{}
+	slot := sparseCardinalitySlot(s.sparse, s.sparseSeed, encoded)
+	if s.sparse[slot] != 0 {
+		return
+	}
+	s.sparse[slot] = encoded
+	s.sparseCount++
 	registerCount := 1 << s.precision
-	if len(s.sparse) <= registerCount*3/16 {
+	if s.sparseCount <= registerCount*3/16 {
+		if s.sparseCount > len(s.sparse)*3/4 {
+			s.growSparse()
+		}
 		return
 	}
 	s.registers = make([]uint8, registerCount)
-	for entry := range s.sparse {
+	for _, entry := range s.sparse {
+		if entry == 0 {
+			continue
+		}
 		var key uint32
 		var rank uint8
 		if entry&1 == 1 {
@@ -65,9 +81,28 @@ func (s *cardinalitySketch) add(hash uint64) {
 	s.sparse = nil
 }
 
+func sparseCardinalitySlot(table []uint32, seed maphash.Seed, encoded uint32) int {
+	mask := len(table) - 1
+	slot := int(maphash.Comparable(seed, encoded)) & mask
+	for table[slot] != 0 && table[slot] != encoded {
+		slot = (slot + 1) & mask
+	}
+	return slot
+}
+
+func (s *cardinalitySketch) growSparse() {
+	next := make([]uint32, 2*len(s.sparse))
+	for _, entry := range s.sparse {
+		if entry != 0 {
+			next[sparseCardinalitySlot(next, s.sparseSeed, entry)] = entry
+		}
+	}
+	s.sparse = next
+}
+
 func (s *cardinalitySketch) count() int {
 	if s.registers == nil {
-		return linearCardinality(1<<25, (1<<25)-len(s.sparse))
+		return linearCardinality(1<<25, (1<<25)-s.sparseCount)
 	}
 	var inverseSum float64
 	zeros := 0

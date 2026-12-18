@@ -191,7 +191,7 @@ func (c *TopSortCollector) Add(hit MultiHit) {
 // AddOrdinal is a fast path for Add when the caller only has a 0-based ordinal
 // into idx.Order and no score is needed. When the primary sort spec has a
 // prepared numeric column, rejected documents (both before search_after and
-// worse than the heap) avoid idx.Order[ord] and MultiHit construction.
+// worse than the heap) usually avoid idx.Order[ord] and MultiHit construction.
 func (c *TopSortCollector) AddOrdinal(idx *model.Index, ord int32) {
 	if c.limit > 0 {
 		sp0 := c.specs[0]
@@ -199,11 +199,8 @@ func (c *TopSortCollector) AddOrdinal(idx *model.Index, ord int32) {
 			if bits, present, handled := sp0.numeric.column.RawBits(int(ord)); handled {
 				pos := c.total
 				c.total++
-				if len(c.after) > 0 {
-					probe := MultiHit{Idx: idx, DocOrdinal: int(ord) + 1}
-					if !IsAfter(probe, c.specs, c.after) {
-						return
-					}
+				if len(c.after) > 0 && !c.ordinalIsAfter(idx, ord, bits, present) {
+					return
 				}
 				n := len(c.specs)
 				var k0 sortKey
@@ -263,6 +260,23 @@ func (c *TopSortCollector) AddOrdinal(idx *model.Index, ord int32) {
 		}
 	}
 	c.Add(MultiHit{Idx: idx, Id: idx.Order[ord], DocOrdinal: int(ord) + 1})
+}
+
+func (c *TopSortCollector) ordinalIsAfter(idx *model.Index, ord int32, bits uint64, present bool) bool {
+	specs, after := c.specs, c.after
+	if present {
+		if cmp, prepared := specs[0].numeric.compareAfter(bits); prepared {
+			if cmp != 0 {
+				return sortBefore(cmp, !specs[0].Desc)
+			}
+			specs, after = specs[1:], after[1:]
+			if len(after) == 0 {
+				return false
+			}
+		}
+	}
+	hit := MultiHit{Idx: idx, Id: idx.Order[ord], DocOrdinal: int(ord) + 1}
+	return IsAfter(hit, specs, after)
 }
 
 func (c *TopSortCollector) Results() ([]MultiHit, int) {

@@ -97,6 +97,38 @@ func TestNumericSortColumnsMatchGeneralValues(t *testing.T) {
 	}
 }
 
+func TestOrdinalSortAfterUsesKeywordTieBreaker(t *testing.T) {
+	idx := model.NewIndex("items")
+	idx.Mappings["properties"] = map[string]any{
+		"n": map[string]any{"type": "long"}, "tag": map[string]any{"type": "keyword"},
+	}
+	idx.DocValues = make(map[string]model.DocFieldValues, 600)
+	for i := range 600 {
+		id := strconv.Itoa(i)
+		idx.Order = append(idx.Order, id)
+		idx.DocValues[id] = model.DocFieldValuesFromMap(map[string][]any{"n": {int64(i % 3)}, "tag": {id}})
+	}
+	for _, descending := range []bool{false, true} {
+		specs := []SortSpec{{Field: "n", Desc: descending}, {Field: "tag"}}
+		after := []any{int64(1), "50"}
+		PrepareNumericSortColumns(idx, specs, after, len(idx.Order))
+		if specs[0].numeric == nil {
+			t.Fatal("numeric column wasn't prepared")
+		}
+		want := NewTopSortCollector(10, specs, after)
+		got := NewTopSortCollector(10, specs, after)
+		for i, id := range idx.Order {
+			want.Add(MultiHit{Idx: idx, Id: id, DocOrdinal: i + 1})
+			got.AddOrdinal(idx, int32(i))
+		}
+		wantHits, _ := want.Results()
+		gotHits, total := got.Results()
+		if total != len(idx.Order) || !slices.EqualFunc(gotHits, wantHits, func(a, b MultiHit) bool { return a.Id == b.Id }) {
+			t.Fatalf("descending=%v: ordinal collection returned a different page (matched %d documents)", descending, total)
+		}
+	}
+}
+
 // Expected reasons from OpenSearch 3.9 (test_field_sort_parse_error and probes).
 func TestCheckSortClauses(t *testing.T) {
 	tests := []struct{ body, reason, cause string }{

@@ -1,6 +1,7 @@
 package search
 
 import (
+	"cmp"
 	"math"
 	"strings"
 
@@ -18,6 +19,26 @@ type preparedNumericSort struct {
 	numAfterInt  int64
 	numAfterFlt  float64
 	hasNumAfter  bool
+}
+
+func (s *preparedNumericSort) compareAfter(bits uint64) (int, bool) {
+	switch {
+	case s.date:
+		return cmp.Compare(int64(bits), s.dateAfter), s.hasDateAfter
+	case !s.hasNumAfter:
+		return 0, false
+	case !s.floating:
+		return cmp.Compare(int64(bits), s.numAfterInt), true
+	}
+	value := math.Float64frombits(bits)
+	switch {
+	case value < s.numAfterFlt:
+		return -1, true
+	case value > s.numAfterFlt:
+		return 1, true
+	default:
+		return 0, true
+	}
 }
 
 // PrepareNumericSortColumns enables shared sort values for the ordinary

@@ -366,25 +366,36 @@ func (vi *KnnVectorIndex) SearchTopK(q []float64, k, efSearch int) []KnnHit {
 	return vi.exactScanTopK(q, qn, k)
 }
 
-// SearchTopKFiltered returns the top k nearest vectors restricted to the given
-// slot indices, using fast float32 distance scoring.
+// SearchTopKFiltered returns the top k nearest vectors among the given slots.
 func (vi *KnnVectorIndex) SearchTopKFiltered(q []float64, k int, slots []int) []KnnHit {
-	if len(slots) == 0 || k <= 0 || len(q) != vi.Dim {
+	return vi.SearchTopKCandidates(q, min(k, len(slots)), func(visit func(int)) {
+		for _, slot := range slots {
+			visit(slot)
+		}
+	})
+}
+
+// SearchTopKCandidates ranks each slot as the candidate traversal supplies it.
+func (vi *KnnVectorIndex) SearchTopKCandidates(q []float64, k int, candidates func(visit func(int))) []KnnHit {
+	if len(vi.DocIDs) == 0 || k <= 0 || len(q) != vi.Dim {
 		return nil
 	}
 	qn := queryNormSq(vi.Space, q)
-	if k > len(slots) {
-		k = len(slots)
-	}
-	h := make(worstScoreHeap, 0, k+1)
-	qf32 := make([]float32, len(q))
-	for i, x := range q {
-		qf32[i] = float32(x)
-	}
+	var h worstScoreHeap
+	var qf32 []float32
 	isL2 := vi.Space == "" || vi.Space == "l2"
 	dim := vi.Dim
 	data := vi.Data
-	for _, slot := range slots {
+	candidates(func(slot int) {
+		if h == nil {
+			h = make(worstScoreHeap, 0, min(k, 64))
+			if isL2 {
+				qf32 = make([]float32, len(q))
+				for i, x := range q {
+					qf32[i] = float32(x)
+				}
+			}
+		}
 		var d, s float64
 		if isL2 {
 			d, s = l2DistF32(qf32, data[slot*dim:(slot+1)*dim])
@@ -397,6 +408,9 @@ func (vi *KnnVectorIndex) SearchTopKFiltered(q []float64, k int, slots []int) []
 			h[0] = KnnHit{DocID: vi.DocIDs[slot], Slot: slot, Dist: d, Score: s}
 			heap.Fix(&h, 0)
 		}
+	})
+	if len(h) == 0 {
+		return nil
 	}
 	sort.Slice(h, func(i, j int) bool {
 		if h[i].Score != h[j].Score {
@@ -408,21 +422,14 @@ func (vi *KnnVectorIndex) SearchTopKFiltered(q []float64, k int, slots []int) []
 }
 
 func l2DistF32(q, v []float32) (float64, float64) {
-	var s0, s1, s2, s3 float32
-	n := len(v)
-	i := 0
-	for ; i+3 < n; i += 4 {
-		d0 := q[i] - v[i]
-		d1 := q[i+1] - v[i+1]
-		d2 := q[i+2] - v[i+2]
-		d3 := q[i+3] - v[i+3]
-		s0 += d0 * d0
-		s1 += d1 * d1
-		s2 += d2 * d2
-		s3 += d3 * d3
+	blocks := len(v) &^ 3
+	var s float64
+	if blocks >= 16 {
+		s = float64(l2SumF32(q[:blocks], v[:blocks]))
+	} else if blocks > 0 {
+		s = float64(l2SumF32Scalar(q[:blocks], v[:blocks]))
 	}
-	s := float64((s0 + s1) + (s2 + s3))
-	for ; i < n; i++ {
+	for i := blocks; i < len(v); i++ {
 		d := q[i] - v[i]
 		s += float64(d * d)
 	}
