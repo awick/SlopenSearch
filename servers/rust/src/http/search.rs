@@ -326,11 +326,7 @@ pub fn run_search(
         }
         missing_shard_count = missing_labels.len() as i64;
         if missing_shard_count > 0 {
-            let allow_partial = !req
-                .param("allow_partial_search_results")
-                .map(|v| v.eq_ignore_ascii_case("false"))
-                .unwrap_or(false);
-            if !allow_partial {
+            if !allow_partial_results(req) {
                 let reason = format!(
                     "Search rejected due to missing shards [{}]. Consider using `allow_partial_search_results` setting to bypass this error.",
                     missing_labels.join(", ")
@@ -388,7 +384,7 @@ pub fn run_search(
         .rfind(|(key, _)| matches!(key.as_str(), "aggs" | "aggregations"))
         .and_then(|(_, value)| value.as_object());
     // Aggregations use only shards whose index supplies the required field data.
-    let mut agg_failures: Vec<(String, String, i64)> = Vec::new();
+    let mut agg_failures: Vec<(String, ApiError)> = Vec::new();
     let agg_kept_names: Vec<String>;
     let names: &[String] = match agg_section {
         Some(aggs) => {
@@ -396,20 +392,13 @@ pub fn run_search(
             for n in names {
                 let idx = &store.indices[n];
                 match crate::aggs::fielddata_failure_reason(aggs, idx, names.len() > 1) {
-                    Some(reason) => agg_failures.push((n.clone(), reason, idx.num_shards())),
+                    Some(reason) => agg_failures.push((n.clone(), ApiError::new("illegal_argument_exception", &reason, 400))),
                     None => kept.push(n.clone()),
                 }
             }
-            if let Some((_, reason, _)) = agg_failures.first() {
-                if kept.is_empty()
-                    || req.param("allow_partial_search_results") == Some("false")
-                    || bodym.get("allow_partial_search_results").and_then(Value::as_bool) == Some(false)
-                {
-                    let cause = ApiError::new("illegal_argument_exception", reason, 400);
-                    let mut error = ApiError::new("search_phase_execution_exception", "all shards failed", 400);
-                    error.root_cause = Some(Box::new(cause.clone()));
-                    error.caused_by = Some(Box::new(cause));
-                    return Err(error);
+            if !agg_failures.is_empty() {
+                if kept.is_empty() || !allow_partial_results(req) {
+                    return Err(index_failures_error(store, names, &agg_failures, "query"));
                 }
                 agg_kept_names = kept;
                 &agg_kept_names
@@ -938,101 +927,23 @@ pub fn run_search(
             "Cannot use [sort] option in conjunction with [rescore].",
         ));
     }
-    for sp in &specs {
-        if sp.kind == 0 && !sp.field.is_empty() {
-            for n in names {
-                if let Some(idx) = store.indices.get(n) {
-                    if let Some(def) = mapping_field_def(idx, &sp.field) {
-                        if def.get("doc_values").and_then(|v| v.as_bool()) == Some(false) {
-                            let ftype = def.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                            let reason = format!(
-                                "Can't load fielddata on [{}] because fielddata is unsupported on fields of type [{}]. Use doc values instead.",
-                                sp.field, ftype
-                            );
-                            return Err(search_phase_error(&reason));
-                        }
-                    }
-                }
+    // each index the sort fails on, with the exception its shards fail with:
+    // the first sort, in order, that does not build there
+    let mut failed_sort: Vec<(String, ApiError)> = Vec::new();
+    if !specs.is_empty() && !names.is_empty() {
+        for n in names {
+            if let Some(e) = specs.iter().find_map(|sp| sort_index_failure(&store.indices[n], sp)) {
+                failed_sort.push((n.clone(), e));
             }
         }
-        if sp.kind == 6 && sp.geo_ignore {
-            continue;
-        }
-        if sp.kind == 6 {
-            for n in names {
-                if mapping_field_def(&store.indices[n], &sp.field).is_none() {
-                    let reason = format!(
-                        "failed to find mapper for [{}] for geo distance based sort",
-                        sp.field
-                    );
-                    return Err(sort_shard_error("query_shard_exception", &reason));
-                }
-            }
-        }
-    }
-    let mut failed_sort: Vec<String> = Vec::new();
-    if !specs.is_empty() {
-        let allow_partial = req.param("allow_partial_search_results") != Some("false");
-        for sp in &specs {
-            if sp.kind != 0 {
-                continue;
-            }
-            let mut missing_names = Vec::new();
-            let mut text_err = None;
-            for n in names {
-                let idx = &store.indices[n];
-                match sort_mapping_def(idx, &sp.field) {
-                    Some(d) => {
-                        if matches!(
-                            d.get("type").and_then(|t| t.as_str()),
-                            Some("rank_feature") | Some("rank_features")
-                        ) {
-                            return Err(sort_shard_error(
-                                "illegal_argument_exception",
-                                "[rank_feature] fields do not support sorting, scripting or aggregating",
-                            ));
-                        }
-                        if d.get("type").and_then(|t| t.as_str()) == Some("geo_shape") {
-                            return Err(sort_shard_error(
-                                "illegal_argument_exception",
-                                "can't sort on geo_shape field without using specific sorting feature, like geo_distance",
-                            ));
-                        }
-                        if sp.nested.is_none()
-                            && d.get("type").and_then(|t| t.as_str()) == Some("text")
-                            && d.get("fielddata").and_then(|v| v.as_bool()) != Some(true)
-                            && nested_parent_of(idx, &sp.field).is_none()
-                        {
-                            let reason = format!(
-                                "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{}] in order to load field data by uninverting the inverted index. Note that this can use significant memory.",
-                                sp.field
-                            );
-                            text_err = Some(sort_shard_error("illegal_argument_exception", &reason));
-                        }
-                    }
-                    None => missing_names.push(n.clone()),
-                }
-            }
-            if let Some(e) = text_err {
-                return Err(e);
-            }
-            if !missing_names.is_empty() && sp.unmapped_type.is_none() {
-                if names.len() == 1 || !allow_partial {
-                    return Err(sort_shard_error(
-                        "query_shard_exception",
-                        &format!("No mapping found for [{}] in order to sort on", sp.field),
-                    ));
-                }
-                for n in missing_names {
-                    if !failed_sort.contains(&n) {
-                        failed_sort.push(n);
-                    }
-                }
+        if !failed_sort.is_empty() {
+            if failed_sort.len() == names.len() || !allow_partial_results(req) {
+                return Err(sort_failure_error(store, names, &specs, &failed_sort));
             }
         }
     }
     if !failed_sort.is_empty() {
-        matched.retain(|h| !failed_sort.iter().any(|f| f == h.idx_name));
+        matched.retain(|h| !failed_sort.iter().any(|(f, _)| f == h.idx_name));
         total = matched.len();
     }
     if !specs.is_empty() {
@@ -1696,33 +1607,15 @@ pub fn run_search(
             json!({"total": tot_sh, "successful": suc_sh, "skipped": 0, "failed": 0}),
         );
     } else {
-        let mut failures: Vec<Value> = agg_failures
-            .iter()
-            .map(|(n, reason, _)| {
-                json!({
-                    "shard": 0,
-                    "index": n,
-                    "node": snap.local.id,
-                    "reason": {
-                        "type": "illegal_argument_exception",
-                        "reason": reason
-                    }
-                })
-            })
-            .collect();
-        failures.extend(failed_sort.iter().map(|n| {
-            json!({
-                "shard": 0,
-                "index": n,
-                "reason": {
-                    "type": "query_shard_exception",
-                    "reason": "No mapping found for [only] in order to sort on"
-                }
-            })
-        }));
-        let agg_failed: i64 = agg_failures.iter().map(|(_, _, sh)| sh).sum();
+        let failures: Vec<Value> =
+            agg_failures.iter().chain(&failed_sort).map(|(n, e)| index_failure_object(store, n, e)).collect();
+        let index_shards = |failed: &[(String, ApiError)]| -> i64 {
+            failed.iter().map(|(n, _)| store.indices[n].num_shards() as i64).sum()
+        };
+        let agg_failed = index_shards(&agg_failures);
+        let sort_failed = index_shards(&failed_sort);
         let shards = shards + agg_failed;
-        let failed = failed_sort.len() as i64 + agg_failed;
+        let failed = sort_failed + agg_failed;
         resp.insert(
             "_shards".to_string(),
             json!({
@@ -3369,7 +3262,7 @@ fn handle_search_in(st: &mut StoreRef, req: &Req, name: &str) -> Response {
             "rescore", "min_score", "track_total_hits", "version", "seq_no_primary_term",
             "explain", "profile", "terminate_after", "timeout", "search_after", "collapse",
             "slice", "pit", "runtime_mappings", "indices_boost", "suggest", "_name",
-            "stats", "track_scores", "rest_total_hits_as_int", "allow_partial_search_results",
+            "stats", "track_scores", "rest_total_hits_as_int",
             "batched_reduce_size", "pre_filter_shard_size", "max_concurrent_shard_requests",
             "search_type", "request_cache", "ext", "include_named_queries_score",
             "search_pipeline", "derived",
@@ -4392,4 +4285,72 @@ pub fn handle_rank_eval(store: &mut Store, req: &Req, name: &str) -> Response {
         Ok(v) => json_response(200, v),
         Err(e) => err_response(e),
     }
+}
+
+/// An exception a shard failed with, as the root cause, as the shard's
+/// failure reason and as the search's caused_by. A query_shard_exception
+/// names its index and is the cause itself; any other exception reaches
+/// caused_by wrapped in one of its own type.
+fn shard_exception_objects(store: &Store, index: &str, e: &ApiError) -> (Value, Value, Value) {
+    let mut obj = json!({"type": e.typ, "reason": e.reason});
+    if e.typ == "query_shard_exception" {
+        obj["index"] = json!(index);
+        obj["index_uuid"] = json!(store.indices[index].uuid);
+        return (obj.clone(), obj.clone(), obj);
+    }
+    let top = json!({"type": e.typ, "reason": e.reason, "caused_by": obj});
+    (obj.clone(), obj, top)
+}
+
+/// Whether allow_partial_search_results lets a search go on without the
+/// shards that failed: a URL parameter only (a search body does not take it).
+fn allow_partial_results(req: &Req) -> bool {
+    req.param("allow_partial_search_results") != Some("false")
+}
+
+/// An index's failure as _shards.failures and failed_shards list it.
+fn index_failure_object(store: &Store, index: &str, e: &ApiError) -> Value {
+    let node = crate::cluster::snapshot().local.id.clone();
+    json!({"shard": 0, "index": index, "node": node, "reason": shard_exception_objects(store, index, e).1})
+}
+
+/// The error of a search whose shards failed on the indices in `failed`, one
+/// failure each: "all shards failed" when that is every index searched,
+/// wrapping the first cause, or "Partial shards failure" (with
+/// allow_partial_search_results=false).
+fn index_failures_error(store: &Store, names: &[String], failed: &[(String, ApiError)], phase: &str) -> ApiError {
+    let all = failed.len() == names.len();
+    let reason = if all { "all shards failed" } else { "Partial shards failure" };
+    let roots: Vec<Value> = failed.iter().map(|(n, e)| shard_exception_objects(store, n, e).0).collect();
+    let per_shard: Vec<Value> = failed.iter().map(|(n, e)| index_failure_object(store, n, e)).collect();
+    let top = failed
+        .first()
+        .map(|(n, e)| {
+            let (_, shard, wrapped) = shard_exception_objects(store, n, e);
+            if all { wrapped } else { shard }
+        })
+        .unwrap_or(Value::Null);
+    let mut err = ApiError::new("search_phase_execution_exception", reason, 400);
+    err.raw = Some(Box::new(json!({
+        "error": {
+            "root_cause": roots,
+            "type": "search_phase_execution_exception",
+            "reason": reason,
+            "phase": phase,
+            "grouped": true,
+            "failed_shards": per_shard,
+            "caused_by": top,
+        },
+        "status": 400,
+    })));
+    err
+}
+
+/// The error of a search whose sort fails on the indices in `failed`. The
+/// failure is found in the can_match phase when there is more than one shard
+/// and a field sort comes first, else in the query phase.
+fn sort_failure_error(store: &Store, names: &[String], specs: &[SortSpec], failed: &[(String, ApiError)]) -> ApiError {
+    let shards: usize = names.iter().map(|n| store.indices[n].num_shards() as usize).sum();
+    let can_match = shards > 1 && specs.first().is_some_and(|sp| sp.kind != 1 && sp.kind != 5 && sp.kind != 6);
+    index_failures_error(store, names, failed, if can_match { "can_match" } else { "query" })
 }

@@ -444,23 +444,15 @@ impl<'a> QueryCtx<'a> {
             .get("ignore_unmapped")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let def = crate::mapping::mapping_field_def(self.idx, &path);
-        let is_nested = def
-            .map(|d| d.get("type").and_then(|t| t.as_str()) == Some("nested"))
-            .unwrap_or(false);
-        if !is_nested {
-            if ignore_unmapped {
+        if let Some((reason, object)) = nested_path_failure(self.idx, &path) {
+            if ignore_unmapped && !object {
                 return Ok((false, 0.0));
             }
-            let reason = if def.is_none() {
-                format!("failed to create query: [nested] failed to find nested object under path [{}]", path)
-            } else {
-                format!(
-                    "failed to create query: [nested] nested object under path [{}] is not of nested type",
-                    path
-                )
-            };
-            return Err(shard_error(400, "query_shard_exception", &reason));
+            return Err(shard_error(
+                400,
+                "query_shard_exception",
+                &format!("failed to create query: {}", reason),
+            ));
         }
         let mut score_mode = bm
             .get("score_mode")
@@ -5137,5 +5129,21 @@ impl PreparedFsPlan<'_> {
             }
         }
         Some((true, combined))
+    }
+}
+
+/// Why `path` does not name a nested object of `idx`, as OpenSearch words
+/// it, and whether it names an object that is not nested (any other path is
+/// unmapped); None when it names one.
+pub(crate) fn nested_path_failure(idx: &crate::model::Index, path: &str) -> Option<(String, bool)> {
+    let def = crate::mapping::mapping_field_def(idx, path);
+    let typ = def.and_then(|d| d.get("type")).and_then(|t| t.as_str());
+    match def {
+        Some(_) if typ == Some("nested") => None,
+        Some(d) if typ == Some("object") || d.contains_key("properties") => Some((
+            format!("[nested] nested object under path [{}] is not of nested type", path),
+            true,
+        )),
+        _ => Some((format!("[nested] failed to find nested object under path [{}]", path), false)),
     }
 }

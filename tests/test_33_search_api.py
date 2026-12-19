@@ -980,6 +980,128 @@ def test_partial_results_disallowed(client, corpus, index_factory):
     assert _root_reason(err) == "No mapping found for [only] in order to sort on"
 
 
+@pytest.mark.parametrize("params", [{}, {"scroll": "1m"}, {"allow_partial_search_results": "false"}])
+@pytest.mark.parametrize("target", ["{p}-*", "{p}-*,{p}-other-*", "{p}-missing"])
+def test_sort_unmapped_field_with_no_index_to_search(client, target, params):
+    # a pattern matching nothing has no shard for the sort to fail on
+    target = target.format(p=_uid("sa-none"))
+    if not target.endswith("*"):
+        params = {**params, "ignore_unavailable": "true"}
+    res = _s(client, target, {"sort": [{"firstPacket": {"order": "asc", "missing": "_last"}}]}, **params)
+    assert res["_shards"] == {"total": 0, "successful": 0, "skipped": 0, "failed": 0}
+    assert res["hits"]["total"] == {"value": 0, "relation": "eq"}
+    assert res["hits"]["hits"] == []
+
+
+def test_sort_unmapped_field_on_every_index_fails_the_search(client, corpus, index_factory):
+    other = index_factory(settings=SINGLE, mappings={"properties": {"solo": {"type": "long"}}})
+    _bulk_ids(client, other, {"m": {"solo": 7}})
+    err = _err(_search(client, f"{corpus},{other}", {"sort": [{"nope": "asc"}]}), 400,
+               "search_phase_execution_exception", "query_shard_exception")
+    assert err["reason"] == "all shards failed"
+    assert _root_reason(err) == "No mapping found for [nope] in order to sort on"
+
+
+def test_sort_partial_failure_names_the_sort_field(client, corpus, index_factory):
+    other = index_factory(settings=SINGLE, mappings={"properties": {"solo": {"type": "long"}}})
+    _bulk_ids(client, other, {"m": {"solo": 7}})
+    res = _s(client, f"{corpus},{other}", {"sort": [{"solo": "asc"}]})
+    assert res["_shards"]["failed"] == 1
+    failure = res["_shards"]["failures"][0]
+    assert failure["index"] == corpus
+    assert failure["reason"]["type"] == "query_shard_exception"
+    assert failure["reason"]["reason"] == "No mapping found for [solo] in order to sort on"
+    assert _ids(res) == ["m"]
+
+
+TEXT_SORT_REASON = "Text fields are not optimised for operations that require per-document field data"
+
+
+def _text_index(client, index_factory, shards=1, field="title"):
+    name = index_factory(settings={"number_of_shards": shards, "number_of_replicas": 0},
+                         mappings={"properties": {field: {"type": "text"}}})
+    _bulk_ids(client, name, {"m": {field: "x"}})
+    return name
+
+
+def test_sort_failure_on_every_index_lists_each_index(client, corpus, index_factory):
+    other = _text_index(client, index_factory)
+    err = _err(_search(client, f"{corpus},{other}", {"sort": [{"title": "asc"}]}), 400,
+               "search_phase_execution_exception", "illegal_argument_exception")
+    assert err["reason"] == "all shards failed"
+    assert len(err["root_cause"]) == 2
+    assert sorted(f["index"] for f in err["failed_shards"]) == sorted([corpus, other])
+    assert all(f["reason"]["reason"].startswith(TEXT_SORT_REASON) for f in err["failed_shards"])
+    # a cause that is not a shard's query error is wrapped once more
+    assert err["caused_by"]["type"] == "illegal_argument_exception"
+    assert err["caused_by"]["caused_by"]["reason"].startswith(TEXT_SORT_REASON)
+
+
+@pytest.mark.parametrize("shards,sort,phase", [
+    (1, [{"title": "asc"}], "query"),
+    (2, [{"title": "asc"}], "can_match"),
+    (2, ["_score", {"title": "asc"}], "query"),
+])
+def test_sort_failure_phase(client, index_factory, shards, sort, phase):
+    # a search over more than one shard sorted first on a field checks its
+    # shards before querying them
+    name = _text_index(client, index_factory, shards=shards)
+    err = _err(_search(client, name, {"sort": sort}), 400, "search_phase_execution_exception")
+    assert err["phase"] == phase
+
+
+def test_sort_partial_failure_disallowed_names_the_failed_index(client, corpus, index_factory):
+    other = _text_index(client, index_factory, field="n")
+    err = _err(_search(client, f"{corpus},{other}", {"sort": [{"n": "asc"}]}, allow_partial_search_results="false"),
+               400, "search_phase_execution_exception", "illegal_argument_exception")
+    assert err["reason"] == "Partial shards failure"
+    assert [f["index"] for f in err["failed_shards"]] == [other]
+    assert err["caused_by"]["type"] == "illegal_argument_exception"
+    assert err["caused_by"]["reason"].startswith(TEXT_SORT_REASON)
+
+
+@pytest.mark.parametrize("sort,reason", [
+    ([{"nope": "asc"}, {"title": "asc"}], "No mapping found for [nope] in order to sort on"),
+    ([{"title": "asc"}, {"nope": "asc"}], TEXT_SORT_REASON),
+    ([{"tag": {"order": "asc", "mode": "avg"}}], "we only support AVG, MEDIAN and SUM on number based fields"),
+    ([{"obj.b": {"order": "asc", "nested": {"path": "obj"}}}],
+     "[nested] nested object under path [obj] is not of nested type"),
+    ([{"obj.b": {"order": "asc", "nested": {"path": "tag"}}}], "[nested] failed to find nested object under path [tag]"),
+    ([{"_geo_distance": {"nope": [0, 0]}}], "failed to find mapper for [nope] for geo distance based sort"),
+])
+def test_sort_first_failing_sort_is_reported(client, corpus, sort, reason):
+    err = _err(_search(client, corpus, {"sort": sort}), 400, "search_phase_execution_exception")
+    assert _root_reason(err).startswith(reason)
+
+
+@pytest.mark.parametrize("field", ["n", "date"])
+def test_sort_mode_avg_on_numeric_and_date_fields(client, corpus, field):
+    res = _s(client, corpus, {"sort": [{field: {"order": "asc", "mode": "avg"}}]}, filter_path="hits.total")
+    assert res["hits"]["total"]["value"] == len(DOCS)
+
+
+@pytest.mark.parametrize("path,reason", [
+    ("obj", "failed to create query: [nested] nested object under path [obj] is not of nested type"),
+    ("tag", "failed to create query: [nested] failed to find nested object under path [tag]"),
+])
+def test_nested_query_path_not_nested(client, corpus, path, reason):
+    err = _err(_search(client, corpus, {"query": {"nested": {"path": path, "query": {"match_all": {}}}}}), 400)
+    assert _root_reason(err) == reason
+
+
+@pytest.mark.parametrize("path,status", [("tag", 200), ("obj", 400)])
+def test_nested_query_ignore_unmapped_on_a_path_not_nested(client, corpus, path, status):
+    # a leaf field is no object, so it counts as unmapped; an object is mapped
+    r = _search(client, corpus, {"query": {"nested": {"path": path, "ignore_unmapped": True,
+                                                     "query": {"match_all": {}}}}})
+    assert r.status_code == status, r.text
+
+
+def test_allow_partial_search_results_in_the_body_is_refused(client, corpus):
+    err = _err(_search(client, corpus, {"allow_partial_search_results": False}), 400, "parsing_exception")
+    assert err["reason"] == "Unknown key for a VALUE_BOOLEAN in [allow_partial_search_results]."
+
+
 def test_sort_on_text_field_rejected(client, corpus):
     err = _err(_search(client, corpus, {"sort": [{"title": "asc"}]}), 400,
                "search_phase_execution_exception", "illegal_argument_exception")

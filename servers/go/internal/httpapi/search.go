@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"net/url"
 	"slices"
 	"sort"
 	"strconv"
@@ -208,7 +209,7 @@ var searchBodyKeys = map[string]bool{
 	"search_after": true, "runtime_mappings": true, "indices_boost": true,
 	"stats": true, "track_total_hits": true, "rescore": true, "ext": true,
 	"derived": true,
-	"scroll":  true, "allow_no_indices": true, "allow_partial_search_results": true,
+	"scroll":  true, "allow_no_indices": true,
 	"ignore_unavailable": true, "expand_wildcards": true, "batched_reduce_size": true,
 	"ccs_minimize_roundtrips": true, "max_concurrent_shard_requests": true,
 	"pre_filter_shard_size": true, "request_cache": true, "routing": true,
@@ -792,8 +793,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		}
 		missingShardCount = len(missingLabels)
 		if missingShardCount > 0 {
-			allowPartial := !strings.EqualFold(urlQuery.Get("allow_partial_search_results"), "false")
-			if !allowPartial {
+			if !allowPartialResults(urlQuery) {
 				reason := fmt.Sprintf("Search rejected due to missing shards [%s]. Consider using `allow_partial_search_results` setting to bypass this error.", strings.Join(missingLabels, ", "))
 				writeJSON(w, 503, map[string]any{
 					"error": map[string]any{
@@ -854,38 +854,19 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 	aggFailedShards := 0
 	var aggShardFailures []any
 	if hasAggs && len(indices) > 0 {
-		kept := make([]*model.Index, 0, len(indices))
-		var failed []any
-		failedShardCount := 0
-		firstReason := ""
+		var failed []search.IndexFailure
 		for _, idx := range indices {
-			reason := aggs.FielddataFailureReason(aggSpec, idx, len(indices) > 1)
-			if reason == "" {
-				kept = append(kept, idx)
-				continue
+			if reason := aggs.FielddataFailureReason(aggSpec, idx, len(indices) > 1); reason != "" {
+				failed = append(failed, search.IndexFailure{Index: idx,
+					Cause: &apierr.Error{Type: "illegal_argument_exception", Reason: reason}})
 			}
-			if firstReason == "" {
-				firstReason = reason
-			}
-			failedShardCount += idx.NumShards()
-			failed = append(failed, ojson.Object{
-				{"shard", 0}, {"index", idx.Name}, {"node", model.NodeID},
-				{"reason", ojson.Object{{"type", "illegal_argument_exception"}, {"reason", reason}}},
-			})
 		}
 		if len(failed) > 0 {
-			allowPartial := body["allow_partial_search_results"] != false
-			if urlQuery.Has("allow_partial_search_results") {
-				allowPartial = urlQuery.Get("allow_partial_search_results") != "false"
-			}
-			if len(kept) == 0 || !allowPartial {
-				cause := &apierr.Error{Type: "illegal_argument_exception", Reason: firstReason}
-				writeError(w, &apierr.Error{Type: "search_phase_execution_exception", Status: 400,
-					Reason: "all shards failed", Phase: "query", RootCause: cause, CausedBy: cause})
+			if len(failed) == len(indices) || !allowPartialResults(urlQuery) {
+				writeError(w, search.IndexFailuresError(indices, failed, "query"))
 				return
 			}
-			indices = kept
-			aggFailedShards, aggShardFailures = failedShardCount, failed
+			indices, aggFailedShards, aggShardFailures = withoutFailedIndices(indices, failed, aggFailedShards, aggShardFailures)
 		}
 	}
 	typedAggs := urlQuery.Get("typed_keys") != "" && urlQuery.Get("typed_keys") != "false"
@@ -1405,68 +1386,27 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 	}
 	shards += aggFailedShards
 	failedShards := aggFailedShards
-	partialReason := ""
 	shardFailures := aggShardFailures
-	if sortedByField {
-		for _, sp := range searchSortSpecs {
-			if sp.Field == "_score" || sp.Field == "_doc" || sp.Field == "_id" || sp.Field == "_index" || sp.Field == "_script" || sp.Field == "_geo_distance" || sp.Field == "_shard_doc" {
-				continue
-			}
-			anyMapped := false
-			for _, idx := range indices {
-				if kerr := search.CheckKnnSort(idx, sp.Field); kerr != nil {
-					writeError(w, kerr)
-					return
-				}
-				if search.SortFieldMapped(idx, sp.Field) {
-					anyMapped = true
-					break
-				}
-			}
-			if !anyMapped && sp.Unmapped == "" {
-				reason := "No mapping found for [" + sp.Field + "] in order to sort on"
-				writeError(w, &apierr.Error{Type: "search_phase_execution_exception", Status: 400,
-					Reason: reason, Phase: "query",
-					RootCause: &apierr.Error{Type: "query_shard_exception", Reason: reason}})
+	// with no index to search there is no shard for a sort to fail on
+	if sortedByField && len(indices) > 0 {
+		failed, kerr := search.SortFailures(searchSortSpecs, indices)
+		if kerr != nil {
+			writeError(w, kerr)
+			return
+		}
+		if len(failed) > 0 {
+			if len(failed) == len(indices) || !allowPartialResults(urlQuery) {
+				writeError(w, search.SortFailureError(searchSortSpecs, indices, failed))
 				return
 			}
-			if !anyMapped || sp.Unmapped != "" {
-				continue
-			}
-			for _, idx := range indices {
-				if search.SortFieldMapped(idx, sp.Field) {
-					continue
+			indices, failedShards, shardFailures = withoutFailedIndices(indices, failed, failedShards, shardFailures)
+			kept := matched[:0]
+			for _, h := range matched {
+				if slices.Contains(indices, h.Idx) {
+					kept = append(kept, h)
 				}
-				failedShards++
-				partialReason = "No mapping found for [" + sp.Field + "] in order to sort on"
-				shardFailures = append(shardFailures, map[string]any{
-					"index":  idx.Name,
-					"shard":  0,
-					"reason": map[string]any{"type": "query_shard_exception", "reason": "No mapping found for [" + sp.Field + "] in order to sort on"},
-				})
-				kept := matched[:0]
-				for _, h := range matched {
-					if h.Idx != idx {
-						kept = append(kept, h)
-					}
-				}
-				matched = kept
 			}
-		}
-	}
-	if failedShards > 0 {
-		allowPartial := true
-		if v, ok := body["allow_partial_search_results"].(bool); ok {
-			allowPartial = v
-		}
-		if vals, has := urlQuery["allow_partial_search_results"]; has {
-			allowPartial = vals[0] != "false"
-		}
-		if !allowPartial {
-			writeError(w, &apierr.Error{Type: "search_phase_execution_exception", Status: 400,
-				Reason: partialReason, Phase: "query",
-				RootCause: &apierr.Error{Type: "query_shard_exception", Reason: partialReason}})
-			return
+			matched = kept
 		}
 	}
 	if sliceMax > 0 {
@@ -2372,6 +2312,28 @@ func jsonClauseEndPos(body []byte, key string) (int, int) {
 		}
 	}
 	return jsonKeyValuePos(body, key)
+}
+
+// allowPartialResults reads allow_partial_search_results, a URL parameter
+// only (a search body does not take it).
+func allowPartialResults(urlQuery url.Values) bool {
+	return urlQuery.Get("allow_partial_search_results") != "false"
+}
+
+// withoutFailedIndices drops the indices whose shards failed from a search
+// that goes on with the rest, adding their shards to the failures it reports.
+func withoutFailedIndices(indices []*model.Index, failed []search.IndexFailure, failedShards int, failures []any) ([]*model.Index, int, []any) {
+	kept := make([]*model.Index, 0, len(indices))
+	for _, idx := range indices {
+		if !slices.ContainsFunc(failed, func(f search.IndexFailure) bool { return f.Index == idx }) {
+			kept = append(kept, idx)
+		}
+	}
+	for _, f := range failed {
+		failedShards += f.Index.NumShards()
+		failures = append(failures, search.IndexFailureObject(f))
+	}
+	return kept, failedShards, failures
 }
 
 func writeQueryShardError(w http.ResponseWriter, idx *model.Index, cause *apierr.Error) {

@@ -181,6 +181,56 @@ func scriptQueryCompileError(idx *model.Index, se *ScriptError) *apierr.Error {
 	return &apierr.Error{Type: "script_exception", Status: 400, Reason: "script error", Shard: f}
 }
 
+// IndexFailure is the exception an index's shards failed with.
+type IndexFailure struct {
+	Index *model.Index
+	Cause *apierr.Error
+}
+
+// IndexFailuresError is the error of a search whose shards failed on the
+// indices in failed, one failure each: "all shards failed" when that is every
+// index searched, wrapping the first cause, or "Partial shards failure" (with
+// allow_partial_search_results=false).
+func IndexFailuresError(indices []*model.Index, failed []IndexFailure, phase string) *apierr.Error {
+	all := len(failed) == len(indices)
+	reason := "Partial shards failure"
+	if all {
+		reason = "all shards failed"
+	}
+	roots := make([]any, 0, len(failed))
+	perShard := make([]any, 0, len(failed))
+	var top ojson.Object
+	for i, f := range failed {
+		root, shard, t := shardExceptionObjects(f.Index, f.Cause)
+		roots = append(roots, root)
+		perShard = append(perShard, IndexFailureObject(f))
+		if i == 0 {
+			top = shard
+			if all {
+				top = t
+			}
+		}
+	}
+	body := ojson.Object{{"error", ojson.Object{
+		{"root_cause", roots},
+		{"type", "search_phase_execution_exception"},
+		{"reason", reason},
+		{"phase", phase},
+		{"grouped", true},
+		{"failed_shards", perShard},
+		{"caused_by", top},
+	}}, {"status", 400}}
+	return &apierr.Error{Type: "search_phase_execution_exception", Status: 400, Reason: reason,
+		Shard: &ShardFailure{Raw: body, Status: 400}}
+}
+
+// IndexFailureObject is an index's failure as _shards.failures and
+// failed_shards list it.
+func IndexFailureObject(f IndexFailure) ojson.Object {
+	_, shard, _ := shardExceptionObjects(f.Index, f.Cause)
+	return ojson.Object{{"shard", 0}, {"index", f.Index.Name}, {"node", model.NodeID}, {"reason", shard}}
+}
+
 // ShardError reports a non-script exception raised on the shard.
 func ShardError(idx *model.Index, e *apierr.Error) *apierr.Error {
 	if e.Shard != nil {
@@ -190,13 +240,25 @@ func ShardError(idx *model.Index, e *apierr.Error) *apierr.Error {
 	if status == 0 {
 		status = 400
 	}
-	obj := ojson.Object{{"type", e.Type}, {"reason", e.Reason}}
-	top := ojson.Object{{"type", e.Type}, {"reason", e.Reason}, {"caused_by", ojson.Object{{"type", e.Type}, {"reason", e.Reason}}}}
+	root, shard, top := shardExceptionObjects(idx, e)
 	if status == 404 {
-		top = obj
+		top = shard
 	}
-	f := &ShardFailure{Status: status, Index: idx.Name, Root: obj, Shard: obj, Top: top}
+	f := &ShardFailure{Status: status, Index: idx.Name, Root: root, Shard: shard, Top: top}
 	return &apierr.Error{Type: e.Type, Status: status, Reason: e.Reason, Shard: f}
+}
+
+// shardExceptionObjects renders an exception a shard failed with: as the
+// root cause, as the shard's failure reason, and as the search's caused_by.
+// A query_shard_exception names its index and is the cause itself; any other
+// exception reaches caused_by wrapped in one of its own type.
+func shardExceptionObjects(idx *model.Index, e *apierr.Error) (root, shard, top ojson.Object) {
+	obj := ojson.Object{{"type", e.Type}, {"reason", e.Reason}}
+	if e.Type == "query_shard_exception" {
+		obj = append(obj, ojson.KV{"index", idx.Name}, ojson.KV{"index_uuid", idx.UUID})
+		return obj, obj, obj
+	}
+	return obj, obj, ojson.Object{{"type", e.Type}, {"reason", e.Reason}, {"caused_by", obj}}
 }
 
 // ScriptFailure turns any script setup or execution error into a shard

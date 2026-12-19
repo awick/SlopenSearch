@@ -595,17 +595,11 @@ func (c *QueryCtx) evalNested(body any) (bool, float64, *apierr.Error) {
 		scoreMode = "avg"
 	}
 	ignoreUnmapped, _ := bm["ignore_unmapped"].(bool)
-	def, mapped := mapping.FieldDef(c.Idx, path)
-	if !mapped {
-		if ignoreUnmapped {
+	if reason, object := NestedPathFailure(c.Idx, path); reason != "" {
+		if ignoreUnmapped && !object {
 			return false, 0, nil
 		}
-		return false, 0, AllShardsFailed("query_shard_exception",
-			"failed to create query: [nested] failed to find nested object under path ["+path+"]")
-	}
-	if t, _ := def["type"].(string); t != "nested" {
-		return false, 0, AllShardsFailed("query_shard_exception",
-			"failed to create query: [nested] nested object under path ["+path+"] is not of nested type")
+		return false, 0, AllShardsFailed("query_shard_exception", "failed to create query: "+reason)
 	}
 	objects, ok := nestedObjectsForCtx(c, path)
 	if !ok || len(objects) == 0 {
@@ -661,6 +655,21 @@ func (c *QueryCtx) evalNested(body any) (bool, float64, *apierr.Error) {
 		return true, float64(float32(total / float64(count))), nil
 	}
 	return true, float64(float32(total / float64(count))), nil
+}
+
+// NestedPathFailure is why path does not name a nested object of idx, as
+// OpenSearch words it, or "" when it names one. object reports a path that
+// names an object that is not nested; any other path is unmapped.
+func NestedPathFailure(idx *model.Index, path string) (reason string, object bool) {
+	def, ok := mapping.FieldDef(idx, path)
+	t, _ := def["type"].(string)
+	switch {
+	case ok && t == "nested":
+		return "", false
+	case ok && (t == "object" || def["properties"] != nil):
+		return "[nested] nested object under path [" + path + "] is not of nested type", true
+	}
+	return "[nested] failed to find nested object under path [" + path + "]", false
 }
 
 func nestedObjectsForCtx(c *QueryCtx, path string) ([]map[string]any, bool) {

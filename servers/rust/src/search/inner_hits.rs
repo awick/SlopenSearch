@@ -497,6 +497,24 @@ pub(crate) fn build_collapse_inner_hits(
             .filter(|h| &collapse_value(&h.doc, field) == val)
             .collect();
         if !specs.is_empty() {
+            // each index the group's hits come from must build the sort (an
+            // unmapped field sorts as missing here)
+            let mut checked: Vec<&str> = Vec::new();
+            for h in &group {
+                if checked.contains(&h.idx_name) {
+                    continue;
+                }
+                checked.push(h.idx_name);
+                let idx = &store.indices[h.idx_name];
+                for sp in &specs {
+                    if sp.kind == 0 && sort_mapping_def(idx, &sp.field).is_none() {
+                        continue;
+                    }
+                    if let Some(e) = sort_index_failure(idx, sp) {
+                        return Err(sort_shard_error(&e.typ, &e.reason));
+                    }
+                }
+            }
             let mut keyed: Vec<(Vec<(bool, Value)>, &MultiHit)> = Vec::with_capacity(group.len());
             for h in group {
                 let mut cells = Vec::with_capacity(specs.len());

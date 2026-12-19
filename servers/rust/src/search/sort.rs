@@ -88,6 +88,60 @@ pub(crate) fn sort_parse_error(reason: &str) -> ApiError {
     e
 }
 
+/// The exception building `sp` fails with on an index's shards, None when it
+/// builds: an unmapped field (without unmapped_type) first, then the nested
+/// path, the sort mode and the field's type, in OpenSearch's order.
+pub(crate) fn sort_index_failure(idx: &Index, sp: &SortSpec) -> Option<ApiError> {
+    let fail = |typ: &str, reason: String| Some(ApiError::new(typ, &reason, 400));
+    if sp.kind == 6 {
+        let geo = mapping_field_def(idx, &sp.field).and_then(|d| d.get("type")).and_then(|t| t.as_str()) == Some("geo_point");
+        if !geo && !sp.geo_ignore {
+            return fail(
+                "illegal_argument_exception",
+                format!("failed to find mapper for [{}] for geo distance based sort", sp.field),
+            );
+        }
+        return None;
+    }
+    if sp.kind != 0 || sp.field.is_empty() {
+        return None;
+    }
+    let Some(def) = sort_mapping_def(idx, &sp.field) else {
+        if sp.unmapped_type.is_some() {
+            return None;
+        }
+        return fail("query_shard_exception", format!("No mapping found for [{}] in order to sort on", sp.field));
+    };
+    if let Some(path) = &sp.nested {
+        if let Some((reason, _)) = crate::search::eval_extra::nested_path_failure(idx, path) {
+            return fail("query_shard_exception", reason);
+        }
+    }
+    let ftype = def.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    if matches!(sp.mode.as_deref(), Some("avg" | "median" | "sum"))
+        // the types with numeric field data
+        && !(crate::mapping::fields::is_numeric_type_name(ftype) || matches!(ftype, "date" | "date_nanos" | "boolean"))
+    {
+        return fail("query_shard_exception", "we only support AVG, MEDIAN and SUM on number based fields".to_string());
+    }
+    let fielddata = def.get("fielddata").and_then(|v| v.as_bool()) == Some(true);
+    let doc_values = def.get("doc_values").and_then(|v| v.as_bool());
+    let reason = match ftype {
+        "text" | "match_only_text" if !fielddata => format!(
+            "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{}] in order to load field data by uninverting the inverted index. Note that this can use significant memory.",
+            sp.field
+        ),
+        "geo_shape" => "can't sort on geo_shape field without using specific sorting feature, like geo_distance".to_string(),
+        "rank_feature" | "rank_features" => "[rank_feature] fields do not support sorting, scripting or aggregating".to_string(),
+        _ if doc_values == Some(false) || (ftype == "binary" && doc_values != Some(true)) => format!(
+            "Can't load fielddata on [{}] because fielddata is unsupported on fields of type [{}]. Use doc values instead.",
+            sp.field, ftype
+        ),
+        _ => return None,
+    };
+    fail("illegal_argument_exception", reason)
+}
+
 pub(crate) fn sort_shard_error(typ: &str, reason: &str) -> ApiError {
     let mut e = ApiError::new(
         "search_phase_execution_exception",
@@ -97,7 +151,8 @@ pub(crate) fn sort_shard_error(typ: &str, reason: &str) -> ApiError {
     let cause = ApiError::new(typ, reason, 400);
     e.root_cause = Some(Box::new(cause.clone()));
     e.caused_by = Some(Box::new(cause));
-    e.field("lang", json!("painless"))
+    e.top_fields.insert("phase".into(), json!("query"));
+    e
 }
 
 pub(crate) fn parse_sort_specs(raw: Option<&Value>) -> Result<Vec<SortSpec>, ApiError> {
@@ -743,29 +798,8 @@ pub(crate) fn compute_sort_cell(store: &Store, h: &MultiHit, sp: &SortSpec) -> R
             .and_then(|d| d.get("fielddata"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-    if ftype == "binary" {
-        let reason = format!(
-            "Can't load fielddata on [{}] because fielddata is unsupported on fields of type [binary]. Use doc values instead.",
-            sp.field
-        );
-        return Err(sort_shard_error("illegal_argument_exception", &reason));
-    }
-    if ftype == "text" && !text_fielddata {
-        let reason = format!(
-            "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{}] in order to load field data by uninverting the inverted index. Note that this can use significant memory.",
-            sp.field
-        );
-        return Err(sort_shard_error("illegal_argument_exception", &reason));
-    }
     let mut vals: Vec<Value> = Vec::new();
     if let Some(path) = &sp.nested {
-        let nested_def = mapping_field_def(idx, path);
-        if nested_def.map(|d| d.get("type").and_then(|t| t.as_str()) == Some("nested")) != Some(true) {
-            return Err(sort_shard_error(
-                "query_shard_exception",
-                &format!("[nested] failed to find nested object under path [{}]", path),
-            ));
-        }
         vals = nested_sort_values(idx, &h.id, sp, path);
     } else if nested_missing {
         vals = vec![];
@@ -802,17 +836,6 @@ pub(crate) fn compute_sort_cell(store: &Store, h: &MultiHit, sp: &SortSpec) -> R
             return Ok((false, convert_sort_scalar(sp, &ftype, m)));
         }
         return Ok((true, sort_missing_sentinel(sp, &ftype, sp.desc)));
-    }
-    let numeric = matches!(ftype.as_str(), "integer" | "short" | "byte" | "long" | "float" | "double" | "half_float" | "scaled_float" | "unsigned_long");
-    if !numeric {
-        if let Some(mode) = &sp.mode {
-            if matches!(mode.as_str(), "avg" | "median" | "sum") {
-                return Err(sort_shard_error(
-                    "query_shard_exception",
-                    "we only support AVG, MEDIAN and SUM on number based fields",
-                ));
-            }
-        }
     }
     match apply_sort_mode(sp, &ftype, vals, sp.desc) {
         Some(v) => Ok((false, match sp.numeric_type.as_deref() {

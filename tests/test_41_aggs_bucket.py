@@ -2997,6 +2997,44 @@ def test_terms_on_text_field_fails_only_that_index(client, index_factory):
     assert r.json()["error"]["root_cause"] == [{"type": "illegal_argument_exception", "reason": TEXT_FIELDDATA_REASON}]
 
 
+def _one_doc_index(client, ftype):
+    return _make_index(client, {"properties": {"t": {"type": ftype}}}, [({"_id": "1"}, {"t": "x"})])
+
+
+def test_agg_failure_on_every_index_lists_each_index(client):
+    first, second = _one_doc_index(client, "text"), _one_doc_index(client, "text")
+    try:
+        r = _err(client, f"{first},{second}", {"x": {"terms": {"field": "t"}}})
+        assert r.status_code == 400, r.text
+        err = r.json()["error"]
+        assert err["reason"] == "all shards failed"
+        assert err["phase"] == "query"
+        assert len(err["root_cause"]) == 2
+        assert sorted(f["index"] for f in err["failed_shards"]) == sorted([first, second])
+        assert err["caused_by"]["caused_by"]["type"] == "illegal_argument_exception"
+    finally:
+        client.delete(f"/{first},{second}")
+
+
+def test_agg_failure_on_some_indices(client):
+    text, keyword = _one_doc_index(client, "text"), _one_doc_index(client, "keyword")
+    try:
+        aggs = {"x": {"terms": {"field": "t"}}}
+        r = _err(client, f"{text},{keyword}", aggs)
+        assert r.status_code == 200, r.text
+        res = r.json()
+        assert res["_shards"]["failed"] == 1
+        assert res["_shards"]["failures"][0]["index"] == text
+        assert _kc(res["aggregations"]["x"]["buckets"]) == [("x", 1)]
+        r = _err(client, f"{text},{keyword}", aggs, params={"allow_partial_search_results": "false"})
+        assert r.status_code == 400, r.text
+        err = r.json()["error"]
+        assert err["reason"] == "Partial shards failure"
+        assert [f["index"] for f in err["failed_shards"]] == [text]
+    finally:
+        client.delete(f"/{text},{keyword}")
+
+
 @pytest.mark.parametrize(
     "kind,expected",
     [
