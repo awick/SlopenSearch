@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"slopensearch/internal/apierr"
+	"slopensearch/internal/dates"
 	"slopensearch/internal/jsonv"
 	"slopensearch/internal/mapping"
 	"slopensearch/internal/model"
@@ -69,7 +70,7 @@ var catBaseParams = map[string]bool{
 	"expand_wildcards": true, "ignore_unavailable": true, "ts": true, "full_id": true,
 	"label": true, "index": true, "actions": true, "detailed": true, "group_by": true,
 	"node_id": true, "pri": true, "name": true, "health": true, "include_unloaded_segments": true,
-	"error_trace": true, "filter_path": true, "source": true,
+	"error_trace": true, "filter_path": true, "source": true, "time": true,
 }
 
 func (s *Server) handleCat(w http.ResponseWriter, r *http.Request, rest []string) {
@@ -112,6 +113,7 @@ func (s *Server) handleCat(w http.ResponseWriter, r *http.Request, rest []string
 	case "segments":
 	case "allocation":
 	case "recovery":
+		known["active_only"] = true
 	case "templates":
 	case "nodeattrs":
 	case "plugins":
@@ -572,6 +574,8 @@ func (s *Server) writeCatHelp(w http.ResponseWriter, r *http.Request, endpoint s
 		cols = catAliasesColumns()
 	case "shards":
 		cols = catShardsColumns()
+	case "recovery":
+		cols = catRecoveryColumns()
 	default:
 		cols = []catCol{{key: "help", aliases: []string{}, desc: endpoint + " help"}}
 	}
@@ -689,6 +693,31 @@ func formatCatBytes(n int64, unit string) string {
 		return trimFloat(float64(n)/(1024*1024)) + "mb"
 	}
 	return trimFloat(float64(n)/(1024*1024*1024)) + "gb"
+}
+
+// catTimeUnits are the units a cat time parameter takes; another value leaves
+// the default formatting.
+var catTimeUnits = map[string]time.Duration{
+	"nanos": time.Nanosecond, "micros": time.Microsecond, "ms": time.Millisecond,
+	"s": time.Second, "m": time.Minute, "h": time.Hour, "d": 24 * time.Hour,
+}
+
+// formatCatTime formats a cat time value as OpenSearch does: a whole number in
+// the time parameter's unit, or else in the largest unit it has one of ("0s"
+// when zero).
+func formatCatTime(d time.Duration, unit string) string {
+	if u, ok := catTimeUnits[unit]; ok {
+		return strconv.FormatInt(int64(d/u), 10)
+	}
+	if d == 0 {
+		return "0s"
+	}
+	for _, name := range []string{"d", "h", "m", "s", "ms", "micros"} {
+		if u := catTimeUnits[name]; d >= u {
+			return trimFloat(float64(d)/float64(u)) + name
+		}
+	}
+	return strconv.FormatInt(int64(d), 10) + "nanos"
 }
 
 func trimFloat(f float64) string {
@@ -1211,31 +1240,41 @@ func (s *Server) catAllocation(r *http.Request) ([]catCol, []catRow, *apierr.Err
 	return cols, rows, nil
 }
 
-func (s *Server) catRecovery(r *http.Request, spec string) ([]catCol, []catRow, *apierr.Error) {
-	cols := []catCol{
+func catRecoveryColumns() []catCol {
+	return []catCol{
 		{key: "index", aliases: []string{"i", "idx"}, desc: "index name"},
 		{key: "shard", aliases: []string{"s", "sh"}, desc: "shard name", numeric: true},
-		{key: "start_time", aliases: []string{"st"}, desc: "start time"},
-		{key: "time", aliases: []string{"t"}, desc: "recovery time"},
+		{key: "start_time", aliases: []string{"start"}, desc: "recovery start time", noDefault: true},
+		{key: "start_time_millis", aliases: []string{"start_millis"}, desc: "recovery start time in epoch milliseconds", noDefault: true},
+		{key: "stop_time", aliases: []string{"stop"}, desc: "recovery stop time", noDefault: true},
+		{key: "stop_time_millis", aliases: []string{"stop_millis"}, desc: "recovery stop time in epoch milliseconds", noDefault: true},
+		{key: "time", aliases: []string{"t", "ti"}, desc: "recovery time"},
 		{key: "type", aliases: []string{"ty"}, desc: "recovery type"},
-		{key: "stage", aliases: []string{"sg"}, desc: "recovery stage"},
+		{key: "stage", aliases: []string{"st"}, desc: "recovery stage"},
 		{key: "source_host", aliases: []string{"shost"}, desc: "source host"},
-		{key: "source_node", aliases: []string{"snode"}, desc: "source node"},
+		{key: "source_node", aliases: []string{"snode"}, desc: "source node name"},
 		{key: "target_host", aliases: []string{"thost"}, desc: "target host"},
-		{key: "target_node", aliases: []string{"tnode"}, desc: "target node"},
+		{key: "target_node", aliases: []string{"tnode"}, desc: "target node name"},
 		{key: "repository", aliases: []string{"rep"}, desc: "repository"},
 		{key: "snapshot", aliases: []string{"snap"}, desc: "snapshot"},
-		{key: "files", aliases: []string{"f"}, desc: "files", numeric: true},
+		{key: "files", aliases: []string{"f"}, desc: "number of files to recover", numeric: true},
 		{key: "files_recovered", aliases: []string{"fr"}, desc: "files recovered", numeric: true},
-		{key: "files_percent", aliases: []string{"fp"}, desc: "files percent"},
-		{key: "files_total", aliases: []string{"ft"}, desc: "files total", numeric: true},
-		{key: "bytes", aliases: []string{"b"}, desc: "bytes", numeric: true},
+		{key: "files_percent", aliases: []string{"fp"}, desc: "percent of files recovered"},
+		{key: "files_total", aliases: []string{"tf"}, desc: "total number of files", numeric: true},
+		{key: "bytes", aliases: []string{"b"}, desc: "number of bytes to recover", numeric: true},
 		{key: "bytes_recovered", aliases: []string{"br"}, desc: "bytes recovered", numeric: true},
-		{key: "bytes_percent", aliases: []string{"bp"}, desc: "bytes percent"},
-		{key: "bytes_total", aliases: []string{"bt"}, desc: "bytes total", numeric: true},
-		{key: "translog_ops", aliases: []string{"to"}, desc: "translog ops", numeric: true},
+		{key: "bytes_percent", aliases: []string{"bp"}, desc: "percent of bytes recovered"},
+		{key: "bytes_total", aliases: []string{"tb"}, desc: "total number of bytes", numeric: true},
+		{key: "translog_ops", aliases: []string{"to"}, desc: "number of translog ops to recover", numeric: true},
 		{key: "translog_ops_recovered", aliases: []string{"tor"}, desc: "translog ops recovered", numeric: true},
-		{key: "translog_ops_percent", aliases: []string{"top"}, desc: "translog ops percent"},
+		{key: "translog_ops_percent", aliases: []string{"top"}, desc: "percent of translog ops recovered"},
+	}
+}
+
+func (s *Server) catRecovery(r *http.Request, spec string) ([]catCol, []catRow, *apierr.Error) {
+	cols := catRecoveryColumns()
+	if err := strictBoolParam(r, "active_only"); err != nil {
+		return nil, nil, err
 	}
 	defer s.lockAllIndicesRead()()
 	indices, apiErr := s.resolveIndices(spec, resolveOpts{missing404: true})
@@ -1243,20 +1282,29 @@ func (s *Server) catRecovery(r *http.Request, spec string) ([]catCol, []catRow, 
 		return nil, nil, apiErr
 	}
 	rows := []catRow{}
+	// every shard recovered from an empty store when its index was created:
+	// none is still recovering
+	if paramBool(r, "active_only") {
+		return cols, rows, nil
+	}
+	bytes := formatCatBytes(0, r.URL.Query().Get("bytes"))
 	for _, idx := range indices {
 		if idx.Closed {
 			continue
 		}
+		created := dates.FormatEpochMillis(idx.CreationDate)
+		millis := strconv.FormatInt(idx.CreationDate, 10)
 		for i := 0; i < idx.NumShards(); i++ {
 			row := catRow{values: map[string]any{
 				"index": idx.Name, "shard": strconv.Itoa(i),
-				"start_time": "2026-01-01T00:00:00.000Z", "time": "0ms",
+				"start_time": created, "start_time_millis": millis,
+				"stop_time": created, "stop_time_millis": millis, "time": formatCatTime(0, r.URL.Query().Get("time")),
 				"type": "empty_store", "stage": "done",
-				"source_host": "-", "source_node": "-",
+				"source_host": "n/a", "source_node": "n/a",
 				"target_host": nodeHost, "target_node": model.NodeName,
-				"repository": "-", "snapshot": "-",
-				"files": "0", "files_recovered": "0", "files_percent": "100.0%", "files_total": "0",
-				"bytes": "0", "bytes_recovered": "0", "bytes_percent": "100.0%", "bytes_total": "0",
+				"repository": "n/a", "snapshot": "n/a",
+				"files": "0", "files_recovered": "0", "files_percent": "0.0%", "files_total": "0",
+				"bytes": bytes, "bytes_recovered": bytes, "bytes_percent": "0.0%", "bytes_total": bytes,
 				"translog_ops": "0", "translog_ops_recovered": "0", "translog_ops_percent": "100.0%",
 			}}
 			rows = append(rows, row)
@@ -1334,7 +1382,7 @@ func (s *Server) catTasks(r *http.Request) ([]catCol, []catRow) {
 			"type":         t["type"],
 			"start_time":   time.UnixMilli(nowMillis()).UTC().Format("15:04:05"),
 			"timestamp":    strconv.FormatInt(nowMillis(), 10),
-			"running_time": "1ms",
+			"running_time": formatCatTime(time.Millisecond, r.URL.Query().Get("time")),
 			"ip":           nodeHost,
 			"node":         model.NodeName,
 		}}

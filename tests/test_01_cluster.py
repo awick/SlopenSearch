@@ -1,3 +1,5 @@
+import datetime
+import re
 import uuid
 
 import pytest
@@ -1961,6 +1963,131 @@ def test_cat_recovery(client, env):
         {"index": env["green"], "shard": "0", "type": "empty_store", "stage": "done"},
         {"index": env["green"], "shard": "1", "type": "empty_store", "stage": "done"},
     ]
+
+
+CAT_RECOVERY_HELP = [
+    ["index", "i,idx", "index name"],
+    ["shard", "s,sh", "shard name"],
+    ["start_time", "start", "recovery start time"],
+    ["start_time_millis", "start_millis", "recovery start time in epoch milliseconds"],
+    ["stop_time", "stop", "recovery stop time"],
+    ["stop_time_millis", "stop_millis", "recovery stop time in epoch milliseconds"],
+    ["time", "t,ti", "recovery time"],
+    ["type", "ty", "recovery type"],
+    ["stage", "st", "recovery stage"],
+    ["source_host", "shost", "source host"],
+    ["source_node", "snode", "source node name"],
+    ["target_host", "thost", "target host"],
+    ["target_node", "tnode", "target node name"],
+    ["repository", "rep", "repository"],
+    ["snapshot", "snap", "snapshot"],
+    ["files", "f", "number of files to recover"],
+    ["files_recovered", "fr", "files recovered"],
+    ["files_percent", "fp", "percent of files recovered"],
+    ["files_total", "tf", "total number of files"],
+    ["bytes", "b", "number of bytes to recover"],
+    ["bytes_recovered", "br", "bytes recovered"],
+    ["bytes_percent", "bp", "percent of bytes recovered"],
+    ["bytes_total", "tb", "total number of bytes"],
+    ["translog_ops", "to", "number of translog ops to recover"],
+    ["translog_ops_recovered", "tor", "translog ops recovered"],
+    ["translog_ops_percent", "top", "percent of translog ops recovered"],
+]
+CAT_RECOVERY_TIMES = ["start_time", "start_time_millis", "stop_time", "stop_time_millis"]
+
+
+@pytest.mark.parametrize("value", ["true", ""])
+def test_cat_recovery_active_only_leaves_out_finished_recoveries(client, env, value):
+    r = client.get(f"/_cat/recovery/{env['green']}", params={"format": "json", "active_only": value})
+    assert r.status_code == 200, r.text
+    assert r.json() == []
+    r = client.get("/_cat/recovery", params={"active_only": value})
+    assert r.status_code == 200, r.text
+    assert r.text == ""
+
+
+def test_cat_recovery_active_only_false_lists_every_recovery(client, env):
+    rows = client.get(f"/_cat/recovery/{env['green']}",
+                      params={"format": "json", "h": "index,shard,stage", "s": "shard", "active_only": "false"}).json()
+    assert rows == [
+        {"index": env["green"], "shard": "0", "stage": "done"},
+        {"index": env["green"], "shard": "1", "stage": "done"},
+    ]
+
+
+def test_cat_recovery_active_only_bad_value(client, env):
+    r = client.get(f"/_cat/recovery/{env['green']}", params={"active_only": "maybe"})
+    assert r.status_code == 400
+    assert r.json()["error"]["type"] == "illegal_argument_exception"
+    assert _err_reason(r) == "Failed to parse value [maybe] as only [true] or [false] are allowed."
+
+
+def test_cat_recovery_help(client):
+    r = client.get("/_cat/recovery", params={"help": "true"})
+    assert r.status_code == 200
+    assert [[c.strip() for c in line.split("|")] for line in r.text.splitlines()] == CAT_RECOVERY_HELP
+
+
+def test_cat_recovery_default_columns(client, env):
+    r = client.get(f"/_cat/recovery/{env['green']}", params={"v": "true"})
+    assert _header(r.text) == [c[0] for c in CAT_RECOVERY_HELP if c[0] not in CAT_RECOVERY_TIMES]
+
+
+def test_cat_recovery_times(client, env):
+    rows = client.get(f"/_cat/recovery/{env['green']}",
+                      params={"format": "json", "h": ",".join(CAT_RECOVERY_TIMES)}).json()
+    created = int(client.get(f"/_cat/indices/{env['green']}",
+                             params={"format": "json", "h": "creation.date"}).json()[0]["creation.date"])
+    for row in rows:
+        start, stop = int(row["start_time_millis"]), int(row["stop_time_millis"])
+        assert created <= start <= stop < created + 60_000
+        for key, millis in (("start_time", start), ("stop_time", stop)):
+            iso = datetime.datetime.fromtimestamp(millis / 1000, datetime.timezone.utc)
+            assert row[key] == iso.strftime("%Y-%m-%dT%H:%M:%S.") + f"{millis % 1000:03d}Z"
+
+
+def test_cat_recovery_empty_store_values(client, env):
+    rows = client.get(f"/_cat/recovery/{env['green']}", params={"format": "json", "s": "shard"}).json()
+    assert len(rows) == 2
+    for row in rows:
+        assert {k: row[k] for k in ("type", "stage", "source_host", "source_node", "repository", "snapshot")} == {
+            "type": "empty_store", "stage": "done", "source_host": "n/a", "source_node": "n/a",
+            "repository": "n/a", "snapshot": "n/a"}
+        assert {k: v for k, v in row.items() if k.startswith(("files", "bytes", "translog"))} == {
+            "files": "0", "files_recovered": "0", "files_percent": "0.0%", "files_total": "0",
+            "bytes": "0b", "bytes_recovered": "0b", "bytes_percent": "0.0%", "bytes_total": "0b",
+            "translog_ops": "0", "translog_ops_recovered": "0", "translog_ops_percent": "100.0%"}
+    rows = client.get(f"/_cat/recovery/{env['green']}",
+                      params={"format": "json", "h": "bytes,bytes_recovered,bytes_total", "bytes": "b"}).json()
+    assert rows[0] == {"bytes": "0", "bytes_recovered": "0", "bytes_total": "0"}
+
+
+CAT_TIME_ENDPOINTS = ["recovery", "indices", "nodes", "tasks", "pending_tasks", "thread_pool", "shards", "health",
+                      "allocation", "segments", "count", "cluster_manager", "nodeattrs", "repositories",
+                      "fielddata", "plugins", "templates", "aliases"]
+
+
+@pytest.mark.parametrize("endpoint", CAT_TIME_ENDPOINTS)
+def test_cat_takes_a_time_unit(client, endpoint):
+    r = client.get(f"/_cat/{endpoint}", params={"time": "s", "format": "json"})
+    assert r.status_code == 200, r.text
+
+
+@pytest.mark.parametrize("unit", ["d", "h", "m"])
+def test_cat_recovery_time_in_a_unit(client, env, unit):
+    rows = client.get(f"/_cat/recovery/{env['green']}", params={"format": "json", "h": "time", "time": unit}).json()
+    assert rows and all(row["time"] == "0" for row in rows)
+
+
+@pytest.mark.parametrize("unit", ["", "MS", "seconds", "1s"])
+def test_cat_recovery_time_unknown_unit_is_the_default(client, env, unit):
+    rows = client.get(f"/_cat/recovery/{env['green']}", params={"format": "json", "h": "time", "time": unit}).json()
+    assert rows and all(re.fullmatch(r"\d+(\.\d)?(nanos|micros|ms|s|m|h|d)", row["time"]) for row in rows)
+
+
+def test_cat_tasks_running_time_in_a_unit(client):
+    rows = client.get("/_cat/tasks", params={"format": "json", "h": "running_time", "time": "nanos"}).json()
+    assert rows and all(row["running_time"].isdigit() for row in rows)
 
 
 def test_cat_segments(client, env):

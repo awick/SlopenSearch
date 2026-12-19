@@ -20,7 +20,7 @@ fn cat_base_params() -> Vec<&'static str> {
         "cluster_manager_timeout", "master_timeout", "expand_wildcards", "ignore_unavailable",
         "ts", "full_id", "label", "index", "actions", "detailed", "group_by", "node_id",
         "pri", "name", "health", "include_unloaded_segments", "error_trace", "filter_path",
-        "source",
+        "source", "time",
     ]
 }
 
@@ -441,6 +441,36 @@ fn format_cat_bytes(n: i64, unit: &str) -> String {
     format!("{}gb", trim_float(n as f64 / (1024.0 * 1024.0 * 1024.0)))
 }
 
+/// The units a cat time parameter takes, in nanoseconds, largest first;
+/// another value leaves the default formatting.
+const CAT_TIME_UNITS: &[(&str, u64)] = &[
+    ("d", 86_400_000_000_000),
+    ("h", 3_600_000_000_000),
+    ("m", 60_000_000_000),
+    ("s", 1_000_000_000),
+    ("ms", 1_000_000),
+    ("micros", 1_000),
+    ("nanos", 1),
+];
+
+/// Formats a cat time value as OpenSearch does: a whole number in the time
+/// parameter's unit, or else in the largest unit it has one of ("0s" when
+/// zero).
+fn format_cat_time(d: std::time::Duration, unit: &str) -> String {
+    let nanos = d.as_nanos() as u64;
+    if let Some((_, u)) = CAT_TIME_UNITS.iter().find(|(name, _)| *name == unit) {
+        return (nanos / u).to_string();
+    }
+    if nanos == 0 {
+        return "0s".to_string();
+    }
+    let (name, u) = CAT_TIME_UNITS.iter().find(|(_, u)| nanos >= *u).unwrap_or(&("nanos", 1));
+    if *u == 1 {
+        return format!("{}nanos", nanos);
+    }
+    format!("{}{}", trim_float(nanos as f64 / *u as f64), name)
+}
+
 fn trim_float(f: f64) -> String {
     let s = format!("{:.1}", f);
     s.strip_suffix(".0").map(|x| x.to_string()).unwrap_or(s)
@@ -507,8 +537,9 @@ pub fn handle_cat(store: &mut Store, req: &Req, rest: &[String]) -> Response {
             known.push("timestamp");
         }
         "thread_pool" => known.push("size"),
+        "recovery" => known.push("active_only"),
         "shards" | "nodes" | "cluster_manager" | "master" | "aliases" | "count" | "segments"
-        | "allocation" | "recovery" | "templates" | "nodeattrs" | "plugins" | "pending_tasks"
+        | "allocation" | "templates" | "nodeattrs" | "plugins" | "pending_tasks"
         | "repositories" | "fielddata" | "tasks" => {}
         _ => return no_handler(&req.method, &req.path),
     }
@@ -645,7 +676,7 @@ pub fn handle_cat(store: &mut Store, req: &Req, rest: &[String]) -> Response {
             api_err = e;
         }
         "recovery" => {
-            let (c, r, e) = cat_recovery(store, &spec);
+            let (c, r, e) = cat_recovery(store, req, &spec);
             cols = c;
             rows = r;
             api_err = e;
@@ -732,6 +763,7 @@ fn write_cat_help(endpoint: &str) -> Response {
         "health" => cat_health_columns(),
         "aliases" => cat_aliases_columns(),
         "shards" => cat_shards_columns(),
+        "recovery" => cat_recovery_columns(),
         _ => {
             let mut buf = String::new();
             buf.push_str(&pad_right("help", 22));
@@ -1391,63 +1423,90 @@ fn cat_allocation(store: &Store, req: &Req) -> (Vec<CatCol>, Vec<CatRow>, Option
     (cols, rows, None)
 }
 
-fn cat_recovery(store: &Store, spec: &str) -> (Vec<CatCol>, Vec<CatRow>, Option<ApiError>) {
-    let cols = vec![
+fn cat_recovery_columns() -> Vec<CatCol> {
+    vec![
         col("index", &["i", "idx"], "index name"),
         ncol("shard", &["s", "sh"], "shard name"),
-        col("start_time", &["st"], "start time"),
-        col("time", &["t"], "recovery time"),
+        col_nd("start_time", &["start"], "recovery start time"),
+        col_nd("start_time_millis", &["start_millis"], "recovery start time in epoch milliseconds"),
+        col_nd("stop_time", &["stop"], "recovery stop time"),
+        col_nd("stop_time_millis", &["stop_millis"], "recovery stop time in epoch milliseconds"),
+        col("time", &["t", "ti"], "recovery time"),
         col("type", &["ty"], "recovery type"),
-        col("stage", &["sg"], "recovery stage"),
+        col("stage", &["st"], "recovery stage"),
         col("source_host", &["shost"], "source host"),
-        col("source_node", &["snode"], "source node"),
+        col("source_node", &["snode"], "source node name"),
         col("target_host", &["thost"], "target host"),
-        col("target_node", &["tnode"], "target node"),
+        col("target_node", &["tnode"], "target node name"),
         col("repository", &["rep"], "repository"),
         col("snapshot", &["snap"], "snapshot"),
-        ncol("files", &["f"], "files"),
+        ncol("files", &["f"], "number of files to recover"),
         ncol("files_recovered", &["fr"], "files recovered"),
-        col("files_percent", &["fp"], "files percent"),
-        ncol("files_total", &["ft"], "files total"),
-        ncol("bytes", &["b"], "bytes"),
+        col("files_percent", &["fp"], "percent of files recovered"),
+        ncol("files_total", &["tf"], "total number of files"),
+        ncol("bytes", &["b"], "number of bytes to recover"),
         ncol("bytes_recovered", &["br"], "bytes recovered"),
-        col("bytes_percent", &["bp"], "bytes percent"),
-        ncol("bytes_total", &["bt"], "bytes total"),
-        ncol("translog_ops", &["to"], "translog ops"),
+        col("bytes_percent", &["bp"], "percent of bytes recovered"),
+        ncol("bytes_total", &["tb"], "total number of bytes"),
+        ncol("translog_ops", &["to"], "number of translog ops to recover"),
         ncol("translog_ops_recovered", &["tor"], "translog ops recovered"),
-        col("translog_ops_percent", &["top"], "translog ops percent"),
-    ];
+        col("translog_ops_percent", &["top"], "percent of translog ops recovered"),
+    ]
+}
+
+fn cat_recovery(store: &Store, req: &Req, spec: &str) -> (Vec<CatCol>, Vec<CatRow>, Option<ApiError>) {
+    let cols = cat_recovery_columns();
+    let active_only = match req.param("active_only").map(crate::errors::strict_bool) {
+        Some(Err(e)) => return (cols, vec![], Some(e)),
+        Some(Ok(v)) => v,
+        None => false,
+    };
     let indices = match resolve_indices(store, spec, true, false, false) {
         Ok(i) => i,
         Err(e) => return (cols, vec![], Some(e)),
     };
     let mut rows: Vec<CatRow> = vec![];
+    // every shard recovered from an empty store when its index was created:
+    // none is still recovering
+    if active_only {
+        return (cols, rows, None);
+    }
+    let unit = req.param("bytes").unwrap_or("");
+    let bytes = format_cat_bytes(0, unit);
     for idx in &indices {
         if idx.closed {
             continue;
         }
+        let created = format_utc_millis(idx.creation_date);
+        let millis = idx.creation_date.to_string();
         for i in 0..idx.num_shards() {
             let mut values = Map::new();
             values.insert("index".into(), json!(idx.name));
             values.insert("shard".into(), json!(i.to_string()));
-            values.insert("start_time".into(), json!("2026-01-01T00:00:00.000Z"));
-            values.insert("time".into(), json!("0ms"));
+            values.insert("start_time".into(), json!(created));
+            values.insert("start_time_millis".into(), json!(millis));
+            values.insert("stop_time".into(), json!(created));
+            values.insert("stop_time_millis".into(), json!(millis));
+            values.insert(
+                "time".into(),
+                json!(format_cat_time(std::time::Duration::ZERO, req.param_or("time", "").as_str())),
+            );
             values.insert("type".into(), json!("empty_store"));
             values.insert("stage".into(), json!("done"));
-            values.insert("source_host".into(), json!("-"));
-            values.insert("source_node".into(), json!("-"));
+            values.insert("source_host".into(), json!("n/a"));
+            values.insert("source_node".into(), json!("n/a"));
             values.insert("target_host".into(), json!(NODE_HOST));
             values.insert("target_node".into(), json!(NODE_NAME));
-            values.insert("repository".into(), json!("-"));
-            values.insert("snapshot".into(), json!("-"));
+            values.insert("repository".into(), json!("n/a"));
+            values.insert("snapshot".into(), json!("n/a"));
             values.insert("files".into(), json!("0"));
             values.insert("files_recovered".into(), json!("0"));
-            values.insert("files_percent".into(), json!("100.0%"));
+            values.insert("files_percent".into(), json!("0.0%"));
             values.insert("files_total".into(), json!("0"));
-            values.insert("bytes".into(), json!("0"));
-            values.insert("bytes_recovered".into(), json!("0"));
-            values.insert("bytes_percent".into(), json!("100.0%"));
-            values.insert("bytes_total".into(), json!("0"));
+            values.insert("bytes".into(), json!(bytes));
+            values.insert("bytes_recovered".into(), json!(bytes));
+            values.insert("bytes_percent".into(), json!("0.0%"));
+            values.insert("bytes_total".into(), json!(bytes));
             values.insert("translog_ops".into(), json!("0"));
             values.insert("translog_ops_recovered".into(), json!("0"));
             values.insert("translog_ops_percent".into(), json!("100.0%"));
@@ -1545,7 +1604,10 @@ fn cat_tasks(req: &Req) -> (Vec<CatCol>, Vec<CatRow>) {
         values.insert("type".into(), t.get("type").cloned().unwrap_or(Value::Null));
         values.insert("start_time".into(), json!(time_of_day()));
         values.insert("timestamp".into(), json!(now.to_string()));
-        values.insert("running_time".into(), json!("1ms"));
+        values.insert(
+            "running_time".into(),
+            json!(format_cat_time(std::time::Duration::from_millis(1), req.param_or("time", "").as_str())),
+        );
         values.insert("ip".into(), json!(NODE_HOST));
         values.insert("node".into(), json!(NODE_NAME));
         values.insert(
