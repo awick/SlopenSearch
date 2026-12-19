@@ -9,7 +9,7 @@ import (
 
 	"slopensearch/internal/apierr"
 	"slopensearch/internal/mapping"
-	"slopensearch/internal/search"
+	"slopensearch/internal/wildcard"
 )
 
 func fieldCapsCollect(props map[string]any, prefix string, out map[string]map[string]any) {
@@ -141,9 +141,9 @@ func (s *Server) handleFieldCaps(w http.ResponseWriter, r *http.Request, indexSp
 	}
 	selected := map[string]bool{}
 	for _, pat := range requested {
-		if strings.ContainsAny(pat, "*?") {
+		if strings.ContainsRune(pat, '*') {
 			for name := range union {
-				if search.WildcardMatch(pat, name) {
+				if wildcard.Match(pat, name) {
 					selected[name] = true
 				}
 			}

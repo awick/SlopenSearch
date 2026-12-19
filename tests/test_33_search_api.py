@@ -2769,6 +2769,19 @@ def test_field_caps_wildcard(client, corpus):
     assert set(body["fields"]) == {"title", "title.raw", "tag"}
 
 
+@pytest.mark.parametrize(("pattern", "expected"), [
+    ("field?", {"field?"}),
+    ("field?*", {"field?", "field?variant"}),
+])
+def test_field_caps_treats_question_mark_as_literal(client, index_factory, pattern, expected):
+    name = index_factory(mappings={"properties": {
+        field: {"type": "keyword"}
+        for field in ("field?", "field?variant", "field1", "field1variant")
+    }})
+    body = _ok(client.get(f"/{name}/_field_caps", params={"fields": pattern}))
+    assert set(body["fields"]) == expected
+
+
 @pytest.mark.parametrize("include_unmapped", [False, True])
 def test_field_caps_merges_capabilities_by_type(client, index_factory, include_unmapped):
     suffix = uuid.uuid4().hex[:8]

@@ -4037,15 +4037,14 @@ pub fn handle_field_caps(store: &mut Store, req: &Req, name: &str) -> Response {
     let mut selected: Vec<String> = vec![];
     let mut sel_meta: Vec<&str> = vec![];
     for p in &patterns {
-        if p.contains('*') || p.contains('?') {
-            let re = wildcard_regex(p);
+        if p.contains('*') {
             for f in &all_fields {
-                if re.is_match(f) && !selected.contains(f) {
+                if crate::resp::glob_match(p, f) && !selected.contains(f) {
                     selected.push(f.clone());
                 }
             }
             for (m, _) in &metadata {
-                if re.is_match(m) && !sel_meta.contains(m) {
+                if crate::resp::glob_match(p, m) && !sel_meta.contains(m) {
                     sel_meta.push(m);
                 }
             }
