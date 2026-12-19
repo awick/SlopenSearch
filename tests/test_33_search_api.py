@@ -2832,6 +2832,26 @@ def test_field_caps_metadata_fields(client, corpus):
     assert f["_routing"] == {"_routing": {"type": "_routing", "searchable": True, "aggregatable": False}}
 
 
+def test_field_caps_reports_builtin_metadata_fields(client, index_factory):
+    plain = index_factory(mappings={"properties": {"tag": {"type": "keyword"}}})
+    configured = index_factory(mappings={
+        "_field_names": {"enabled": False},
+        "_source": {"enabled": False},
+        "properties": {"items": {"type": "nested", "properties": {"tag": {"type": "keyword"}}}},
+    })
+    r = client.get(f"/{plain},{configured}/_field_caps", params={
+        "fields": "_*", "include_unmapped": "true",
+    })
+    fields = _ok(r)["fields"]
+    for name in ("_ignored", "_field_names", "_nested_path"):
+        assert fields[name] == {name: {"type": name, "searchable": True, "aggregatable": False}}
+    for name in ("_data_stream_timestamp", "_feature", "_version"):
+        assert fields[name] == {name: {"type": name, "searchable": False, "aggregatable": False}}
+    assert fields["_doc_count"] == {
+        "long": {"type": "long", "searchable": False, "aggregatable": False},
+    }
+
+
 def test_field_caps_fielddata_and_alias_capabilities(client, index_factory):
     enabled = index_factory(mappings={"properties": {
         "content": {"type": "text", "fielddata": True},

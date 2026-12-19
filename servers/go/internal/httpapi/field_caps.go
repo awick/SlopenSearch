@@ -38,11 +38,18 @@ func fieldCapsCollect(props map[string]any, prefix string, out map[string]map[st
 
 func fieldCapsMetadata() map[string]map[string]any {
 	return map[string]map[string]any{
-		"_id":      {"type": "_id"},
-		"_index":   {"type": "_index"},
-		"_source":  {"type": "_source"},
-		"_seq_no":  {"type": "_seq_no"},
-		"_routing": {"type": "_routing"},
+		"_data_stream_timestamp": {"type": "_data_stream_timestamp", "index": false, "doc_values": false},
+		"_doc_count":             {"type": "long", "index": false, "doc_values": false},
+		"_feature":               {"type": "_feature", "index": false, "doc_values": false},
+		"_field_names":           {"type": "_field_names", "doc_values": false},
+		"_id":                    {"type": "_id"},
+		"_ignored":               {"type": "_ignored", "doc_values": false},
+		"_index":                 {"type": "_index"},
+		"_nested_path":           {"type": "_nested_path", "doc_values": false},
+		"_routing":               {"type": "_routing", "doc_values": false},
+		"_seq_no":                {"type": "_seq_no"},
+		"_source":                {"type": "_source", "index": false, "doc_values": false},
+		"_version":               {"type": "_version", "index": false, "doc_values": false},
 	}
 }
 
@@ -56,17 +63,11 @@ func fieldCapsType(def map[string]any) string {
 func fieldCapsFlags(ftype string, def map[string]any) (bool, bool) {
 	searchable, aggregatable := true, true
 	switch ftype {
-	case "object", "nested":
+	case "object", "nested", "unmapped":
 		searchable, aggregatable = false, false
 	case "text":
 		aggregatable, _ = def["fielddata"].(bool)
 	case "match_only_text", "search_as_you_type":
-		aggregatable = false
-	case "unmapped":
-		searchable, aggregatable = false, false
-	case "_source":
-		searchable, aggregatable = false, false
-	case "_routing":
 		aggregatable = false
 	}
 	if v, ok := def["index"].(bool); ok && !v {
@@ -125,13 +126,14 @@ func (s *Server) handleFieldCaps(w http.ResponseWriter, r *http.Request, indexSp
 	names := []any{}
 	perIndex := []map[string]map[string]any{}
 	union := map[string]bool{}
+	metadata := fieldCapsMetadata()
 	for _, idx := range indices {
 		names = append(names, idx.Name)
 		defs := map[string]map[string]any{}
 		if props, ok := idx.Mappings["properties"].(map[string]any); ok {
 			fieldCapsCollect(props, "", defs)
 		}
-		for k, v := range fieldCapsMetadata() {
+		for k, v := range metadata {
 			defs[k] = v
 		}
 		perIndex = append(perIndex, defs)

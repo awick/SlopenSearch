@@ -4004,12 +4004,19 @@ pub fn handle_field_caps(store: &mut Store, req: &Req, name: &str) -> Response {
     }
     let include_unmapped = req.param("include_unmapped") == Some("true");
 
-    let metadata: Vec<(&str, Value)> = vec![
-        ("_id", json!({"type": "_id", "searchable": true, "aggregatable": true})),
-        ("_index", json!({"type": "_index", "searchable": true, "aggregatable": true})),
-        ("_source", json!({"type": "_source", "searchable": false, "aggregatable": false})),
-        ("_seq_no", json!({"type": "_seq_no", "searchable": true, "aggregatable": true})),
-        ("_routing", json!({"type": "_routing", "searchable": true, "aggregatable": false})),
+    let metadata = [
+        ("_data_stream_timestamp", "_data_stream_timestamp", false, false),
+        ("_doc_count", "long", false, false),
+        ("_feature", "_feature", false, false),
+        ("_field_names", "_field_names", true, false),
+        ("_id", "_id", true, true),
+        ("_ignored", "_ignored", true, false),
+        ("_index", "_index", true, true),
+        ("_nested_path", "_nested_path", true, false),
+        ("_routing", "_routing", true, false),
+        ("_seq_no", "_seq_no", true, true),
+        ("_source", "_source", false, false),
+        ("_version", "_version", false, false),
     ];
 
     let mut patterns: Vec<String> = vec![];
@@ -4035,7 +4042,6 @@ pub fn handle_field_caps(store: &mut Store, req: &Req, name: &str) -> Response {
     }
 
     let mut selected: Vec<String> = vec![];
-    let mut sel_meta: Vec<&str> = vec![];
     for p in &patterns {
         if p.contains('*') {
             for f in &all_fields {
@@ -4043,29 +4049,26 @@ pub fn handle_field_caps(store: &mut Store, req: &Req, name: &str) -> Response {
                     selected.push(f.clone());
                 }
             }
-            for (m, _) in &metadata {
-                if crate::resp::glob_match(p, m) && !sel_meta.contains(m) {
-                    sel_meta.push(m);
-                }
-            }
         } else {
             if all_fields.contains(p) && !selected.contains(p) {
                 selected.push(p.clone());
-            }
-            if let Some((m, _)) = metadata.iter().find(|(m, _)| *m == p) {
-                if !sel_meta.contains(m) {
-                    sel_meta.push(m);
-                }
             }
         }
     }
 
     let mut out = Map::new();
-    for m in &sel_meta {
-        if let Some((_, v)) = metadata.iter().find(|(k, _)| k == m) {
-            let mut entry = Map::new();
-            entry.insert((*m).to_string(), v.clone());
-            out.insert((*m).to_string(), Value::Object(entry));
+    if !names.is_empty() {
+        for (name, field_type, searchable, aggregatable) in metadata {
+            if patterns.iter().any(|p| crate::resp::glob_match(p, name)) {
+                out.insert(
+                    name.to_string(),
+                    json!({field_type: {
+                        "type": field_type,
+                        "searchable": searchable,
+                        "aggregatable": aggregatable
+                    }}),
+                );
+            }
         }
     }
 
