@@ -2842,6 +2842,41 @@ def test_field_caps_unknown_field(client, corpus):
     assert _ok(client.get(f"/{corpus}/_field_caps", params={"fields": "nope"})) == {"indices": [corpus], "fields": {}}
 
 
+def test_field_caps_merges_mapping_meta_per_type(client, index_factory):
+    suffix = uuid.uuid4().hex[:8]
+    indices = [
+        index_factory(f"sa-meta-{suffix}-{label}", mappings={"properties": {
+            "metric": {"type": field_type, "meta": meta},
+            "metric_alias": {"type": "alias", "path": "metric"},
+            "plain": {"type": "keyword"},
+        }})
+        for label, field_type, meta in (
+            ("a", "keyword", {"group": "\ue000", "unit": "count"}),
+            ("b", "keyword", {"group": "\U00010000", "unit": "count"}),
+            ("c", "long", {"unit": "bytes"}),
+        )
+    ]
+    r = client.get(f"/{','.join(reversed(indices))}/_field_caps", params={"fields": "metric*,plain"})
+    caps = {
+        "keyword": {
+            "type": "keyword", "searchable": True, "aggregatable": True,
+            "indices": indices[:2], "meta": {"group": ["\U00010000", "\ue000"], "unit": ["count"]},
+        },
+        "long": {
+            "type": "long", "searchable": True, "aggregatable": True,
+            "indices": indices[2:], "meta": {"unit": ["bytes"]},
+        },
+    }
+    assert _ok(r) == {
+        "indices": indices,
+        "fields": {
+            "metric": caps,
+            "metric_alias": caps,
+            "plain": {"keyword": {"type": "keyword", "searchable": True, "aggregatable": True}},
+        },
+    }
+
+
 def test_field_caps_requires_fields(client, corpus):
     err = _err(client.get(f"/{corpus}/_field_caps"), 400, "illegal_argument_exception")
     assert err["reason"] == "specified fields can't be null or empty"

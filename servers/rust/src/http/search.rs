@@ -21,7 +21,7 @@ use axum::response::Response;
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 // ---------------------------------------------------------------- eval bridge
 
@@ -3963,6 +3963,7 @@ struct FieldCapsGroup<'a> {
     indices: Vec<&'a str>,
     non_searchable: Vec<&'a str>,
     non_aggregatable: Vec<&'a str>,
+    meta: BTreeMap<&'a str, HashSet<&'a str>>,
 }
 
 pub fn handle_field_caps(store: &mut Store, req: &Req, name: &str) -> Response {
@@ -4070,7 +4071,7 @@ pub fn handle_field_caps(store: &mut Store, req: &Req, name: &str) -> Response {
     }
 
     for field in &selected {
-        let mut types: HashMap<&str, FieldCapsGroup<'_>> = HashMap::new();
+        let mut types: BTreeMap<&str, FieldCapsGroup<'_>> = BTreeMap::new();
         for name in &names {
             let idx = &store.indices[name];
             let mut target = Cow::Borrowed(field.as_str());
@@ -4107,6 +4108,13 @@ pub fn handle_field_caps(store: &mut Store, req: &Req, name: &str) -> Response {
             if !aggregatable {
                 group.non_aggregatable.push(name);
             }
+            if let Some(meta) = def.and_then(|d| d.get("meta")).and_then(Value::as_object) {
+                for (key, value) in meta {
+                    if let Some(value) = value.as_str() {
+                        group.meta.entry(key).or_default().insert(value);
+                    }
+                }
+            }
         }
         if types.is_empty() {
             continue;
@@ -4127,6 +4135,15 @@ pub fn handle_field_caps(store: &mut Store, req: &Req, name: &str) -> Response {
             }
             if !group.non_aggregatable.is_empty() && group.non_aggregatable.len() < group.indices.len() {
                 cap["non_aggregatable_indices"] = json!(group.non_aggregatable);
+            }
+            if !group.meta.is_empty() {
+                let mut meta = Map::new();
+                for (key, set) in group.meta {
+                    let mut values: Vec<_> = set.into_iter().collect();
+                    values.sort_unstable_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+                    meta.insert(key.to_string(), json!(values));
+                }
+                cap["meta"] = Value::Object(meta);
             }
             entry.insert(ft.to_string(), cap);
         }

@@ -2,8 +2,10 @@ package httpapi
 
 import (
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
+	"unicode/utf16"
 
 	"slopensearch/internal/apierr"
 	"slopensearch/internal/mapping"
@@ -96,6 +98,7 @@ type fieldCapsGroup struct {
 	indices         []string
 	nonSearchable   []string
 	nonAggregatable []string
+	meta            map[string]map[string]struct{}
 }
 
 func (s *Server) handleFieldCaps(w http.ResponseWriter, r *http.Request, indexSpec string) {
@@ -177,6 +180,20 @@ func (s *Server) handleFieldCaps(w http.ResponseWriter, r *http.Request, indexSp
 			if !aggregatable {
 				group.nonAggregatable = append(group.nonAggregatable, idx.Name)
 			}
+			meta, _ := def["meta"].(map[string]any)
+			for key, raw := range meta {
+				value, ok := raw.(string)
+				if !ok {
+					continue
+				}
+				if group.meta == nil {
+					group.meta = map[string]map[string]struct{}{}
+				}
+				if group.meta[key] == nil {
+					group.meta[key] = map[string]struct{}{}
+				}
+				group.meta[key][value] = struct{}{}
+			}
 		}
 		out := map[string]any{}
 		for ftype, group := range groups {
@@ -196,6 +213,20 @@ func (s *Server) handleFieldCaps(w http.ResponseWriter, r *http.Request, indexSp
 			if len(group.nonAggregatable) > 0 && len(group.nonAggregatable) < len(group.indices) {
 				sort.Strings(group.nonAggregatable)
 				entry["non_aggregatable_indices"] = group.nonAggregatable
+			}
+			if len(group.meta) > 0 {
+				meta := make(map[string][]string, len(group.meta))
+				for key, set := range group.meta {
+					values := make([]string, 0, len(set))
+					for value := range set {
+						values = append(values, value)
+					}
+					slices.SortFunc(values, func(a, b string) int {
+						return slices.Compare(utf16.Encode([]rune(a)), utf16.Encode([]rune(b)))
+					})
+					meta[key] = values
+				}
+				entry["meta"] = meta
 			}
 			out[ftype] = entry
 		}
