@@ -4094,30 +4094,45 @@ pub fn handle_field_caps(store: &mut Store, req: &Req, name: &str) -> Response {
         }
         let multi = types.len() > 1;
         let mut entry = Map::new();
-        for (ft, idxs) in &types {
-            let mut cap = if ft == "unmapped" {
-                json!({"type": "unmapped", "searchable": false, "aggregatable": false})
-            } else {
-                let d = mapping_field_def(&store.indices[&idxs[0]], field)
-                    .cloned()
-                    .unwrap_or_default();
-                let index_opt = d.get("index").and_then(|v| v.as_bool()).unwrap_or(true);
-                let text_like = text_like_type(ft)
-                    || matches!(ft.as_str(), "object" | "nested" | "annotated_text");
-                let searchable = index_opt && !matches!(ft.as_str(), "object" | "nested");
-                let has_dv = match d.get("doc_values").and_then(|v| v.as_bool()) {
-                    Some(b) => b,
-                    None => !text_like_type(ft),
-                };
-                let aggregatable = has_dv && !text_like;
-                json!({"type": ft, "searchable": searchable, "aggregatable": aggregatable})
-            };
-            if multi {
-                if let Some(obj) = cap.as_object_mut() {
-                    obj.insert("indices".to_string(), json!(idxs));
+        for (ft, mut idxs) in types {
+            let mut non_searchable = Vec::new();
+            let mut non_aggregatable = Vec::new();
+            idxs.sort_unstable();
+            for name in &idxs {
+                let def = mapping_field_def(&store.indices[name], field);
+                let index = def
+                    .and_then(|d| d.get("index"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let doc_values = def
+                    .and_then(|d| d.get("doc_values"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                if !index || matches!(ft.as_str(), "object" | "nested" | "unmapped") {
+                    non_searchable.push(name);
+                }
+                if !doc_values
+                    || text_like_type(&ft)
+                    || matches!(ft.as_str(), "object" | "nested" | "annotated_text" | "unmapped")
+                {
+                    non_aggregatable.push(name);
                 }
             }
-            entry.insert(ft.clone(), cap);
+            let mut cap = json!({
+                "type": ft,
+                "searchable": non_searchable.is_empty(),
+                "aggregatable": non_aggregatable.is_empty()
+            });
+            if multi {
+                cap["indices"] = json!(idxs);
+            }
+            if !non_searchable.is_empty() && non_searchable.len() < idxs.len() {
+                cap["non_searchable_indices"] = json!(non_searchable);
+            }
+            if !non_aggregatable.is_empty() && non_aggregatable.len() < idxs.len() {
+                cap["non_aggregatable_indices"] = json!(non_aggregatable);
+            }
+            entry.insert(ft, cap);
         }
         out.insert(field.clone(), Value::Object(entry));
     }

@@ -2769,6 +2769,48 @@ def test_field_caps_wildcard(client, corpus):
     assert set(body["fields"]) == {"title", "title.raw", "tag"}
 
 
+@pytest.mark.parametrize("include_unmapped", [False, True])
+def test_field_caps_merges_capabilities_by_type(client, index_factory, include_unmapped):
+    suffix = uuid.uuid4().hex[:8]
+    keyword = {"type": "keyword"}
+    disabled = {**keyword, "index": False, "doc_values": False}
+    a = index_factory(f"sa-caps-{suffix}-a", mappings={"properties": {
+        "mixed": keyword, "split": keyword, "never": disabled,
+    }})
+    b = index_factory(f"sa-caps-{suffix}-b", mappings={"properties": {
+        "mixed": {**keyword, "index": False}, "split": disabled, "never": disabled,
+    }})
+    c = index_factory(f"sa-caps-{suffix}-c", mappings={"properties": {
+        "mixed": {**keyword, "doc_values": False}, "split": {"type": "long"}, "never": disabled,
+    }})
+    d = index_factory(f"sa-caps-{suffix}-d", mappings={"properties": {
+        "mixed": disabled, "split": disabled, "never": disabled,
+    }})
+
+    body = _ok(client.get(f"/{d},{c},{b},{a}/_field_caps", params={
+        "fields": "mix*,mixed,split,never,unknown",
+        "include_unmapped": str(include_unmapped).lower(),
+    }))
+    assert body == {
+        "indices": [a, b, c, d],
+        "fields": {
+            "mixed": {"keyword": {
+                "type": "keyword", "searchable": False, "aggregatable": False,
+                "non_searchable_indices": [b, d], "non_aggregatable_indices": [c, d],
+            }},
+            "split": {
+                "keyword": {
+                    "type": "keyword", "searchable": False, "aggregatable": False,
+                    "indices": [a, b, d], "non_searchable_indices": [b, d],
+                    "non_aggregatable_indices": [b, d],
+                },
+                "long": {"type": "long", "searchable": True, "aggregatable": True, "indices": [c]},
+            },
+            "never": {"keyword": {"type": "keyword", "searchable": False, "aggregatable": False}},
+        },
+    }
+
+
 def test_field_caps_metadata_fields(client, corpus):
     f = _ok(client.get(f"/{corpus}/_field_caps", params={"fields": "_*"}))["fields"]
     assert f["_index"] == {"_index": {"type": "_index", "searchable": True, "aggregatable": True}}

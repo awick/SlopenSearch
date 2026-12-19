@@ -89,6 +89,12 @@ func fieldCapsFields(r *http.Request) []string {
 	return out
 }
 
+type fieldCapsGroup struct {
+	indices         []string
+	nonSearchable   []string
+	nonAggregatable []string
+}
+
 func (s *Server) handleFieldCaps(w http.ResponseWriter, r *http.Request, indexSpec string) {
 	if s.handleCCSFieldCaps(w, r, indexSpec) {
 		return
@@ -112,8 +118,7 @@ func (s *Server) handleFieldCaps(w http.ResponseWriter, r *http.Request, indexSp
 	}
 	names := []any{}
 	perIndex := []map[string]map[string]any{}
-	union := map[string]map[string]any{}
-	unionOrder := []string{}
+	union := map[string]bool{}
 	for _, idx := range indices {
 		names = append(names, idx.Name)
 		defs := map[string]map[string]any{}
@@ -124,45 +129,25 @@ func (s *Server) handleFieldCaps(w http.ResponseWriter, r *http.Request, indexSp
 			defs[k] = v
 		}
 		perIndex = append(perIndex, defs)
-		for name, def := range defs {
-			if _, ok := union[name]; !ok {
-				union[name] = def
-				unionOrder = append(unionOrder, name)
-			}
+		for name := range defs {
+			union[name] = true
 		}
 	}
-	sort.Strings(unionOrder)
-	selected := []string{}
-	seenSel := map[string]bool{}
+	selected := map[string]bool{}
 	for _, pat := range requested {
-		matched := false
 		if strings.ContainsAny(pat, "*?") {
-			for _, name := range unionOrder {
-				if search.WildcardMatch(pat, name) && !seenSel[name] {
-					seenSel[name] = true
-					selected = append(selected, name)
-					matched = true
+			for name := range union {
+				if search.WildcardMatch(pat, name) {
+					selected[name] = true
 				}
 			}
-			if matched {
-				continue
-			}
-		} else if _, ok := union[pat]; ok {
-			if !seenSel[pat] {
-				seenSel[pat] = true
-				selected = append(selected, pat)
-			}
-			continue
-		}
-		if includeUnmapped && !seenSel[pat] {
-			seenSel[pat] = true
-			selected = append(selected, pat)
+		} else if union[pat] {
+			selected[pat] = true
 		}
 	}
 	fieldsOut := map[string]any{}
-	for _, field := range selected {
-		typeEntries := map[string]map[string]any{}
-		typeOrder := []string{}
+	for field := range selected {
+		groups := map[string]*fieldCapsGroup{}
 		for i, idx := range indices {
 			def, ok := perIndex[i][field]
 			if !ok {
@@ -173,28 +158,37 @@ func (s *Server) handleFieldCaps(w http.ResponseWriter, r *http.Request, indexSp
 			}
 			ftype := fieldCapsType(def)
 			searchable, aggregatable := fieldCapsFlags(ftype, def)
-			entry, ok := typeEntries[ftype]
-			if !ok {
-				entry = map[string]any{"type": ftype, "searchable": searchable, "aggregatable": aggregatable}
-				typeEntries[ftype] = entry
-				typeOrder = append(typeOrder, ftype)
+			group := groups[ftype]
+			if group == nil {
+				group = &fieldCapsGroup{}
+				groups[ftype] = group
 			}
-			if _, has := entry["indices"]; !has {
-				entry["_indices"] = []string{}
+			group.indices = append(group.indices, idx.Name)
+			if !searchable {
+				group.nonSearchable = append(group.nonSearchable, idx.Name)
 			}
-			entry["_indices"] = append(entry["_indices"].([]string), idx.Name)
+			if !aggregatable {
+				group.nonAggregatable = append(group.nonAggregatable, idx.Name)
+			}
 		}
-		if len(typeEntries) == 0 {
-			continue
-		}
-		multi := len(typeEntries) > 1 || includeUnmapped
 		out := map[string]any{}
-		for _, ftype := range typeOrder {
-			entry := typeEntries[ftype]
-			idxs := entry["_indices"].([]string)
-			delete(entry, "_indices")
-			if multi {
-				entry["indices"] = idxs
+		for ftype, group := range groups {
+			entry := map[string]any{
+				"type":         ftype,
+				"searchable":   len(group.nonSearchable) == 0,
+				"aggregatable": len(group.nonAggregatable) == 0,
+			}
+			if len(groups) > 1 {
+				sort.Strings(group.indices)
+				entry["indices"] = group.indices
+			}
+			if len(group.nonSearchable) > 0 && len(group.nonSearchable) < len(group.indices) {
+				sort.Strings(group.nonSearchable)
+				entry["non_searchable_indices"] = group.nonSearchable
+			}
+			if len(group.nonAggregatable) > 0 && len(group.nonAggregatable) < len(group.indices) {
+				sort.Strings(group.nonAggregatable)
+				entry["non_aggregatable_indices"] = group.nonAggregatable
 			}
 			out[ftype] = entry
 		}
