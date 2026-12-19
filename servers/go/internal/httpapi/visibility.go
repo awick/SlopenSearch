@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"net/http"
+	"slices"
 
 	"slopensearch/internal/model"
 )
@@ -63,18 +64,20 @@ func (s *Server) lockGetView(r *http.Request) func() {
 // lockSearchFor locks the server for a search; a search of a point in time
 // reads the versions of the documents it was opened on.
 func (s *Server) lockSearchFor(pit *pitContext) func() {
-	if pit == nil || pit.snap == nil {
-		return s.lockSearchView()
-	}
 	unlock := s.lockAllIndicesRead()
-	if !pit.snap.Changed() {
+	if !slices.ContainsFunc(pit.snapshots, (*model.Snapshot).Changed) {
 		return unlock
 	}
 	unlock()
 	s.mu.Lock()
-	leave := pit.snap.Enter()
+	leave := make([]func(), 0, len(pit.snapshots))
+	for _, snap := range pit.snapshots {
+		leave = append(leave, snap.Enter())
+	}
 	return func() {
-		leave()
+		for i := len(leave) - 1; i >= 0; i-- {
+			leave[i]()
+		}
 		s.mu.Unlock()
 	}
 }

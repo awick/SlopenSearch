@@ -91,7 +91,7 @@ func (s *Server) lockBulkWrite(actions []bulkAction) func() {
 // lockSearchViewForTarget locks only the target index when searching a single
 // concrete index without a PIT, allowing concurrent writes to other indices.
 func (s *Server) lockSearchViewForTarget(target string, pit *pitContext) func() {
-	if pit != nil && pit.snap != nil {
+	if pit != nil {
 		return s.lockSearchFor(pit)
 	}
 	if target != "" && !strings.ContainsAny(target, ",*?-+") {

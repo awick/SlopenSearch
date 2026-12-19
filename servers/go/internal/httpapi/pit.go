@@ -12,13 +12,12 @@ import (
 )
 
 type pitContext struct {
-	idx       *model.Index
+	indices   []*model.Index
 	hits      []search.MultiHit
 	shards    int
 	keepAlive int64
 	creation  int64
-	indexName string
-	snap      *model.Snapshot // the versions of the hits when it was opened
+	snapshots []*model.Snapshot
 }
 
 func (s *Server) openPit(w http.ResponseWriter, r *http.Request, name string) {
@@ -40,44 +39,51 @@ func (s *Server) openPit(w http.ResponseWriter, r *http.Request, name string) {
 	}
 	access := scopedIndexAccess(r)
 	unlock := s.lockSearchView()
-	idx, ok := s.Indices[name]
-	if !ok {
+	opts := s.parseResolveParams(r, specOpts{closedError: true})
+	indices, apiErr := s.resolveSpec(name, opts)
+	if apiErr == nil && len(indices) == 0 {
+		apiErr = apierr.IndexNotFound(name)
+	}
+	if apiErr != nil {
 		unlock()
 		if access != nil && !access.allowed(searchReadAction, name) {
-			writeError(w, access.denied(pitCreateAction))
-			return
+			apiErr = access.denied(pitCreateAction)
 		}
-		writeError(w, apierr.IndexNotFound(name))
+		writeError(w, apiErr)
 		return
 	}
-	if access != nil && !access.allowed(searchReadAction, idx.Name) {
+	if access != nil && access.checkIndices(indices) != nil {
 		unlock()
 		writeError(w, access.denied(pitCreateAction))
 		return
 	}
-	hits := make([]search.MultiHit, 0, len(idx.Order))
-	var ids []string
-	for _, id := range idx.Order {
-		doc, live := idx.DocSource(id)
-		if !live {
-			continue
+	var hits []search.MultiHit
+	snapshots := make([]*model.Snapshot, 0, len(indices))
+	shards := 0
+	for _, idx := range indices {
+		shards += idx.NumShards()
+		ids := make([]string, 0, len(idx.Order))
+		for _, id := range idx.Order {
+			doc, live := idx.DocSource(id)
+			if !live {
+				continue
+			}
+			if _, pending := idx.Pending[id]; pending {
+				continue
+			}
+			hits = append(hits, search.MultiHit{Idx: idx, Id: id, Doc: doc, Score: 1})
+			ids = append(ids, id)
 		}
-		if _, pending := idx.Pending[id]; pending {
-			continue
-		}
-		hits = append(hits, search.MultiHit{Idx: idx, Id: id, Doc: doc, Score: 1})
-		ids = append(ids, id)
+		snapshots = append(snapshots, idx.Snapshot(ids))
 	}
-	snap := idx.Snapshot(ids)
-	shards := idx.NumShards()
 	creation := time.Now().UnixMilli()
 	unlock()
 
 	s.pitMu.Lock()
 	s.pitCounter++
 	pid := fmt.Sprintf("slopensearch-pit-%d", s.pitCounter)
-	s.pits[pid] = &pitContext{idx: idx, hits: hits, shards: shards,
-		keepAlive: int64(d / time.Millisecond), creation: creation, indexName: name, snap: snap}
+	s.pits[pid] = &pitContext{indices: indices, hits: hits, shards: shards,
+		keepAlive: int64(d / time.Millisecond), creation: creation, snapshots: snapshots}
 	s.pitMu.Unlock()
 
 	writeJSON(w, 200, map[string]any{
@@ -141,7 +147,7 @@ func (s *Server) handlePitRoute(w http.ResponseWriter, r *http.Request, rest []s
 		s.pitMu.Lock()
 		if access != nil {
 			for _, id := range ids {
-				if p, ok := s.pits[id]; ok && !access.allowed(searchReadAction, p.idx.Name) {
+				if p, ok := s.pits[id]; ok && access.checkIndices(p.indices) != nil {
 					s.pitMu.Unlock()
 					writeError(w, access.denied(pitDeleteAction))
 					return

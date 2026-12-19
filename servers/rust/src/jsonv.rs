@@ -68,6 +68,14 @@ fn value_at_path<'a>(doc: &'a Value, path: &str) -> Option<&'a Value> {
     Some(cur)
 }
 
+fn is_object_value(v: &Value) -> bool {
+    match v {
+        Value::Object(_) => true,
+        Value::Array(arr) => arr.iter().any(|e| e.is_object()),
+        _ => false,
+    }
+}
+
 pub fn field_value<'a>(doc: &'a Value, path: &str) -> Option<&'a Value> {
     if let Some(v) = value_at_path(doc, path) {
         return Some(v);
@@ -75,6 +83,9 @@ pub fn field_value<'a>(doc: &'a Value, path: &str) -> Option<&'a Value> {
     let parts: Vec<&str> = path.split('.').collect();
     for i in (1..parts.len()).rev() {
         if let Some(v) = value_at_path(doc, &parts[..i].join(".")) {
+            if is_object_value(v) {
+                return None;
+            }
             return Some(v);
         }
     }

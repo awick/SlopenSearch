@@ -483,6 +483,11 @@ func evalTerms(idx *model.Index, raw any, doc map[string]any) (bool, float64, *a
 
 func compareRange(dv float64, cond map[string]any, field string, parse func(any) (float64, bool)) (bool, float64, *apierr.Error) {
 	for op, bound := range cond {
+		switch op {
+		case "gt", "gte", "lt", "lte":
+		default:
+			continue
+		}
 		bv, ok := parse(bound)
 		if !ok {
 			return false, 0, apierr.Parsing("failed to parse [" + field + "]")
@@ -715,8 +720,8 @@ func evalExists(raw any, doc map[string]any) (bool, float64, *apierr.Error) {
 		return false, 0, apierr.Parsing("bad exists")
 	}
 	field, _ := jsonv.ToString(m["field"])
-	_, present := mapping.FieldValue(doc, field)
-	return present, 1, nil
+	v, present := mapping.FieldValue(doc, field)
+	return present && v != nil, 1, nil
 }
 
 func HighlightText(text string, terms []string) string {

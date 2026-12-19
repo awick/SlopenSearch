@@ -161,6 +161,20 @@ func valueAtPath(doc map[string]any, path string) (any, bool) {
 	return cur, true
 }
 
+func isObjectValue(v any) bool {
+	switch t := v.(type) {
+	case map[string]any:
+		return true
+	case []any:
+		for _, e := range t {
+			if _, ok := e.(map[string]any); ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func FieldValue(doc map[string]any, path string) (any, bool) {
 	if v, ok := valueAtPath(doc, path); ok {
 		return v, true
@@ -168,6 +182,9 @@ func FieldValue(doc map[string]any, path string) (any, bool) {
 	parts := strings.Split(path, ".")
 	for i := len(parts) - 1; i >= 1; i-- {
 		if v, ok := valueAtPath(doc, strings.Join(parts[:i], ".")); ok {
+			if isObjectValue(v) {
+				return nil, false
+			}
 			return v, true
 		}
 	}

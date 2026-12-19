@@ -334,7 +334,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 	o := s.parseResolveParams(r, specOpts{closedError: true})
 	var indices []*model.Index
 	if pitCtx != nil {
-		indices = []*model.Index{pitCtx.idx}
+		indices = pitCtx.indices
 	} else {
 		var apiErr2 *apierr.Error
 		indices, apiErr2 = s.resolveSpec(name, o)
@@ -443,9 +443,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, name strin
 		query = map[string]any{"match_all": map[string]any{}}
 	}
 	var vidx *model.Index
-	if pitCtx != nil {
-		vidx = pitCtx.idx
-	} else if len(indices) > 0 {
+	if len(indices) > 0 {
 		vidx = indices[0]
 	}
 	if vidx != nil {
