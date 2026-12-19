@@ -200,6 +200,10 @@ func (p *termsMetricsPlan) termValue(doc map[string]any, dv model.DocFieldValues
 }
 
 func visitProjectedTerms(raw any, ignoreAbove int, limited bool, visit func(any)) bool {
+	if raw == nil {
+		// a null is no value
+		return false
+	}
 	if list, ok := raw.([]any); ok {
 		seen := false
 		for _, v := range list {

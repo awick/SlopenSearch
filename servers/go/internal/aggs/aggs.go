@@ -770,8 +770,12 @@ type termBucket struct {
 	metrics []projectedMetricValue
 }
 
+// flattenTermValues gives a field's values, nested arrays flattened; a null
+// is no value.
 func flattenTermValues(v any) []any {
 	switch t := v.(type) {
+	case nil:
+		return nil
 	case []any:
 		out := []any{}
 		for _, e := range t {
@@ -2383,6 +2387,14 @@ func reverseNestedAgg(name, path string, docs []map[string]any, idx *model.Index
 			continue
 		}
 		cp["__slop_id"] = ctx.rootID
+		// still a nested object: it keeps the context of the objects it sits in
+		up := map[string]map[string]any{}
+		for k, av := range ctx.ancestors {
+			if k == path || strings.HasPrefix(path, k+".") {
+				up[k] = av
+			}
+		}
+		cp["__slop_nested_ctx"] = &nestedCtx{rootID: ctx.rootID, ancestors: up}
 		selected = append(selected, cp)
 		seen[key] = true
 	}
@@ -2531,8 +2543,8 @@ func FielddataFailureReason(spec map[string]any, idx *model.Index, includeText b
 					return reason
 				}
 				continue
-			case "meta", "significant_text", "missing":
-				// significant_text reads the text itself; missing checks existence
+			case "meta", "significant_text":
+				// significant_text reads the text itself
 				continue
 			case "multi_terms":
 				if terms, ok := b["terms"].([]any); ok {

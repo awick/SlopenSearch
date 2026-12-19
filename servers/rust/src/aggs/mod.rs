@@ -1219,9 +1219,18 @@ fn eval_one(
     }
     if let Some(t) = def.get("missing").and_then(|v| v.as_object()) {
         let field = map_str(t, "field");
+        if let Some(reason) = field_fielddata_failure(&field, idx, true) {
+            let o = json!({"type": "illegal_argument_exception", "reason": reason});
+            let top = json!({"type": "illegal_argument_exception", "reason": reason, "caused_by": o});
+            return Err(crate::search::script_ctx::shard_failure(&idx.name, 400, o.clone(), o, top, "query"));
+        }
+        // an object has no values of its own
+        let object = crate::mapping::mapping_field_def(idx, &field).is_some_and(|d| {
+            d.contains_key("properties") || matches!(d.get("type").and_then(Value::as_str), Some("object" | "nested"))
+        });
         let bucket: Vec<&Value> = docs
             .iter()
-            .filter(|d| doc_field_values(idx, d, &field, prefix).is_empty())
+            .filter(|d| object || doc_field_values(idx, d, &field, prefix).is_empty())
             .copied()
             .collect();
         let mut res = Map::new();
@@ -9178,8 +9187,8 @@ pub fn fielddata_failure_reason(aggs: &Map<String, Value>, idx: &Index, include_
                     }
                     continue;
                 }
-                // significant_text reads the text itself; missing checks existence
-                "meta" | "significant_text" | "missing" => continue,
+                // significant_text reads the text itself
+                "meta" | "significant_text" => continue,
                 "multi_terms" => {
                     if let Some(terms) = b.get("terms").and_then(Value::as_array) {
                         for item in terms {

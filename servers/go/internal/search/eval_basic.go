@@ -312,7 +312,7 @@ func EvalQuery(idx *model.Index, query map[string]any, doc map[string]any) (bool
 		case "fuzzy":
 			return evalFuzzy(idx, raw, doc)
 		case "exists":
-			return evalExists(raw, doc)
+			return evalExists(idx, raw, doc)
 		case "prefix":
 			return evalPrefix(idx, raw, doc)
 		case "script":
@@ -714,10 +714,25 @@ func evalWildcard(idx *model.Index, raw any, doc map[string]any) (bool, float64,
 	return false, 0, nil
 }
 
-func evalExists(raw any, doc map[string]any) (bool, float64, *apierr.Error) {
+func evalExists(idx *model.Index, raw any, doc map[string]any) (bool, float64, *apierr.Error) {
 	m, ok := raw.(map[string]any)
 	if !ok {
 		return false, 0, apierr.Parsing("bad exists")
+	}
+	// A root document has its values indexed, so the exists query's own check
+	// applies: a null or empty value, an object or multi-field, a dotted name,
+	// a wildcard. A nested object, its query made relative to it, has none.
+	if id, _ := doc["__slop_id"].(string); id != "" {
+		if _, nested := doc["__slop_nested_ctx"]; !nested {
+			// over several indices the aggregations get the first; the
+			// document carries its own
+			if own, ok := doc["__slop_index"].(*model.Index); ok && own != nil {
+				idx = own
+			}
+			if _, indexed := idx.DocValues[id]; indexed {
+				return (&QueryCtx{Idx: idx, ID: id, Doc: doc}).evalExists(m)
+			}
+		}
 	}
 	field, _ := jsonv.ToString(m["field"])
 	v, present := mapping.FieldValue(doc, field)

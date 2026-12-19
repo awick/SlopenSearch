@@ -1852,6 +1852,182 @@ def test_global_as_sub_agg_is_error(client, main):
 # ===========================================================================
 
 
+EXISTS_MAPPING = {"properties": {
+    "id": {"type": "keyword"}, "x": {"type": "long"},
+    "o": {"properties": {"ip": {"type": "ip"}, "n": {"type": "long"}}},
+    "t": {"type": "text", "fields": {"kw": {"type": "keyword"}}},
+    "obj": {"properties": {"a": {"properties": {"b": {"type": "long"}}}}},
+    "u": {"type": "keyword", "index": False, "doc_values": False},
+}}
+EXISTS_DOCS = [
+    {"id": "1", "o": {"ip": "10.0.0.1", "n": 1}}, {"id": "2", "o": {"n": 10}}, {"id": "3", "x": 1},
+    {"id": "4", "o": {"ip": None}}, {"id": "5", "o": {"ip": []}}, {"id": "6", "o": {"ip": [None]}},
+    {"id": "7", "o.ip": "10.0.0.2"}, {"id": "8", "t": "hello"}, {"id": "9", "t": None},
+    {"id": "10", "obj": {"a": {"b": 1}}}, {"id": "11", "obj": {}}, {"id": "12", "o": {"ip": ["10.0.0.3", None]}},
+    {"id": "13", "obj": {"a": {"b": None}}}, {"id": "14", "t": ""}, {"id": "15", "o": [{"n": 2}, {"ip": "10.0.0.4"}]},
+]
+EXISTS_ALL = sorted(d["id"] for d in EXISTS_DOCS)
+
+
+@pytest.fixture(scope="module")
+def exists_index(client):
+    name = _make_index(client, EXISTS_MAPPING, [({"_id": d["id"]}, d) for d in EXISTS_DOCS])
+    yield name
+    client.delete(f"/{name}", params={"ignore_unavailable": "true"})
+
+
+@pytest.mark.parametrize("field,expected", [
+    ("o.ip", ["1", "12", "15", "7"]),
+    ("o", ["1", "12", "15", "2", "7"]),
+    ("o.n", ["1", "15", "2"]),
+    ("o.*", ["1", "12", "15", "2", "7"]),
+    ("t", ["14", "8"]),
+    ("t.kw", ["14", "8"]),
+    ("obj", ["10"]),
+    ("obj.a", ["10"]),
+    ("obj.a.b", ["10"]),
+    ("x", ["3"]),
+    ("u", []),
+    ("nope", []),
+    ("_id", EXISTS_ALL),
+])
+def test_filter_exists_matches_what_the_exists_query_does(client, exists_index, field, expected):
+    # null and empty values, objects without a value, multi-fields of a null
+    # value and dotted names are judged as the exists query judges them
+    ids = {"ids": {"terms": {"field": "id", "size": 50}}}
+    exists = {"exists": {"field": field}}
+    aggs = _aggs(client, exists_index, {
+        "f": {"filter": exists, "aggs": ids},
+        "fs": {"filters": {"filters": {"b": {"bool": {"filter": [exists]}}}}, "aggs": ids},
+    })
+    assert sorted(b["key"] for b in aggs["f"]["ids"]["buckets"]) == expected
+    assert aggs["f"]["doc_count"] == len(expected)
+    assert sorted(b["key"] for b in aggs["fs"]["buckets"]["b"]["ids"]["buckets"]) == expected
+
+
+@pytest.mark.parametrize("field,expected", [
+    ("o.ip", ["1", "12", "15", "7"]),
+    ("t", ["14", "8"]),
+    ("obj", ["10"]),
+    ("x", ["3"]),
+])
+def test_filter_exists_over_two_indices(client, exists_index, field, expected):
+    # the second index has the same _ids, none of them with a value: each
+    # document is judged by the values of its own index
+    other = _make_index(client, EXISTS_MAPPING,
+                        [({"_id": d["id"]}, {"id": "b" + d["id"]}) for d in EXISTS_DOCS])
+    try:
+        aggs = _aggs(client, f"{exists_index},{other}", {
+            "f": {"filter": {"exists": {"field": field}}, "aggs": {"ids": {"terms": {"field": "id", "size": 50}}}},
+        })
+        assert sorted(b["key"] for b in aggs["f"]["ids"]["buckets"]) == expected
+        aggs = _aggs(client, f"{other},{exists_index}", {"f": {"filter": {"exists": {"field": field}}}})
+        assert aggs["f"]["doc_count"] == len(expected)
+    finally:
+        client.delete(f"/{other}")
+
+
+def test_filter_exists_under_reverse_nested_to_root(client):
+    name = _make_index(client, {"properties": {
+        "id": {"type": "keyword"},
+        "items": {"type": "nested", "properties": {"ip": {"type": "ip"}}},
+    }}, [{"id": "1", "items": [{"ip": "10.0.0.1"}, {"ip": None}]}, {"id": "2", "items": {"ip": "10.0.0.2"}}, {"x": 1}])
+    try:
+        res = _agg(client, name, {"nested": {"path": "items"}, "aggs": {"back": {"reverse_nested": {}, "aggs": {
+            "id": {"filter": {"exists": {"field": "id"}}},
+            "ip": {"filter": {"exists": {"field": "items.ip"}}},
+        }}}})
+        assert res["back"]["doc_count"] == 2
+        assert res["back"]["id"] == {"doc_count": 2}
+        # a nested field has no values on the root document
+        assert res["back"]["ip"] == {"doc_count": 0}
+    finally:
+        client.delete(f"/{name}")
+
+
+@pytest.mark.parametrize("field,present", [
+    ("o.ip", ["1", "12", "15", "7"]),
+    ("o.n", ["1", "15", "2"]),
+    ("t.kw", ["14", "8"]),
+    ("obj.a.b", ["10"]),
+    ("x", ["3"]),
+    ("nope", []),
+    # an object field has no values of its own
+    ("o", []),
+    ("obj", []),
+    ("_id", EXISTS_ALL),
+])
+def test_missing_agg_counts_documents_without_indexed_values(client, exists_index, field, present):
+    # a null, an empty list and [null] are missing; a dotted name and an array
+    # of objects are not
+    missing = sorted(set(EXISTS_ALL) - set(present))
+    res = _agg(client, exists_index, {"missing": {"field": field}, "aggs": {"ids": {"terms": {"field": "id", "size": 50}}}})
+    assert res["doc_count"] == len(missing)
+    assert sorted(b["key"] for b in res["ids"]["buckets"]) == missing
+
+
+@pytest.mark.parametrize("field,present", [("x", 1), ("t.kw", 2)])
+def test_missing_agg_over_two_indices(client, exists_index, field, present):
+    # the second index has the same _ids, none of them with a value: each
+    # document is judged by the values of its own index
+    other = _make_index(client, EXISTS_MAPPING, [({"_id": d["id"]}, {"id": "b" + d["id"]}) for d in EXISTS_DOCS])
+    try:
+        for target in (f"{exists_index},{other}", f"{other},{exists_index}"):
+            res = _agg(client, target, {"missing": {"field": field}})
+            assert res["doc_count"] == 2 * len(EXISTS_DOCS) - present
+    finally:
+        client.delete(f"/{other}")
+
+
+@pytest.mark.parametrize("field,reason", [
+    ("t", "Text fields are not optimised for operations that require per-document field data"),
+    ("u", "Can't load fielddata on [u] because fielddata is unsupported on fields of type [keyword]."),
+])
+def test_missing_agg_on_a_field_without_doc_values(client, exists_index, field, reason):
+    r = _err(client, exists_index, {"m": {"missing": {"field": field}}})
+    assert r.status_code == 400, r.text
+    assert r.json()["error"]["reason"] == "all shards failed"
+    assert _root(r)["reason"].startswith(reason)
+
+
+# a null, [null], an empty list and no field are no value; [v, null] is v
+NULL_VALUES = {"k": ("a", "b"), "ip": ("10.0.0.1", "10.0.0.2"), "n": (1, 2)}
+NULL_DOCS = [{"g": "x", **{f: v for f, (v, _) in NULL_VALUES.items()}},
+             {"g": "x", **{f: None for f in NULL_VALUES}},
+             {"g": "x", **{f: [None] for f in NULL_VALUES}},
+             {"g": "x", **{f: [v, None] for f, (_, v) in NULL_VALUES.items()}},
+             {"g": "x"},
+             {"g": "x", **{f: [] for f in NULL_VALUES}}]
+
+
+@pytest.fixture(scope="module")
+def null_index(client):
+    name = _make_index(client, {"properties": {"g": {"type": "keyword"}, "k": {"type": "keyword"}, "ip": {"type": "ip"},
+                                               "n": {"type": "long"}}}, NULL_DOCS)
+    yield name
+    client.delete(f"/{name}", params={"ignore_unavailable": "true"})
+
+
+@pytest.mark.parametrize("under", [False, True], ids=["top", "under_terms"])
+@pytest.mark.parametrize("field,missing", [("k", "none"), ("ip", "0.0.0.0"), ("n", 0)])
+def test_terms_missing_counts_null_values(client, null_index, field, missing, under):
+    agg = {"terms": {"field": field, "missing": missing}}
+    if under:
+        agg = {"terms": {"field": "g"}, "aggs": {"x": agg}}
+    res = _agg(client, null_index, agg)
+    if under:
+        res = res["buckets"][0]["x"]
+    first, second = NULL_VALUES[field]
+    assert _kc(res["buckets"]) == [(missing, 4), (first, 1), (second, 1)]
+
+
+@pytest.mark.parametrize("field", list(NULL_VALUES))
+def test_composite_missing_bucket_counts_null_values(client, null_index, field):
+    res = _agg(client, null_index, {"composite": {"sources": [{"v": {"terms": {"field": field, "missing_bucket": True}}}]}})
+    first, second = NULL_VALUES[field]
+    assert [(b["key"]["v"], b["doc_count"]) for b in res["buckets"]] == [(None, 4), (first, 1), (second, 1)]
+
+
 def test_nested_doc_count_counts_nested_objects(client, main):
     assert _agg(client, main, {"nested": {"path": "comments"}}) == {"doc_count": 4}
 
