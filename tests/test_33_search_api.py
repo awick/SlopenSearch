@@ -2819,6 +2819,25 @@ def test_field_caps_metadata_fields(client, corpus):
     assert f["_routing"] == {"_routing": {"type": "_routing", "searchable": True, "aggregatable": False}}
 
 
+def test_field_caps_fielddata_and_alias_capabilities(client, index_factory):
+    enabled = index_factory(mappings={"properties": {
+        "content": {"type": "text", "fielddata": True},
+        "content_alias": {"type": "alias", "path": "content"},
+    }})
+    disabled = index_factory(mappings={"properties": {
+        "content": {"type": "text"},
+        "content_alias": {"type": "alias", "path": "content"},
+    }})
+    params = {"fields": "content*"}
+    enabled_cap = {"type": "text", "searchable": True, "aggregatable": True}
+    fields = _ok(client.get(f"/{enabled}/_field_caps", params=params))["fields"]
+    assert fields == {"content": {"text": enabled_cap}, "content_alias": {"text": enabled_cap}}
+
+    mixed_cap = {**enabled_cap, "aggregatable": False, "non_aggregatable_indices": [disabled]}
+    fields = _ok(client.get(f"/{enabled},{disabled}/_field_caps", params=params))["fields"]
+    assert fields == {"content": {"text": mixed_cap}, "content_alias": {"text": mixed_cap}}
+
+
 def test_field_caps_unknown_field(client, corpus):
     assert _ok(client.get(f"/{corpus}/_field_caps", params={"fields": "nope"})) == {"indices": [corpus], "fields": {}}
 

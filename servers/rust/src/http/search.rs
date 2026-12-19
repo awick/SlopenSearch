@@ -8,7 +8,7 @@ use crate::aggs::eval_aggs_root;
 use crate::http::docs::{bm25_explanation, parse_q_param, search_alias_filter};
 use crate::errors::{err_response, json_response};
 use crate::search::eval::{wildcard_regex, QueryCtx};
-use crate::mapping::mapping_field_def;
+use crate::mapping::{mapping_field_def, resolve_alias_field};
 use crate::http::shared;
 use crate::http::security::{PIT_CREATE, PIT_DELETE, SCROLL, SCROLL_CLEAR, SEARCH};
 use crate::errors::ApiError;
@@ -3958,6 +3958,13 @@ pub fn handle_validate_query(store: &mut Store, req: &Req, name: &str) -> Respon
     json_response(200, json!({"_shards": shards, "valid": true}))
 }
 
+#[derive(Default)]
+struct FieldCapsGroup<'a> {
+    indices: Vec<&'a str>,
+    non_searchable: Vec<&'a str>,
+    non_aggregatable: Vec<&'a str>,
+}
+
 pub fn handle_field_caps(store: &mut Store, req: &Req, name: &str) -> Response {
     if let Some(resp) = crate::http::ccs_api::handle_ccs_field_caps(store, req, name) {
         return resp;
@@ -3966,10 +3973,11 @@ pub fn handle_field_caps(store: &mut Store, req: &Req, name: &str) -> Response {
         return crate::http::method_not_allowed(req, &["GET", "POST"]);
     }
     let o = shared::parse_resolve_params(req, shared::ResolveOpts2::default());
-    let names = match shared::resolve_spec2(store, name, &o) {
+    let mut names = match shared::resolve_spec2(store, name, &o) {
         Ok(n) => n,
         Err(e) => return err_response(e),
     };
+    names.sort_unstable();
     let mut fields_param = req.param("fields").unwrap_or("").to_string();
     if fields_param.is_empty() {
         if let Ok(b) = req.json_body() {
@@ -4062,31 +4070,42 @@ pub fn handle_field_caps(store: &mut Store, req: &Req, name: &str) -> Response {
     }
 
     for field in &selected {
-        let mut types: Vec<(String, Vec<String>)> = vec![];
-        let mut present: Vec<String> = vec![];
-        for n in &names {
-            let idx = &store.indices[n];
-            let ft = match idx.field_types.get(field) {
-                Some(t) => t.clone(),
-                None => match mapping_fields_of(idx).into_iter().find(|(f, _)| f == field) {
-                    Some((_, t)) => t,
-                    None => continue,
-                },
-            };
-            present.push(n.clone());
-            match types.iter_mut().find(|(t, _)| *t == ft) {
-                Some((_, idxs)) => idxs.push(n.clone()),
-                None => types.push((ft, vec![n.clone()])),
+        let mut types: HashMap<&str, FieldCapsGroup<'_>> = HashMap::new();
+        for name in &names {
+            let idx = &store.indices[name];
+            let mut target = Cow::Borrowed(field.as_str());
+            let mut def = mapping_field_def(idx, &target);
+            if def.and_then(|d| d.get("type")).and_then(Value::as_str) == Some("alias") {
+                target = Cow::Owned(resolve_alias_field(idx, field));
+                def = mapping_field_def(idx, &target);
             }
-        }
-        if include_unmapped {
-            for n in &names {
-                if !present.contains(n) {
-                    match types.iter_mut().find(|(t, _)| t == "unmapped") {
-                        Some((_, idxs)) => idxs.push(n.clone()),
-                        None => types.push(("unmapped".to_string(), vec![n.clone()])),
-                    }
-                }
+            let ft = match (def, idx.field_types.get(target.as_ref())) {
+                (_, Some(ft)) => ft.as_str(),
+                (Some(d), None) => d.get("type").and_then(Value::as_str).unwrap_or("object"),
+                (None, None) if include_unmapped => "unmapped",
+                (None, None) => continue,
+            };
+            let index = def
+                .and_then(|d| d.get("index"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let fielddata = def.and_then(|d| d.get("fielddata")).and_then(Value::as_bool);
+            let doc_values = def
+                .and_then(|d| d.get("doc_values"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let aggregatable = match ft {
+                "text" => fielddata == Some(true),
+                "object" | "nested" | "unmapped" => false,
+                _ => doc_values && !text_like_type(ft),
+            };
+            let group = types.entry(ft).or_default();
+            group.indices.push(name);
+            if !index || matches!(ft, "object" | "nested" | "unmapped") {
+                group.non_searchable.push(name);
+            }
+            if !aggregatable {
+                group.non_aggregatable.push(name);
             }
         }
         if types.is_empty() {
@@ -4094,45 +4113,22 @@ pub fn handle_field_caps(store: &mut Store, req: &Req, name: &str) -> Response {
         }
         let multi = types.len() > 1;
         let mut entry = Map::new();
-        for (ft, mut idxs) in types {
-            let mut non_searchable = Vec::new();
-            let mut non_aggregatable = Vec::new();
-            idxs.sort_unstable();
-            for name in &idxs {
-                let def = mapping_field_def(&store.indices[name], field);
-                let index = def
-                    .and_then(|d| d.get("index"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
-                let doc_values = def
-                    .and_then(|d| d.get("doc_values"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
-                if !index || matches!(ft.as_str(), "object" | "nested" | "unmapped") {
-                    non_searchable.push(name);
-                }
-                if !doc_values
-                    || text_like_type(&ft)
-                    || matches!(ft.as_str(), "object" | "nested" | "annotated_text" | "unmapped")
-                {
-                    non_aggregatable.push(name);
-                }
-            }
+        for (ft, group) in types {
             let mut cap = json!({
                 "type": ft,
-                "searchable": non_searchable.is_empty(),
-                "aggregatable": non_aggregatable.is_empty()
+                "searchable": group.non_searchable.is_empty(),
+                "aggregatable": group.non_aggregatable.is_empty()
             });
             if multi {
-                cap["indices"] = json!(idxs);
+                cap["indices"] = json!(group.indices);
             }
-            if !non_searchable.is_empty() && non_searchable.len() < idxs.len() {
-                cap["non_searchable_indices"] = json!(non_searchable);
+            if !group.non_searchable.is_empty() && group.non_searchable.len() < group.indices.len() {
+                cap["non_searchable_indices"] = json!(group.non_searchable);
             }
-            if !non_aggregatable.is_empty() && non_aggregatable.len() < idxs.len() {
-                cap["non_aggregatable_indices"] = json!(non_aggregatable);
+            if !group.non_aggregatable.is_empty() && group.non_aggregatable.len() < group.indices.len() {
+                cap["non_aggregatable_indices"] = json!(group.non_aggregatable);
             }
-            entry.insert(ft, cap);
+            entry.insert(ft.to_string(), cap);
         }
         out.insert(field.clone(), Value::Object(entry));
     }

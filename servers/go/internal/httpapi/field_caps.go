@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"slopensearch/internal/apierr"
+	"slopensearch/internal/mapping"
 	"slopensearch/internal/search"
 )
 
@@ -55,7 +56,9 @@ func fieldCapsFlags(ftype string, def map[string]any) (bool, bool) {
 	switch ftype {
 	case "object", "nested":
 		searchable, aggregatable = false, false
-	case "text", "match_only_text", "search_as_you_type":
+	case "text":
+		aggregatable, _ = def["fielddata"].(bool)
+	case "match_only_text", "search_as_you_type":
 		aggregatable = false
 	case "unmapped":
 		searchable, aggregatable = false, false
@@ -149,7 +152,11 @@ func (s *Server) handleFieldCaps(w http.ResponseWriter, r *http.Request, indexSp
 	for field := range selected {
 		groups := map[string]*fieldCapsGroup{}
 		for i, idx := range indices {
-			def, ok := perIndex[i][field]
+			defs := perIndex[i]
+			def, ok := defs[field]
+			if fieldCapsType(def) == "alias" {
+				def, ok = defs[mapping.ResolveAliasField(idx, field)]
+			}
 			if !ok {
 				if !includeUnmapped {
 					continue
